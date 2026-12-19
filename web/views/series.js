@@ -1,4 +1,4 @@
-import { api, esc, url, toast, openItemDetail } from '../app.js';
+import { api, coverImgUrl, esc, toast, openItemDetail } from '../app.js';
 import { getLocale, t, tItemType, tReadingStatus } from '../i18n.js';
 
 const seriesUiState = {
@@ -179,7 +179,7 @@ function renderSeriesCard(sr) {
       <div style="display:flex;gap:0.8rem;align-items:flex-start;">
         <div style="width:56px;height:82px;border-radius:6px;overflow:hidden;background:var(--surface-alt);flex-shrink:0;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;">
           ${sr.cover_url
-            ? `<img src="${esc(url(sr.cover_url))}" alt="${esc(sr.name)}" style="width:100%;height:100%;object-fit:cover;">`
+            ? `<img src="${esc(coverImgUrl(sr))}" alt="${esc(sr.name)}" style="width:100%;height:100%;object-fit:cover;">`
             : `<span class="muted" style="font-size:0.7rem;">BD</span>`
           }
         </div>
@@ -263,7 +263,7 @@ function renderSeriesDetail(sr) {
           <article class="book-card" data-item-id="${esc(it.id)}">
             <div class="cover-frame">
               ${it.cover_url
-                ? `<img src="${esc(url(it.cover_url))}" alt="${esc(it.title)}">`
+                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}">`
                 : `<div class="cover-placeholder"><strong>${esc(it.title)}</strong></div>`
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}

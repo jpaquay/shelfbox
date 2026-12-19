@@ -38,6 +38,10 @@ export async function openItemModal(itemId, onChanged) {
               <button type="button" class="btn btn-sm btn-blue" id="btn-reenrich-item">${esc(t('item.autoFetch'))}</button>
               <button type="button" class="btn btn-sm" id="btn-pick-cover-online">${esc(t('item.chooseCoverOnline'))}</button>
               <label class="btn btn-sm" style="cursor:pointer;">
+                ${esc(t('item.takeCoverPhoto'))}
+                <input type="file" id="input-camera-cover" accept="image/*" capture="environment" style="display:none;">
+              </label>
+              <label class="btn btn-sm" style="cursor:pointer;">
                 ${esc(t('item.uploadCustomCover'))}
                 <input type="file" id="input-custom-cover" accept="image/*" style="display:none;">
               </label>
@@ -299,11 +303,10 @@ export async function openItemModal(itemId, onChanged) {
       }
     });
 
-    document.getElementById('input-custom-cover').addEventListener('change', async (e) => {
-      const f = e.target.files[0];
-      if (!f) return;
+    const uploadCoverFile = async (file) => {
+      if (!file) return;
       try {
-        const { blob } = await resizeImageForUpload(f, 1200);
+        const { blob } = await resizeImageForUpload(file, 1200);
         const fd = new FormData();
         fd.append('cover', blob, 'cover.jpg');
         const updated = await api(`/api/items/${encodeURIComponent(it.id)}/cover`, { method: 'POST', body: fd });
@@ -313,6 +316,14 @@ export async function openItemModal(itemId, onChanged) {
       } catch (err) {
         toast(err.message, true);
       }
+    };
+    document.getElementById('input-camera-cover').addEventListener('change', (e) => {
+      uploadCoverFile(e.target.files[0]);
+      e.target.value = '';
+    });
+    document.getElementById('input-custom-cover').addEventListener('change', (e) => {
+      uploadCoverFile(e.target.files[0]);
+      e.target.value = '';
     });
 
     const loanForm = document.getElementById('loan-form');
@@ -469,6 +480,24 @@ export function openAddItemModal(defaults = {}, onCreated) {
         <label class="field full">${esc(t('item.fieldSummary'))}
           <textarea name="summary" rows="2"></textarea>
         </label>
+        <div class="full custom-cover-field">
+          <span class="custom-cover-label">${esc(t('item.customCoverLabel'))}</span>
+          <div class="custom-cover-row">
+            <img id="add-cover-preview" class="add-cover-preview" alt="" hidden>
+            <div class="row-actions">
+              <label class="btn btn-sm" style="cursor:pointer;">
+                ${esc(t('item.takeCoverPhoto'))}
+                <input type="file" id="input-add-camera-cover" accept="image/*" capture="environment" style="display:none;">
+              </label>
+              <label class="btn btn-sm" style="cursor:pointer;">
+                ${esc(t('item.uploadCustomCover'))}
+                <input type="file" id="input-add-upload-cover" accept="image/*" style="display:none;">
+              </label>
+              <button type="button" class="btn btn-sm btn-danger" id="btn-clear-add-cover" hidden>${esc(t('item.clearCoverPhoto'))}</button>
+            </div>
+          </div>
+          <div id="add-cover-status" class="muted" style="font-size:0.76rem;" hidden></div>
+        </div>
         <input type="hidden" name="cover_source_url" value="">
         <input type="hidden" name="published_year" value="">
         <div class="full" style="display:flex;justify-content:flex-end;gap:0.5rem;">
@@ -481,6 +510,58 @@ export function openAddItemModal(defaults = {}, onCreated) {
   modal.showModal();
   let barcodeStream = null;
   let barcodeTimer = null;
+  let pendingCoverBlob = null;
+  let pendingCoverPreviewUrl = '';
+
+  const updatePendingCoverUI = () => {
+    const img = document.getElementById('add-cover-preview');
+    const clearBtn = document.getElementById('btn-clear-add-cover');
+    const status = document.getElementById('add-cover-status');
+    if (pendingCoverBlob && pendingCoverPreviewUrl) {
+      if (img) {
+        img.src = pendingCoverPreviewUrl;
+        img.hidden = false;
+      }
+      if (clearBtn) clearBtn.hidden = false;
+      if (status) {
+        status.textContent = t('item.coverPhotoAttached');
+        status.hidden = false;
+      }
+    } else {
+      if (img) {
+        img.removeAttribute('src');
+        img.hidden = true;
+      }
+      if (clearBtn) clearBtn.hidden = true;
+      if (status) {
+        status.textContent = '';
+        status.hidden = true;
+      }
+    }
+  };
+
+  const clearPendingCover = () => {
+    if (pendingCoverPreviewUrl) {
+      URL.revokeObjectURL(pendingCoverPreviewUrl);
+      pendingCoverPreviewUrl = '';
+    }
+    pendingCoverBlob = null;
+    updatePendingCoverUI();
+  };
+
+  const setPendingCover = async (fileOrBlob, showToast = false) => {
+    if (!fileOrBlob) return;
+    try {
+      const { blob } = await resizeImageForUpload(fileOrBlob, 1200);
+      if (pendingCoverPreviewUrl) URL.revokeObjectURL(pendingCoverPreviewUrl);
+      pendingCoverBlob = blob;
+      pendingCoverPreviewUrl = URL.createObjectURL(blob);
+      updatePendingCoverUI();
+      if (showToast) toast(t('item.coverPhotoAttached'));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
 
   const stopBarcodeScanner = () => {
     if (barcodeTimer) {
@@ -497,10 +578,23 @@ export function openAddItemModal(defaults = {}, onCreated) {
     if (box) box.style.display = 'none';
   };
 
-  modal.addEventListener('close', stopBarcodeScanner, { once: true });
+  modal.addEventListener('close', () => {
+    stopBarcodeScanner();
+    clearPendingCover();
+  }, { once: true });
   document.getElementById('btn-close-add-modal').addEventListener('click', () => {
     stopBarcodeScanner();
+    clearPendingCover();
     modal.close();
+  });
+  document.getElementById('btn-clear-add-cover').addEventListener('click', clearPendingCover);
+  document.getElementById('input-add-camera-cover').addEventListener('change', (e) => {
+    setPendingCover(e.target.files[0], true);
+    e.target.value = '';
+  });
+  document.getElementById('input-add-upload-cover').addEventListener('change', (e) => {
+    setPendingCover(e.target.files[0], true);
+    e.target.value = '';
   });
 
   if (supportsBarcode) {
@@ -610,6 +704,9 @@ export function openAddItemModal(defaults = {}, onCreated) {
       if (d.item_type) f.item_type.value = d.item_type;
       if (d.language) f.language.value = d.language;
       applyMatches(res.matches || []);
+      if (!pendingCoverBlob && (!res.matches || !res.matches.some((m) => safeHttpUrl(m.cover_url)))) {
+        await setPendingCover(file, false);
+      }
       toast(t('item.identifiedPhotoToast'));
     } catch (err) {
       toast(err.message, true);
@@ -636,10 +733,20 @@ export function openAddItemModal(defaults = {}, onCreated) {
           language: fd.get('language'),
           location_id: fd.get('location_id'),
           summary: fd.get('summary'),
-          cover_source_url: fd.get('cover_source_url'),
+          cover_source_url: pendingCoverBlob ? '' : fd.get('cover_source_url'),
           published_year: yr ? Number(yr) : null,
         }),
       });
+      if (pendingCoverBlob) {
+        try {
+          const cfd = new FormData();
+          cfd.append('cover', pendingCoverBlob, 'cover.jpg');
+          await api(`/api/items/${encodeURIComponent(item.id)}/cover`, { method: 'POST', body: cfd });
+        } catch (coverErr) {
+          toast(t('item.coverUploadFailed', { error: coverErr.message }), true);
+        }
+      }
+      clearPendingCover();
       toast(t('item.addedItemToast', { title: item.title }));
       modal.close();
       if (onCreated) onCreated();

@@ -1256,3 +1256,96 @@ func TestUnlimitedEmailBypassesStarterAndDailyCaps(t *testing.T) {
 		t.Fatalf("other user scan 2 expected 402 STARTER_QUOTA_EXCEEDED, got status=%d body=%+v", r2.StatusCode, quotaOut)
 	}
 }
+
+func TestUploadItemCoverReplacesOldAndUsesETag(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:   tmp,
+		CoversDir: filepath.Join(tmp, "covers"),
+		ScansDir:  filepath.Join(tmp, "scans"),
+		DBPath:    filepath.Join(tmp, "shelfbox.db"),
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blobs := blob.NewLocalStore(tmp)
+	srv := NewServer(cfg, store, nil, nil, nil, blobs)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	item, err := store.CreateItem(context.Background(), db.ItemInput{Title: "Custom Cover Book", ItemType: "book"})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	uploadCover := func(filename string, data []byte) db.Item {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, err := mw.CreateFormFile("cover", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := fw.Write(data); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = mw.Close()
+		res, err := http.Post(ts.URL+"/api/items/"+item.ID+"/cover", mw.FormDataContentType(), &buf)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("upload %s failed: err=%v res=%v", filename, err, res)
+		}
+		var updated db.Item
+		if err := json.NewDecoder(res.Body).Decode(&updated); err != nil {
+			res.Body.Close()
+			t.Fatalf("decode updated item: %v", err)
+		}
+		res.Body.Close()
+		return updated
+	}
+
+	// 1. Upload initial PNG cover and verify ETag + 304 + private, no-cache
+	first := uploadCover("cover.png", testPNG)
+	if first.CoverPath != item.ID+".png" {
+		t.Fatalf("expected cover path %s.png, got %q", item.ID, first.CoverPath)
+	}
+	get1, err := http.Get(ts.URL + "/api/items/" + item.ID + "/cover")
+	if err != nil || get1.StatusCode != http.StatusOK {
+		t.Fatalf("GET cover 1 failed: err=%v res=%v", err, get1)
+	}
+	etag1 := get1.Header.Get("ETag")
+	cc1 := get1.Header.Get("Cache-Control")
+	get1.Body.Close()
+	if etag1 == "" || cc1 != "private, no-cache" {
+		t.Fatalf("unexpected headers: ETag=%q Cache-Control=%q", etag1, cc1)
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/items/"+item.ID+"/cover", nil)
+	req304.Header.Set("If-None-Match", etag1)
+	res304, err := http.DefaultClient.Do(req304)
+	if err != nil || res304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got err=%v res=%v", err, res304)
+	}
+	res304.Body.Close()
+
+	// 2. Replace with a valid minimal GIF cover (different extension) -> old .png cleaned up, new ETag returned
+	minGIF := []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+	second := uploadCover("cover.gif", minGIF)
+	if second.CoverPath != item.ID+".gif" {
+		t.Fatalf("expected replaced cover path %s.gif, got %q", item.ID, second.CoverPath)
+	}
+	if _, _, err := blobs.Get(context.Background(), blob.KindCovers, item.ID+".png"); err == nil {
+		t.Fatalf("expected old %s.png blob to be deleted on replacement", item.ID)
+	}
+	get2, err := http.Get(ts.URL + "/api/items/" + item.ID + "/cover")
+	if err != nil || get2.StatusCode != http.StatusOK {
+		t.Fatalf("GET cover 2 failed: err=%v res=%v", err, get2)
+	}
+	etag2 := get2.Header.Get("ETag")
+	get2.Body.Close()
+	if etag2 == "" || etag2 == etag1 {
+		t.Fatalf("expected new ETag != %q, got %q", etag1, etag2)
+	}
+}

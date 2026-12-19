@@ -19,6 +19,13 @@ export function url(path) {
   return BASE_PATH + String(path).replace(/^\/+/, '');
 }
 
+export function coverImgUrl(item) {
+  if (!item || !item.cover_url) return '';
+  const base = url(item.cover_url);
+  const v = item.updated_at ? String(item.updated_at) : '';
+  return v ? `${base}${base.includes('?') ? '&' : '?'}v=${encodeURIComponent(v)}` : base;
+}
+
 export function safeHttpUrl(raw) {
   if (!raw || typeof raw !== 'string') return '';
   const trimmed = raw.trim();

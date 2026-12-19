@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -168,15 +170,27 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "cover file missing")
 		return
 	}
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
+	etag := fmt.Sprintf("\"%s\"", hash)
+	cacheControl := "private, no-cache"
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == hash || inm == "W/"+etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControl)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
 
 func (s *Server) handleUploadItemCover(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := s.Store.GetItem(r.Context(), id); err != nil {
+	existing, err := s.Store.GetItem(r.Context(), id)
+	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -223,6 +237,9 @@ func (s *Server) handleUploadItemCover(w http.ResponseWriter, r *http.Request) {
 	if err := s.Blobs.Put(r.Context(), blob.KindCovers, filename, data, mimeType); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if existing.CoverPath != "" && !strings.HasPrefix(existing.CoverPath, "shared:") && filepath.Base(existing.CoverPath) != filename {
+		_ = s.Blobs.Delete(r.Context(), blob.KindCovers, filepath.Base(existing.CoverPath))
 	}
 	if err := s.Store.SetItemCover(r.Context(), id, filename, ""); err != nil {
 		writeStoreError(w, err)

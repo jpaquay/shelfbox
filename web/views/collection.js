@@ -1,4 +1,4 @@
-import { api, esc, url, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs } from '../app.js';
+import { api, coverImgUrl, esc, url, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs } from '../app.js';
 import { t, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
 const COVER_PALETTES = [
@@ -378,7 +378,7 @@ function renderGrid(items) {
           <article class="book-card" data-item-id="${esc(it.id)}">
             <div class="cover-frame">
               ${it.cover_url
-                ? `<img src="${esc(url(it.cover_url))}" alt="${esc(it.title)}" loading="lazy" decoding="async">`
+                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" loading="lazy" decoding="async">`
                 : renderPlaceholderCover(it)
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
@@ -423,7 +423,7 @@ function renderTable(items) {
             <tr data-item-id="${esc(it.id)}">
               <td style="width:44px;">
                 ${it.cover_url
-                  ? `<img src="${esc(url(it.cover_url))}" alt="" style="width:32px;height:46px;object-fit:cover;border-radius:4px;display:block;">`
+                  ? `<img src="${esc(coverImgUrl(it))}" alt="" style="width:32px;height:46px;object-fit:cover;border-radius:4px;display:block;">`
                   : `<span class="muted" style="font-size:0.72rem;">—</span>`
                 }
               </td>
