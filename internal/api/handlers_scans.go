@@ -1,11 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -64,6 +69,12 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	}
 	width, _ := strconv.Atoi(r.FormValue("width"))
 	height, _ := strconv.Atoi(r.FormValue("height"))
+	if width <= 0 || height <= 0 {
+		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(imageBytes)); decErr == nil {
+			width = cfg.Width
+			height = cfg.Height
+		}
+	}
 
 	uid := db.UserIDFromContext(r.Context())
 	if uid == "" {

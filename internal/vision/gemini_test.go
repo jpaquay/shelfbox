@@ -289,3 +289,45 @@ func TestBuildAdaptiveTilePrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalHarnessHelpers(t *testing.T) {
+	if got := classifyOrientation(1600, 900); got != "landscape" {
+		t.Errorf("expected landscape, got %q", got)
+	}
+	if got := classifyOrientation(577, 1024); got != "portrait" {
+		t.Errorf("expected portrait, got %q", got)
+	}
+	if got := classifyOrientation(1000, 1000); got != "square" {
+		t.Errorf("expected square, got %q", got)
+	}
+	if got := classifyOrientation(0, 1000); got != "" {
+		t.Errorf("expected empty orientation for zero width, got %q", got)
+	}
+
+	books := []DetectedBook{
+		{Title: "No ISBN", ISBN: ""},
+		{Title: "Valid ISBN-13", ISBN: "978-2-205-00123-5"},
+		{Title: "Invalid ISBN", ISBN: "978-0-000-00000-0"},
+		{Title: "Junk ISBN", ISBN: "not-an-isbn"},
+	}
+	if got := countInvalidISBNs(books); got != 2 {
+		t.Fatalf("expected 2 invalid ISBNs, got %d", got)
+	}
+
+	allRuns := []evalPhotoResult{
+		{ID: "shelf_a", Run: 1, ImageWidth: 1600, ImageHeight: 900, Orientation: "landscape", DurationSec: 4.0, Count: 42, InvalidISBNs: 0},
+		{ID: "shelf_b", Run: 1, ImageWidth: 577, ImageHeight: 1024, Orientation: "portrait", DurationSec: 8.0, Count: 50, InvalidISBNs: 1},
+		{ID: "shelf_a", Run: 2, ImageWidth: 1600, ImageHeight: 900, Orientation: "landscape", DurationSec: 6.0, Count: 48, InvalidISBNs: 0},
+		{ID: "shelf_b", Run: 2, ImageWidth: 577, ImageHeight: 1024, Orientation: "portrait", DurationSec: 10.0, Count: 36, InvalidISBNs: 0, Error: "timeout"},
+	}
+	summary := summarizeEvalVariance(allRuns)
+	if len(summary) != 2 {
+		t.Fatalf("expected 2 summary entries, got %d", len(summary))
+	}
+	if summary[0].ID != "shelf_a" || summary[0].MinCount != 42 || summary[0].MaxCount != 48 || summary[0].CountDelta != 6 || summary[0].MeanDurationSec != 5.0 || summary[0].InvalidISBNs != 0 || summary[0].Errors != 0 {
+		t.Fatalf("unexpected summary[0]: %+v", summary[0])
+	}
+	if summary[1].ID != "shelf_b" || summary[1].MinCount != 36 || summary[1].MaxCount != 50 || summary[1].CountDelta != 14 || summary[1].MeanDurationSec != 9.0 || summary[1].InvalidISBNs != 1 || summary[1].Errors != 1 {
+		t.Fatalf("unexpected summary[1]: %+v", summary[1])
+	}
+}

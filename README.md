@@ -171,6 +171,7 @@ docker compose up -d
 | `STARTER_VOICE_LIMIT` | `5` | Free starter voice sessions per verified account before connecting an AI Studio key |
 | `SERVER_DAILY_SCAN_CAP` | `200` | Global daily server-key scan circuit breaker |
 | `SERVER_DAILY_VOICE_CAP` | `300` | Global daily server-key voice session circuit breaker |
+| `UNLIMITED_EMAILS` | _(empty)_ | Comma-separated verified Google account emails granted unlimited server-key scans & voice (bypasses starter, IP burst, and global daily caps) |
 | `GEMINI_API_KEY` | _(empty)_ | Server Google AI Studio API key for starter pack or single-user mode |
 | `GEMINI_VISION_MODEL` | `gemini-4-neon` | Default Pass 2 shelf reader (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-helium`, etc.) |
 | `GEMINI_SUMMARY_MODEL` | `gemini-4-hydrogen` | Fallback summary model when public APIs lack a synopsis |
@@ -196,6 +197,14 @@ SHELFBOX_EVAL_MANIFEST=/path/to/manifest.json \
 SHELFBOX_EVAL_OUT=/path/to/eval.json \
 GEMINI_API_KEY=... \
   go test -v -run TestLiveEval -timeout 360s ./internal/vision
+
+# Multi-run variance & capture A/B (e.g. Iter 6 capture set, 2 runs per frame)
+SHELFBOX_EVAL_SET=iter6-capture \
+SHELFBOX_EVAL_RUNS=2 \
+SHELFBOX_EVAL_MANIFEST=/path/to/iter6-manifest.json \
+SHELFBOX_EVAL_OUT=/path/to/iter6-eval.json \
+GEMINI_API_KEY=... \
+  go test -v -run TestLiveEval -timeout 600s ./internal/vision
 ```
 
 ---

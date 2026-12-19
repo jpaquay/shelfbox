@@ -74,6 +74,9 @@ export async function renderCollection(container) {
   const totalOwned = Math.max(0, (st.total_items || 0) - (st.wishlist_count || 0));
   const coveredCount = Math.max(0, totalOwned - (st.missing_covers || 0));
   const coverPct = totalOwned > 0 ? Math.round((coveredCount / totalOwned) * 100) : 0;
+  const coversProgressKey = st.blob_backend === 'gcs'
+    ? 'collection.coversProgressCloudHtml'
+    : 'collection.coversProgressHtml';
   const hasActiveFilter = Boolean(
     f.q || f.location_id || f.label_id || f.item_type || f.reading_status || f.cover_status || f.loaned || f.series_id,
   );
@@ -94,7 +97,7 @@ export async function renderCollection(container) {
     ${totalOwned > 0 ? `
       <div class="cover-progress-bar-wrap">
         <div class="cover-progress-meta">
-          <span>${t('collection.coversProgressHtml', { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
+          <span>${t(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
           <div class="row-actions">
             ${st.missing_covers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers">${esc(t('collection.viewMissing', { count: st.missing_covers }))}</button>` : ''}
             ${st.missing_covers ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}

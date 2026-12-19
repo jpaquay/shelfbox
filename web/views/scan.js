@@ -23,6 +23,7 @@ function formatRouteLabel(route) {
 
 function formatModelShort(model) {
   if (!model) return 'Neon';
+  if (model.includes('helium')) return 'Helium';
   if (model.includes('neon')) return 'Neon';
   if (model.includes('helium')) return 'Helium';
   if (model.includes('hydrogen')) return 'Hydrogen';
@@ -50,7 +51,18 @@ function renderTriageSummaryLine(triage) {
   return `<div class="muted" style="font-size:0.72rem;margin-top:0.15rem;">${esc(parts.join(' · '))}</div>`;
 }
 
-function renderTriageStrip(triage) {
+function isSuboptimalGeometry(sess, triage) {
+  const w = Number(sess?.image_width || 0);
+  const h = Number(sess?.image_height || 0);
+  if (w <= 0 || h <= 0) return false;
+  if (w < 900) return true;
+  if (h > w * 1.15 && (triage?.shelf_tiers >= 2 || triage?.route === 'decision_multi_tier' || triage?.shot_type === 'multi_shelf_bookcase')) {
+    return true;
+  }
+  return false;
+}
+
+function renderTriageStrip(triage, sess) {
   if (!triage || !triage.model) return '';
   const pills = [];
   pills.push(`<span class="triage-pill accent">${esc(t('scan.triagePass0', { ms: triage.latency_ms, tokens: triage.output_tokens || 0 }))}</span>`);
@@ -64,6 +76,10 @@ function renderTriageStrip(triage) {
   } else if (triage.reader_model) {
     pills.push(`<span class="triage-pill">${esc(readerShort)}</span>`);
   }
+  if (sess && sess.image_width > 0 && sess.image_height > 0) {
+    const dimCls = isSuboptimalGeometry(sess, triage) ? 'triage-pill warn' : 'triage-pill';
+    pills.push(`<span class="${dimCls}">${esc(t('scan.triageDims', { w: sess.image_width, h: sess.image_height }))}</span>`);
+  }
   const media = formatMediaLabel(triage.primary_media);
   if (media) pills.push(`<span class="triage-pill">${esc(media)}</span>`);
   if (triage.has_foliage >= 0.60) pills.push(`<span class="triage-pill warn">${esc(t('scan.flagFoliage'))}</span>`);
@@ -71,6 +87,43 @@ function renderTriageStrip(triage) {
   if (triage.has_narrow_spines >= 0.65) pills.push(`<span class="triage-pill">${esc(t('scan.flagNarrowSpines'))}</span>`);
   if (triage.has_clutter >= 0.60) pills.push(`<span class="triage-pill">${esc(t('scan.flagClutter'))}</span>`);
   return `<div class="triage-strip" aria-label="${esc(t('scan.triageStripAria'))}">${pills.join('')}</div>`;
+}
+
+function renderCaptureCoaching(sess) {
+  const triage = sess?.triage;
+  const tips = [];
+  if (isSuboptimalGeometry(sess, triage)) {
+    tips.push({
+      title: t('scan.coachGeometryTitle', { w: sess.image_width, h: sess.image_height }),
+      body: t('scan.coachGeometryBody'),
+    });
+  }
+  if (triage?.has_foliage >= 0.60) {
+    tips.push({
+      title: t('scan.coachFoliageTitle'),
+      body: t('scan.coachFoliageBody'),
+    });
+  }
+  if (triage?.has_glare >= 0.45) {
+    tips.push({
+      title: t('scan.coachGlareTitle'),
+      body: t('scan.coachGlareBody'),
+    });
+  }
+  if (!tips.length) return '';
+  return `
+    <div class="capture-coach" role="note">
+      <div class="capture-coach-items">
+        ${tips.map((tip) => `
+          <div class="capture-coach-item">
+            <strong>${esc(tip.title)}</strong>
+            <span>${esc(tip.body)}</span>
+          </div>
+        `).join('')}
+      </div>
+      <button type="button" class="btn btn-sm" id="btn-coach-reshoot">${esc(t('scan.coachReshootBtn'))}</button>
+    </div>
+  `;
 }
 
 export async function renderScan(container, sessionId) {
@@ -113,7 +166,7 @@ async function renderUploadView(container) {
   const quota = settings.quota || {};
   state.quota = quota;
 
-  const needsSetup = !settings.has_api_key || quota.user_key_status === 'invalid' || (!quota.has_user_key && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit);
+  const needsSetup = !settings.has_api_key || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit);
 
   container.innerHTML = `
     <div class="scan-landing-grid">
@@ -122,7 +175,7 @@ async function renderUploadView(container) {
           <h2 style="margin:0;">${esc(t('scan.landingTitle'))}</h2>
           <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
             ${renderQuotaPill(quota)}
-            ${!quota.has_user_key || quota.user_key_status === 'invalid' ? `
+            ${(!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid' ? `
               <button type="button" class="btn btn-sm btn-secondary" id="scan-btn-byok">
                 ${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}
               </button>
@@ -140,6 +193,25 @@ async function renderUploadView(container) {
             <button type="button" class="btn btn-sm btn-primary" id="scan-banner-byok">${esc(t('scan.guidedSetup'))}</button>
           </div>
         ` : ''}
+
+        <div class="capture-guide">
+          <div class="capture-guide-head">
+            <svg class="capture-guide-icon" width="24" height="18" viewBox="0 0 24 18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <rect x="1" y="1" width="22" height="16" rx="2.5"></rect>
+              <path d="M5 13V5M8.5 13V4.5M12 13V6M15.5 13V5M19 13V5.5" stroke-linecap="round"></path>
+            </svg>
+            <strong>${esc(t('scan.guideTitle'))}</strong>
+          </div>
+          <ul class="capture-guide-list">
+            <li>${esc(t('scan.guideRuleLandscape'))}</li>
+            <li>${esc(t('scan.guideRuleWidth'))}</li>
+            <li>${esc(t('scan.guideRuleClear'))}</li>
+          </ul>
+          <details class="capture-guide-details">
+            <summary>${esc(t('scan.guideDetailsSummary'))}</summary>
+            <p>${esc(t('scan.guideDetailsBody'))}</p>
+          </details>
+        </div>
 
         <div class="form-grid" style="margin-bottom:0.9rem;">
           <label class="field">${esc(t('scan.fieldMode'))}
@@ -213,12 +285,13 @@ async function renderUploadView(container) {
     const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
     if (!files.length) return;
     const scanMode = document.getElementById('scan-mode-select').value || 'full_shelf';
-    const maxDim = scanMode === 'full_shelf' ? 3400 : 2048;
+    const maxDim = scanMode === 'full_shelf' ? 3400 : 2560;
     const locationID = document.getElementById('scan-loc-select').value;
     const prog = document.getElementById('scan-progress');
     prog.style.display = 'block';
 
     const createdSessions = [];
+    let warnedPortrait = false;
     try {
       for (let i = 0; i < files.length; i++) {
         prog.textContent = files.length > 1
@@ -226,6 +299,10 @@ async function renderUploadView(container) {
           : t('scan.progressSingle', { mode: scanMode === 'full_shelf' ? t('scan.modeLabelFull') : t('scan.modeLabelSingle') });
 
         const { blob, width, height } = await resizeImageForUpload(files[i], maxDim);
+        if (!warnedPortrait && (width < 900 || height > width * 1.15)) {
+          warnedPortrait = true;
+          toast(t('scan.portraitHintToast', { w: width, h: height }));
+        }
         const fd = new FormData();
         fd.append('image', blob, `shelf-${i + 1}.jpg`);
         fd.append('width', String(width));
@@ -257,7 +334,7 @@ async function renderUploadView(container) {
   const openWizardForScan = () => {
     const r = quota.user_key_status === 'invalid'
       ? 'USER_KEY_INVALID'
-      : (!quota.has_user_key && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
+      : (!quota.has_user_key && !quota.unlimited && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
     openByokWizard({ reason: r, onConnected: () => renderUploadView(container) });
   };
   document.getElementById('scan-btn-byok')?.addEventListener('click', openWizardForScan);
@@ -363,7 +440,8 @@ function renderReviewWorkspace(container, sess) {
     </div>
 
     <div class="progress-track" style="margin-bottom:0.65rem;"><div class="progress-fill" style="width:${pct}%"></div></div>
-    ${renderTriageStrip(sess.triage)}
+    ${renderTriageStrip(sess.triage, sess)}
+    ${renderCaptureCoaching(sess)}
 
     <div class="scan-workspace">
       <div class="panel" style="padding:0.75rem;">
@@ -419,12 +497,14 @@ function renderReviewWorkspace(container, sess) {
     });
   });
 
-  document.getElementById('btn-new-scan').addEventListener('click', () => {
+  const startNewScan = () => {
     state.activeScanId = '';
     activeCandidateId = '';
     lastSessionForMode = '';
     navigate('#/scan');
-  });
+  };
+  document.getElementById('btn-new-scan').addEventListener('click', startNewScan);
+  document.getElementById('btn-coach-reshoot')?.addEventListener('click', startNewScan);
 
   document.getElementById('btn-add-missed').addEventListener('click', async () => {
     const title = prompt(t('scan.addMissedPrompt'));

@@ -36,6 +36,7 @@ type QuotaStatus struct {
 	UserKeyTier        string `json:"user_key_tier,omitempty"`
 	UserKeyStatus      string `json:"user_key_status,omitempty"`
 	ServerKeyAvailable bool   `json:"server_key_available"`
+	Unlimited          bool   `json:"unlimited,omitempty"`
 }
 
 type quotaBlockError struct {
@@ -54,6 +55,26 @@ func (s *Server) getIntSetting(ctx context.Context, key string) int {
 		return 0
 	}
 	return v
+}
+
+func (s *Server) isUnlimitedUser(ctx context.Context) bool {
+	if s.Cfg.AuthMode != "firebase" || len(s.Cfg.UnlimitedEmails) == 0 {
+		return false
+	}
+	u := auth.UserFromContext(ctx)
+	if u == nil || !u.EmailVerified {
+		return false
+	}
+	email := strings.ToLower(strings.TrimSpace(u.Email))
+	if email == "" {
+		return false
+	}
+	for _, allowed := range s.Cfg.UnlimitedEmails {
+		if email == strings.ToLower(strings.TrimSpace(allowed)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
@@ -77,6 +98,7 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 		UserKeyTier:        tier,
 		UserKeyStatus:      status,
 		ServerKeyAvailable: s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "",
+		Unlimited:          s.isUnlimitedUser(ctx),
 	}
 }
 
@@ -113,6 +135,10 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 			Code:       "EMAIL_NOT_VERIFIED",
 			Message:    "Please verify your Google account email or connect your own AI Studio API key.",
 		}
+	}
+
+	if s.isUnlimitedUser(ctx) {
+		return apiKey, keySource, noop, noop, nil
 	}
 
 	if r != nil && s.IPBurstLimiter != nil && !s.IPBurstLimiter.Allow("ip:"+clientIPFromRequest(r)) {

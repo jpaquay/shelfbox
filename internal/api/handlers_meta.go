@@ -16,13 +16,28 @@ import (
 	"github.com/jpaquay/shelfbox/internal/vision"
 )
 
+func (s *Server) blobBackend() string {
+	if strings.TrimSpace(s.Cfg.GCSBucket) != "" {
+		return "gcs"
+	}
+	return "local"
+}
+
 func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.Store.GetStats(r.Context())
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	writeJSON(w, http.StatusOK, struct {
+		db.Stats
+		StorageBackend string `json:"storage_backend"`
+		BlobBackend    string `json:"blob_backend"`
+	}{
+		Stats:          st,
+		StorageBackend: s.Store.Backend(),
+		BlobBackend:    s.blobBackend(),
+	})
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -35,6 +50,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"summary_model":      summaryModel,
 		"preferred_language": prefLang,
 		"storage_backend":    s.Store.Backend(),
+		"blob_backend":       s.blobBackend(),
 		"quota":              quota,
 	})
 }

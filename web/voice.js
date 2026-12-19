@@ -497,7 +497,7 @@ function renderVoiceQuotaBar(quota) {
     const head = dock.querySelector('.voice-dock-head');
     head?.insertAdjacentElement('afterend', bar);
   }
-  const needsBtn = !quota.has_user_key || quota.user_key_status === 'invalid';
+  const needsBtn = (!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid';
   bar.innerHTML = `
     ${renderQuotaPill(quota)}
     ${needsBtn ? `<button type="button" class="btn btn-sm btn-secondary" id="voice-byok-btn" style="padding:0.18rem 0.5rem;font-size:0.72rem;">${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}</button>` : ''}
@@ -505,7 +505,7 @@ function renderVoiceQuotaBar(quota) {
   bar.querySelector('#voice-byok-btn')?.addEventListener('click', () => {
     const r = quota.user_key_status === 'invalid'
       ? 'USER_KEY_INVALID'
-      : (!quota.has_user_key && quota.starter_voice_limit > 0 && quota.starter_voice_used >= quota.starter_voice_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
+      : (!quota.has_user_key && !quota.unlimited && quota.starter_voice_limit > 0 && quota.starter_voice_used >= quota.starter_voice_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
     openByokWizard({ reason: r, onConnected: () => refreshVoiceStatus() });
   });
 }
@@ -518,7 +518,7 @@ async function diagnoseVoiceBYOK() {
     renderVoiceQuotaBar(q);
     if (q.user_key_status === 'invalid') {
       openByokWizard({ reason: 'USER_KEY_INVALID', onConnected: () => refreshVoiceStatus() });
-    } else if (!q.has_user_key && q.server_key_available && q.starter_voice_limit > 0 && q.starter_voice_used >= q.starter_voice_limit) {
+    } else if (!q.has_user_key && !q.unlimited && q.server_key_available && q.starter_voice_limit > 0 && q.starter_voice_used >= q.starter_voice_limit) {
       openByokWizard({ reason: 'STARTER_QUOTA_EXCEEDED', onConnected: () => refreshVoiceStatus() });
     } else if (!settings.has_api_key) {
       openByokWizard({ reason: 'GEMINI_KEY_REQUIRED', onConnected: () => refreshVoiceStatus() });

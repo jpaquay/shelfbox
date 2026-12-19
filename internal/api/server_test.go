@@ -1068,3 +1068,191 @@ func TestSecurityHeadersCSPVaultFailClosedCSVAndQuotaHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsAndSettingsExposeBackendsAndScanDecodesDims(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		GeminiAPIKey:         "test-server-key",
+		AllowServerGeminiKey: true,
+		MaxUploadMB:          10,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{10, 10, 900, 100}, Title: "Test Album", ItemType: "comic", Confidence: "high"},
+		},
+	}
+	srv := NewServer(cfg, store, analyzer, nil, web.Assets)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	checkBackends := func(wantBlob string) {
+		t.Helper()
+		for _, path := range []string{"/api/stats", "/api/settings"} {
+			res, err := http.Get(ts.URL + path)
+			if err != nil || res.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s failed: err=%v res=%v", path, err, res)
+			}
+			var body struct {
+				StorageBackend string `json:"storage_backend"`
+				BlobBackend    string `json:"blob_backend"`
+			}
+			if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+				res.Body.Close()
+				t.Fatalf("decode %s: %v", path, err)
+			}
+			res.Body.Close()
+			if body.StorageBackend != "sqlite" || body.BlobBackend != wantBlob {
+				t.Fatalf("GET %s: got storage=%q blob=%q, want sqlite/%s", path, body.StorageBackend, body.BlobBackend, wantBlob)
+			}
+		}
+	}
+
+	checkBackends("local")
+	srv.Cfg.GCSBucket = "test-bucket"
+	checkBackends("gcs")
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("scan_mode", "single_shelf")
+	fw, err := mw.CreateFormFile("image", "shelf.png")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := fw.Write(testPNG); err != nil {
+		t.Fatalf("Write testPNG: %v", err)
+	}
+	_ = mw.Close()
+
+	scanRes, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &buf)
+	if err != nil || scanRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/scans failed: err=%v res=%v", err, scanRes)
+	}
+	var sess db.ScanSession
+	if err := json.NewDecoder(scanRes.Body).Decode(&sess); err != nil {
+		scanRes.Body.Close()
+		t.Fatalf("decode scan session: %v", err)
+	}
+	scanRes.Body.Close()
+	if sess.ImageWidth <= 0 || sess.ImageHeight <= 0 {
+		t.Fatalf("expected decoded image dimensions > 0, got %dx%d", sess.ImageWidth, sess.ImageHeight)
+	}
+}
+
+func TestUnlimitedEmailBypassesStarterAndDailyCaps(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:             "firebase",
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		StarterScanLimit:     1,
+		StarterVoiceLimit:    1,
+		ServerDailyScanCap:   1,
+		UnlimitedEmails:      []string{"owner@example.com"},
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{10, 10, 100, 100}, Title: "Dune", ItemType: "book", Confidence: "high"},
+		},
+	}
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	srv.Auth = nil
+
+	var curUser *auth.User
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := db.WithUserID(r.Context(), curUser.UID)
+		ctx = auth.WithUser(ctx, curUser)
+		srv.Handler().ServeHTTP(w, r.WithContext(ctx))
+	})
+	ts := httptest.NewServer(wrapped)
+	defer ts.Close()
+
+	postScan := func(mode string) *http.Response {
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		_ = mw.WriteField("scan_mode", mode)
+		fw, _ := mw.CreateFormFile("image", mode+".png")
+		_, _ = fw.Write(testPNG)
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/scans", &bodyBuf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Origin", ts.URL)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("scan POST: %v", err)
+		}
+		return res
+	}
+
+	// 1. Unverified allowlisted email is still blocked
+	curUser = &auth.User{UID: "uid-owner-unv", Email: "Owner@Example.com", EmailVerified: false}
+	rUnv := postScan("unv")
+	rUnv.Body.Close()
+	if rUnv.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unverified allowlisted email, got %d", rUnv.StatusCode)
+	}
+
+	// 2. Verified allowlisted email (case-insensitive) reports unlimited=true and bypasses starter & daily caps
+	curUser = &auth.User{UID: "uid-owner", Email: "Owner@Example.com", EmailVerified: true}
+	setRes, err := http.Get(ts.URL + "/api/settings")
+	if err != nil || setRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/settings failed: err=%v res=%v", err, setRes)
+	}
+	var setOut struct {
+		Quota QuotaStatus `json:"quota"`
+	}
+	if err := json.NewDecoder(setRes.Body).Decode(&setOut); err != nil {
+		setRes.Body.Close()
+		t.Fatalf("decode settings: %v", err)
+	}
+	setRes.Body.Close()
+	if !setOut.Quota.Unlimited {
+		t.Fatalf("expected quota.unlimited=true for allowlisted verified email, got %+v", setOut.Quota)
+	}
+
+	for i, mode := range []string{"m1", "m2", "m3"} {
+		r := postScan(mode)
+		r.Body.Close()
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("unlimited scan %d expected 201, got %d", i+1, r.StatusCode)
+		}
+	}
+	if got := srv.getIntSetting(db.WithUserID(context.Background(), "uid-owner"), settingStarterScansUsed); got != 0 {
+		t.Fatalf("expected starter_scans_used to stay 0 for unlimited user, got %d", got)
+	}
+
+	// 3. Non-allowlisted verified email still hits 402 STARTER_QUOTA_EXCEEDED after StarterScanLimit=1
+	curUser = &auth.User{UID: "uid-other", Email: "other@example.com", EmailVerified: true}
+	r1 := postScan("o1")
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("other user scan 1 expected 201, got %d", r1.StatusCode)
+	}
+	r2 := postScan("o2")
+	var quotaOut map[string]string
+	_ = json.NewDecoder(r2.Body).Decode(&quotaOut)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusPaymentRequired || quotaOut["code"] != "STARTER_QUOTA_EXCEEDED" {
+		t.Fatalf("other user scan 2 expected 402 STARTER_QUOTA_EXCEEDED, got status=%d body=%+v", r2.StatusCode, quotaOut)
+	}
+}

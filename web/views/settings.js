@@ -34,6 +34,16 @@ export async function renderSettings(container) {
   state.quota = quota;
   const currentLocale = getLocale();
   const currentTheme = getThemePreference();
+  let backendLabel = settings.storage_backend || 'sqlite';
+  if (settings.storage_backend === 'firestore') {
+    backendLabel = settings.blob_backend === 'gcs'
+      ? t('settings.backendFirestoreGcs')
+      : t('settings.backendFirestoreLocal');
+  } else if (settings.storage_backend === 'sqlite') {
+    backendLabel = settings.blob_backend === 'gcs'
+      ? t('settings.backendSqliteGcs')
+      : t('settings.backendSqliteLocal');
+  }
 
   const vaultCard = quota.has_user_key ? `
     <div class="byok-card">
@@ -65,12 +75,14 @@ export async function renderSettings(container) {
           <strong>${esc(t('settings.byokPromptTitle'))}</strong>
           <div class="muted" style="font-size:0.78rem;margin-top:0.15rem;">
             ${esc(quota.server_key_available
-              ? t('settings.byokStarterInfo', {
-                  scans: Math.max(0, (quota.starter_scans_limit || 5) - (quota.starter_scans_used || 0)),
-                  scanLimit: quota.starter_scans_limit || 5,
-                  voice: Math.max(0, (quota.starter_voice_limit || 5) - (quota.starter_voice_used || 0)),
-                  voiceLimit: quota.starter_voice_limit || 5,
-                })
+              ? (quota.unlimited
+                ? t('settings.byokUnlimitedInfo')
+                : t('settings.byokStarterInfo', {
+                    scans: Math.max(0, (quota.starter_scans_limit || 5) - (quota.starter_scans_used || 0)),
+                    scanLimit: quota.starter_scans_limit || 5,
+                    voice: Math.max(0, (quota.starter_voice_limit || 5) - (quota.starter_voice_used || 0)),
+                    voiceLimit: quota.starter_voice_limit || 5,
+                  }))
               : t('settings.byokNoKeyInfo'))}
           </div>
         </div>
@@ -144,7 +156,7 @@ export async function renderSettings(container) {
 
           <h3 style="margin-bottom:0.5rem;">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
           <p class="muted" style="margin-top:0;font-size:0.8rem;">
-            ${t('settings.storageBackendHtml', { backend: esc(settings.storage_backend || 'sqlite') })}
+            ${t('settings.storageBackendHtml', { backend: esc(backendLabel) })}
           </p>
           <div class="row-actions">
             <a href="${esc(url('/api/export/json'))}" class="btn" download>${esc(t('settings.exportJson'))}</a>

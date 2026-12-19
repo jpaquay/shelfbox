@@ -64,6 +64,8 @@ spec:
               value: "25"
             - name: SERVER_DAILY_VOICE_CAP
               value: "25"
+            - name: UNLIMITED_EMAILS
+              value: ""
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:

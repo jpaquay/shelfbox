@@ -45,6 +45,7 @@ type Config struct {
 	StarterVoiceLimit    int
 	ServerDailyScanCap   int
 	ServerDailyVoiceCap  int
+	UnlimitedEmails      []string
 	VisionModel          string
 	SummaryModel         string
 	LiveModel            string
@@ -89,6 +90,18 @@ func Load() Config {
 		}
 	}
 
+	var unlimitedEmails []string
+	if raw := strings.TrimSpace(os.Getenv("UNLIMITED_EMAILS")); raw != "" {
+		parts := strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t'
+		})
+		for _, part := range parts {
+			if e := strings.ToLower(strings.TrimSpace(part)); e != "" {
+				unlimitedEmails = append(unlimitedEmails, e)
+			}
+		}
+	}
+
 	return Config{
 		Port:                 getEnv("PORT", DefaultPort),
 		Host:                 getEnv("HOST", DefaultHost),
@@ -115,6 +128,7 @@ func Load() Config {
 		StarterVoiceLimit:    getEnvInt("STARTER_VOICE_LIMIT", 5, 0, 1000),
 		ServerDailyScanCap:   getEnvInt("SERVER_DAILY_SCAN_CAP", 25, 0, 100000),
 		ServerDailyVoiceCap:  getEnvInt("SERVER_DAILY_VOICE_CAP", 25, 0, 100000),
+		UnlimitedEmails:      unlimitedEmails,
 		VisionModel:          getEnv("GEMINI_VISION_MODEL", DefaultVisionModel),
 		SummaryModel:         getEnv("GEMINI_SUMMARY_MODEL", DefaultSummaryModel),
 		LiveModel:            getEnv("GEMINI_LIVE_MODEL", DefaultLiveModel),

@@ -41,6 +41,9 @@ export function renderQuotaPill(quota) {
     const tierLabel = quota.user_key_tier === 'paid' ? t('byok.tierPaid') : t('byok.tierFree');
     return `<span class="quota-pill ok">${esc(t('byok.pillByok', { tier: tierLabel, fp: quota.user_key_fingerprint || t('byok.pillConnected') }))}</span>`;
   }
+  if (quota.server_key_available && quota.unlimited) {
+    return `<span class="quota-pill ok">${esc(t('byok.pillUnlimited'))}</span>`;
+  }
   if (quota.server_key_available) {
     const scanLimit = quota.starter_scans_limit || 5;
     const voiceLimit = quota.starter_voice_limit || 5;
