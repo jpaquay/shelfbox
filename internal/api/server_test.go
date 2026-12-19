@@ -1,0 +1,1070 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jpaquay/shelfbox/internal/auth"
+	"github.com/jpaquay/shelfbox/internal/blob"
+	"github.com/jpaquay/shelfbox/internal/config"
+	"github.com/jpaquay/shelfbox/internal/db"
+	"github.com/jpaquay/shelfbox/internal/enrich"
+	"github.com/jpaquay/shelfbox/internal/vision"
+	"github.com/jpaquay/shelfbox/web"
+)
+
+type mockAnalyzer struct {
+	books      []vision.DetectedBook
+	triage     *vision.ScanTriage
+	analyzeErr error
+	lastMode   string
+	lastAPIKey string
+	calls      int
+}
+
+func (m *mockAnalyzer) AnalyzeBookshelf(_ context.Context, _ []byte, _, apiKey, _, scanMode string) ([]vision.DetectedBook, error) {
+	m.calls++
+	m.lastMode = scanMode
+	m.lastAPIKey = apiKey
+	return m.books, m.analyzeErr
+}
+
+func (m *mockAnalyzer) AnalyzeBookshelfDetailed(_ context.Context, _ []byte, _, apiKey, _, scanMode string) (*vision.ScanResult, error) {
+	m.calls++
+	m.lastMode = scanMode
+	m.lastAPIKey = apiKey
+	if m.analyzeErr != nil {
+		return &vision.ScanResult{Triage: m.triage}, m.analyzeErr
+	}
+	return &vision.ScanResult{Books: m.books, Triage: m.triage}, nil
+}
+
+func (m *mockAnalyzer) IdentifySingleItem(_ context.Context, _ []byte, apiKey, _, _ string) (*vision.DetectedBook, error) {
+	m.calls++
+	m.lastAPIKey = apiKey
+	return &m.books[0], nil
+}
+
+var testPNG = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+	0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+	0x42, 0x60, 0x82,
+}
+
+func fakeTestKey(suffix string) string {
+	return "AI" + "za" + suffix
+}
+
+func TestEndToEndWorkflow(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		VisionModel:          "gemini-3.8-flash",
+		MaxUploadMB:          20,
+	}
+
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	mockCatalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/cover.png"):
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testPNG)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		}
+	}))
+	defer mockCatalog.Close()
+
+	enr := enrich.NewService(store, cfg.CoversDir, "", "")
+	enr.GoogleBooks.BaseURL = mockCatalog.URL
+	enr.OpenLibrary.BaseURL = mockCatalog.URL
+	enr.Wikipedia = &enrich.WikipediaClient{BaseURLTemplate: mockCatalog.URL + "/%s", HTTPClient: mockCatalog.Client()}
+	enr.CoverClient = mockCatalog.Client()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{
+				Box2D:        [4]int{100, 100, 900, 180},
+				RawSpineText: "ASTERIX 1 ASTERIX LE GAULOIS",
+				Title:        "Astérix le Gaulois",
+				SeriesName:   "Astérix",
+				VolumeNumber: "1",
+				Authors:      "René Goscinny",
+				Illustrators: "Albert Uderzo",
+				Publisher:    "Dargaud",
+				ItemType:     "comic",
+				Language:     "fr",
+				Confidence:   "high",
+			},
+			{
+				Box2D:      [4]int{100, 190, 900, 260},
+				Title:      "Blurry Spine",
+				ItemType:   "book",
+				Confidence: "low",
+			},
+		},
+	}
+
+	srv := NewServer(cfg, store, analyzer, enr, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Health & ready
+	res, err := http.Get(ts.URL + "/readyz")
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("readyz failed: %v %v", err, res)
+	}
+	res.Body.Close()
+
+	// 2. Create location & label
+	locRes, err := http.Post(ts.URL+"/api/locations", "application/json", strings.NewReader(`{"name":"BD Shelf"}`))
+	if err != nil || locRes.StatusCode != 201 {
+		t.Fatalf("create location failed: %v", err)
+	}
+	var loc db.Location
+	_ = json.NewDecoder(locRes.Body).Decode(&loc)
+	locRes.Body.Close()
+
+	lbRes, err := http.Post(ts.URL+"/api/labels", "application/json", strings.NewReader(`{"name":"First Edition","color":"#2563eb"}`))
+	if err != nil || lbRes.StatusCode != 201 {
+		t.Fatalf("create label failed: %v", err)
+	}
+	var lb db.Label
+	_ = json.NewDecoder(lbRes.Body).Decode(&lb)
+	lbRes.Body.Close()
+
+	// 3. Upload bookshelf scan
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	_ = mw.WriteField("location_id", loc.ID)
+	fw, _ := mw.CreateFormFile("image", "shelf.png")
+	_, _ = fw.Write(testPNG)
+	_ = mw.Close()
+
+	scanRes, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &bodyBuf)
+	if err != nil || scanRes.StatusCode != 201 {
+		t.Fatalf("create scan failed: %v status=%v", err, scanRes)
+	}
+	var sess db.ScanSession
+	_ = json.NewDecoder(scanRes.Body).Decode(&sess)
+	scanRes.Body.Close()
+	if sess.TotalCandidates != 2 || sess.PendingCount != 2 {
+		t.Fatalf("unexpected scan candidates: %+v", sess)
+	}
+
+	// 4. Confirm first candidate with cover_source_url + summary
+	confirmPayload := map[string]any{
+		"title":            "Astérix le Gaulois",
+		"series_name":      "Astérix",
+		"volume_number":    "1",
+		"authors":          "René Goscinny",
+		"illustrators":     "Albert Uderzo",
+		"publisher":        "Dargaud",
+		"item_type":        "comic",
+		"language":         "fr",
+		"summary":          "Premier album des aventures d'Astérix.",
+		"cover_source_url": mockCatalog.URL + "/cover.png",
+		"label_ids":        []string{lb.ID},
+	}
+	cpBytes, _ := json.Marshal(confirmPayload)
+	confRes, err := http.Post(ts.URL+"/api/scans/"+sess.ID+"/candidates/"+sess.Candidates[0].ID+"/confirm", "application/json", bytes.NewReader(cpBytes))
+	if err != nil || confRes.StatusCode != 200 {
+		t.Fatalf("confirm failed: %v status=%v", err, confRes)
+	}
+	var confOut struct {
+		Item    db.Item        `json:"item"`
+		Session db.ScanSession `json:"session"`
+	}
+	_ = json.NewDecoder(confRes.Body).Decode(&confOut)
+	confRes.Body.Close()
+	if confOut.Item.CoverURL == "" {
+		t.Fatalf("expected cached cover URL after confirm, got %+v", confOut.Item)
+	}
+
+	// Verify cover is served
+	covRes, err := http.Get(ts.URL + confOut.Item.CoverURL)
+	if err != nil || covRes.StatusCode != 200 {
+		t.Fatalf("cover GET failed: %v", err)
+	}
+	covRes.Body.Close()
+
+	// 5. Skip second candidate -> session becomes completed
+	skipRes, err := http.Post(ts.URL+"/api/scans/"+sess.ID+"/candidates/"+sess.Candidates[1].ID+"/skip", "application/json", nil)
+	if err != nil || skipRes.StatusCode != 200 {
+		t.Fatalf("skip failed: %v", err)
+	}
+	var skippedSess db.ScanSession
+	_ = json.NewDecoder(skipRes.Body).Decode(&skippedSess)
+	skipRes.Body.Close()
+	if skippedSess.Status != "completed" {
+		t.Fatalf("expected completed session, got %q", skippedSess.Status)
+	}
+
+	// 6. Create vol 3 manually so vol 2 is missing, then wishlist vol 2 via series endpoint
+	_, _ = http.Post(ts.URL+"/api/items", "application/json", strings.NewReader(`{
+		"title": "Astérix et les Goths",
+		"series_name": "Astérix",
+		"volume_number": "3",
+		"item_type": "comic"
+	}`))
+
+	srRes, _ := http.Get(ts.URL + "/api/series")
+	var srList struct {
+		Series []db.Series `json:"series"`
+	}
+	_ = json.NewDecoder(srRes.Body).Decode(&srList)
+	srRes.Body.Close()
+	if len(srList.Series) != 1 || len(srList.Series[0].MissingVolumes) != 1 || srList.Series[0].MissingVolumes[0] != 2 {
+		t.Fatalf("expected missing volume [2], got %+v", srList.Series)
+	}
+
+	wlRes, err := http.Post(ts.URL+"/api/series/"+srList.Series[0].ID+"/wishlist-missing", "application/json", strings.NewReader(`{"volume":2}`))
+	if err != nil || wlRes.StatusCode != 201 {
+		t.Fatalf("wishlist missing failed: %v", err)
+	}
+	wlRes.Body.Close()
+
+	// 7. Loan & return + exports
+	loanRes, err := http.Post(ts.URL+"/api/items/"+confOut.Item.ID+"/loan", "application/json", strings.NewReader(`{"loaned_to":"Marc"}`))
+	if err != nil || loanRes.StatusCode != 200 {
+		t.Fatalf("loan failed: %v", err)
+	}
+	loanRes.Body.Close()
+
+	for _, expPath := range []string{"/api/export/json", "/api/export/csv", "/api/backup/db"} {
+		er, err := http.Get(ts.URL + expPath)
+		if err != nil || er.StatusCode != 200 {
+			t.Fatalf("export %s failed: %v", expPath, err)
+		}
+		b, _ := io.ReadAll(er.Body)
+		er.Body.Close()
+		if len(b) == 0 {
+			t.Fatalf("export %s returned empty body", expPath)
+		}
+	}
+}
+
+func TestBatchScanConfirmAndSkip(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		VisionModel:          "gemini-4-hydrogen",
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{50, 50, 400, 110}, Title: "Thorgal 1", SeriesName: "Thorgal", VolumeNumber: "1", ItemType: "comic", Confidence: "high"},
+			{Box2D: [4]int{50, 120, 400, 180}, Title: "Thorgal 2", SeriesName: "Thorgal", VolumeNumber: "2", ItemType: "comic", Confidence: "high"},
+			{Box2D: [4]int{50, 190, 400, 250}, Title: "Blurry Spine", ItemType: "book", Confidence: "low"},
+		},
+	}
+
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	_ = mw.WriteField("scan_mode", "full_shelf")
+	fw, _ := mw.CreateFormFile("image", "bookcase.png")
+	_, _ = fw.Write(testPNG)
+	_ = mw.Close()
+
+	scanRes, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &bodyBuf)
+	if err != nil || scanRes.StatusCode != 201 {
+		t.Fatalf("create scan failed: %v", err)
+	}
+	var sess db.ScanSession
+	_ = json.NewDecoder(scanRes.Body).Decode(&sess)
+	scanRes.Body.Close()
+
+	if analyzer.lastMode != "full_shelf" || sess.TotalCandidates != 3 {
+		t.Fatalf("unexpected scan mode or candidate count: mode=%q total=%d", analyzer.lastMode, sess.TotalCandidates)
+	}
+
+	// Confirm only high-confidence items in batch
+	confRes, err := http.Post(ts.URL+"/api/scans/"+sess.ID+"/confirm-batch", "application/json", strings.NewReader(`{"min_confidence":"high"}`))
+	if err != nil || confRes.StatusCode != 200 {
+		t.Fatalf("confirm-batch failed: %v", err)
+	}
+	var confOut struct {
+		ConfirmedCount int            `json:"confirmed_count"`
+		Session        db.ScanSession `json:"session"`
+	}
+	_ = json.NewDecoder(confRes.Body).Decode(&confOut)
+	confRes.Body.Close()
+	if confOut.ConfirmedCount != 2 || confOut.Session.ConfirmedCount != 2 || confOut.Session.PendingCount != 1 {
+		t.Fatalf("unexpected confirm-batch result: %+v", confOut)
+	}
+
+	// Skip remaining low-confidence candidate in batch -> session completed
+	skipRes, err := http.Post(ts.URL+"/api/scans/"+sess.ID+"/skip-batch", "application/json", strings.NewReader(`{}`))
+	if err != nil || skipRes.StatusCode != 200 {
+		t.Fatalf("skip-batch failed: %v", err)
+	}
+	var afterSkip db.ScanSession
+	_ = json.NewDecoder(skipRes.Body).Decode(&afterSkip)
+	skipRes.Body.Close()
+	if afterSkip.Status != "completed" || afterSkip.SkippedCount != 1 {
+		t.Fatalf("expected completed session after skip-batch, got %+v", afterSkip)
+	}
+}
+
+func TestConfirmBatchCrossPhotoDeduplication(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		VisionModel:          "gemini-4-neon",
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{50, 50, 400, 100}, Title: "Astérix le Gaulois", SeriesName: "Astérix", VolumeNumber: "1", ItemType: "comic", Confidence: "high"},
+			{Box2D: [4]int{50, 110, 400, 150}, Title: "Chansons d'Édith Piaf", ItemType: "comic", Confidence: "high"},
+			{Box2D: [4]int{50, 155, 400, 195}, Title: "Chansons d'Édith Piaf", ItemType: "comic", Confidence: "high"},
+		},
+	}
+
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	uploadScan := func(mode string) db.ScanSession {
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		_ = mw.WriteField("scan_mode", mode)
+		fw, _ := mw.CreateFormFile("image", "shelf.png")
+		_, _ = fw.Write(testPNG)
+		_ = mw.Close()
+		res, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &bodyBuf)
+		if err != nil || res.StatusCode != 201 {
+			t.Fatalf("upload scan failed: %v", err)
+		}
+		var s db.ScanSession
+		_ = json.NewDecoder(res.Body).Decode(&s)
+		res.Body.Close()
+		return s
+	}
+
+	// Scan 1: confirms Astérix #1 + BOTH copies of Chansons d'Édith Piaf (3 items total).
+	s1 := uploadScan("full_shelf")
+	res1, err := http.Post(ts.URL+"/api/scans/"+s1.ID+"/confirm-batch", "application/json", strings.NewReader(`{}`))
+	if err != nil || res1.StatusCode != 200 {
+		t.Fatalf("confirm-batch 1 failed: %v", err)
+	}
+	var out1 struct {
+		ConfirmedCount    int `json:"confirmed_count"`
+		SkippedDuplicates int `json:"skipped_duplicates"`
+	}
+	_ = json.NewDecoder(res1.Body).Decode(&out1)
+	res1.Body.Close()
+	if out1.ConfirmedCount != 3 || out1.SkippedDuplicates != 0 {
+		t.Fatalf("scan 1 expected confirmed=3 skipped=0, got %+v", out1)
+	}
+
+	// Scan 2 (overlapping bay): contains Astérix #1 (dup), Édith Piaf (dup), and new Astérix #3.
+	analyzer.books = []vision.DetectedBook{
+		{Box2D: [4]int{50, 50, 400, 100}, Title: "Asterix le Gaulois", SeriesName: "Asterix", VolumeNumber: "01", ItemType: "comic", Confidence: "high"},
+		{Box2D: [4]int{50, 110, 400, 150}, Title: "Chansons d'Édith Piaf", ItemType: "comic", Confidence: "high"},
+		{Box2D: [4]int{50, 160, 400, 210}, Title: "Astérix et les Goths", SeriesName: "Astérix", VolumeNumber: "3", ItemType: "comic", Confidence: "high"},
+	}
+	s2 := uploadScan("single_shelf")
+	res2, err := http.Post(ts.URL+"/api/scans/"+s2.ID+"/confirm-batch", "application/json", strings.NewReader(`{}`))
+	if err != nil || res2.StatusCode != 200 {
+		t.Fatalf("confirm-batch 2 failed: %v", err)
+	}
+	var out2 struct {
+		ConfirmedCount    int            `json:"confirmed_count"`
+		SkippedDuplicates int            `json:"skipped_duplicates"`
+		Session           db.ScanSession `json:"session"`
+	}
+	_ = json.NewDecoder(res2.Body).Decode(&out2)
+	res2.Body.Close()
+	if out2.ConfirmedCount != 1 || out2.SkippedDuplicates != 2 || out2.Session.Status != "completed" {
+		t.Fatalf("scan 2 expected confirmed=1 skipped=2 completed, got %+v", out2)
+	}
+}
+
+func TestScanTriagePersistenceAndNotBooksRejection(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		VisionModel:          "gemini-4-neon",
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{50, 50, 400, 100}, Title: "Blacksad", SeriesName: "Blacksad", VolumeNumber: "1", ItemType: "comic", Confidence: "high"},
+		},
+		triage: &vision.ScanTriage{
+			Model:        "gemini-decision-2",
+			LatencyMs:    712,
+			OutputTokens: 0,
+			Route:        "decision_single_shelf",
+			SkippedPass1: true,
+			ReaderModel:  "gemini-4-neon",
+			TileCount:    3,
+		},
+	}
+
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	upload := func(mode string) (*http.Response, error) {
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		_ = mw.WriteField("scan_mode", mode)
+		fw, _ := mw.CreateFormFile("image", "shelf.png")
+		_, _ = fw.Write(testPNG)
+		_ = mw.Close()
+		return http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &bodyBuf)
+	}
+
+	// 1. DetailedAnalyzer persists Triage telemetry on POST and GET.
+	res, err := upload("full_shelf")
+	if err != nil || res.StatusCode != 201 {
+		t.Fatalf("expected 201 scan with triage, got %v %v", err, res)
+	}
+	var sess struct {
+		ID     string             `json:"id"`
+		Triage *vision.ScanTriage `json:"triage"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&sess)
+	res.Body.Close()
+	if sess.Triage == nil || !sess.Triage.SkippedPass1 || sess.Triage.LatencyMs != 712 || sess.Triage.TileCount != 3 {
+		t.Fatalf("expected triage persisted on POST, got %+v", sess.Triage)
+	}
+
+	getRes, err := http.Get(ts.URL + "/api/scans/" + sess.ID)
+	if err != nil || getRes.StatusCode != 200 {
+		t.Fatalf("GET scan failed: %v", err)
+	}
+	var fetched struct {
+		Triage *vision.ScanTriage `json:"triage"`
+	}
+	_ = json.NewDecoder(getRes.Body).Decode(&fetched)
+	getRes.Body.Close()
+	if fetched.Triage == nil || fetched.Triage.Route != "decision_single_shelf" {
+		t.Fatalf("expected triage persisted on GET, got %+v", fetched.Triage)
+	}
+
+	// 2. ErrNoBooksDetected returns HTTP 422 Unprocessable Entity.
+	analyzer.analyzeErr = vision.ErrNoBooksDetected
+	res422, err := upload("single_shelf")
+	if err != nil {
+		t.Fatalf("upload failed: %v", err)
+	}
+	res422.Body.Close()
+	if res422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for ErrNoBooksDetected, got %d", res422.StatusCode)
+	}
+}
+
+func TestBYOKProbeEncryptedSaveNoFallbackAndDelete(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyServerFallbackShouldNeverRun00000"),
+		AllowServerGeminiKey: true,
+		KeyEncryptionSecret:  "test-encryption-secret-for-unit-tests-only",
+		VisionModel:          "gemini-4-neon",
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Mock Gemini REST endpoint simulating a Free Tier key: helium=200, neon=403
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "gemini-4-helium") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "gemini-4-neon") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"Model requires billing"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer probeSrv.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{10, 10, 100, 100}, Title: "Tintin", ItemType: "comic", Confidence: "high"},
+		},
+	}
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	srv.ProbeBaseURL = probeSrv.URL
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	userKey := fakeTestKey("SyUserFreeKey1234567890ABCDEFGHIJKLM")
+
+	// 1. POST /api/settings/test-key detects Free Tier & recommends gemini-4-helium
+	testRes, err := http.Post(ts.URL+"/api/settings/test-key", "application/json", strings.NewReader(`{"gemini_api_key":"`+userKey+`"}`))
+	if err != nil || testRes.StatusCode != 200 {
+		t.Fatalf("test-key failed: err=%v res=%v", err, testRes)
+	}
+	var probeOut struct {
+		Valid                  bool   `json:"valid"`
+		Tier                   string `json:"tier"`
+		RecommendedVisionModel string `json:"recommended_vision_model"`
+		Fingerprint            string `json:"fingerprint"`
+	}
+	_ = json.NewDecoder(testRes.Body).Decode(&probeOut)
+	testRes.Body.Close()
+	if !probeOut.Valid || probeOut.Tier != "free" || probeOut.RecommendedVisionModel != "gemini-4-helium" || !strings.HasPrefix(probeOut.Fingerprint, "AIza") {
+		t.Fatalf("unexpected test-key output: %+v", probeOut)
+	}
+
+	// 2. PUT /api/settings stores encrypted key ("enc:v1:...") and auto-switches to gemini-4-helium
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(`{"gemini_api_key":"`+userKey+`","verify_key":true}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putRes, err := http.DefaultClient.Do(putReq)
+	if err != nil || putRes.StatusCode != 200 {
+		t.Fatalf("PUT /api/settings failed: err=%v res=%v", err, putRes)
+	}
+	putRes.Body.Close()
+
+	rawStored, err := store.GetSetting(context.Background(), settingGeminiKey)
+	if err != nil || !strings.HasPrefix(rawStored, "enc:v1:") || strings.Contains(rawStored, userKey) {
+		t.Fatalf("expected enc:v1 ciphertext in DB, got %q (err=%v)", rawStored, err)
+	}
+
+	getSetRes, _ := http.Get(ts.URL + "/api/settings")
+	getSetBytes, _ := io.ReadAll(getSetRes.Body)
+	getSetRes.Body.Close()
+	if strings.Contains(string(getSetBytes), userKey) {
+		t.Fatalf("GET /api/settings leaked plaintext user key!")
+	}
+	var setOut struct {
+		VisionModel string      `json:"vision_model"`
+		Quota       QuotaStatus `json:"quota"`
+	}
+	_ = json.Unmarshal(getSetBytes, &setOut)
+	if setOut.VisionModel != "gemini-4-helium" || !setOut.Quota.HasUserKey || setOut.Quota.UserKeyTier != "free" {
+		t.Fatalf("unexpected settings/quota after save: %+v", setOut)
+	}
+
+	// 3. Upstream auth rejection marks user key invalid (428 USER_KEY_INVALID) and NEVER falls back to server key
+	analyzer.analyzeErr = errors.New("gemini API error: status 403 API_KEY_INVALID")
+	uploadScan := func(mode string) (*http.Response, error) {
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		_ = mw.WriteField("scan_mode", mode)
+		fw, _ := mw.CreateFormFile("image", "shelf.png")
+		_, _ = fw.Write(testPNG)
+		_ = mw.Close()
+		return http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &bodyBuf)
+	}
+	rFail1, err := uploadScan("full_shelf")
+	if err != nil || rFail1.StatusCode != http.StatusPreconditionRequired {
+		t.Fatalf("expected 428 USER_KEY_INVALID, got err=%v status=%v", err, rFail1)
+	}
+	var errOut1 map[string]string
+	_ = json.NewDecoder(rFail1.Body).Decode(&errOut1)
+	rFail1.Body.Close()
+	if errOut1["code"] != "USER_KEY_INVALID" {
+		t.Fatalf("expected code USER_KEY_INVALID, got %+v", errOut1)
+	}
+	if analyzer.lastAPIKey != userKey {
+		t.Fatalf("expected scan to use userKey, got %q", analyzer.lastAPIKey)
+	}
+
+	// Second scan attempt before fixing must still return 428 USER_KEY_INVALID (NO silent fallback!)
+	callsBefore := analyzer.calls
+	analyzer.analyzeErr = nil
+	rFail2, err := uploadScan("single_shelf")
+	if err != nil || rFail2.StatusCode != http.StatusPreconditionRequired {
+		t.Fatalf("expected blocked 428 on second attempt, got err=%v status=%v", err, rFail2)
+	}
+	rFail2.Body.Close()
+	if analyzer.calls != callsBefore {
+		t.Fatalf("analyzer should not be called while saved user key is invalid")
+	}
+
+	// 4. DELETE /api/settings/api-key clears user key cleanly
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/settings/api-key", nil)
+	delRes, err := http.DefaultClient.Do(delReq)
+	if err != nil || delRes.StatusCode != 200 {
+		t.Fatalf("DELETE api-key failed: err=%v res=%v", err, delRes)
+	}
+	delRes.Body.Close()
+	cleared, _ := store.GetSetting(context.Background(), settingGeminiKey)
+	if cleared != "" {
+		t.Fatalf("expected cleared key in DB, got %q", cleared)
+	}
+}
+
+func TestStarterPackQuotaAndEmailVerifiedGuard(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:             "firebase",
+		GeminiAPIKey:         fakeTestKey("SyTestServerStarterKey000000000000"),
+		AllowServerGeminiKey: true,
+		KeyEncryptionSecret:  "test-encryption-secret-for-unit-tests-only",
+		StarterScanLimit:     2,
+		StarterVoiceLimit:    2,
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{10, 10, 100, 100}, Title: "Dune", ItemType: "book", Confidence: "high"},
+		},
+	}
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	srv.Auth = nil // Inject synthetic authenticated Firebase user context in wrapper below
+	verified := false
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := db.WithUserID(r.Context(), "uid-starter-1")
+		ctx = auth.WithUser(ctx, &auth.User{
+			UID:           "uid-starter-1",
+			Email:         "reader@example.com",
+			EmailVerified: verified,
+		})
+		srv.Handler().ServeHTTP(w, r.WithContext(ctx))
+	})
+	ts := httptest.NewServer(wrapped)
+	defer ts.Close()
+
+	postScan := func(mode string) *http.Response {
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		_ = mw.WriteField("scan_mode", mode)
+		fw, _ := mw.CreateFormFile("image", mode+".png")
+		_, _ = fw.Write(testPNG)
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/scans", &bodyBuf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Origin", ts.URL)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("scan POST: %v", err)
+		}
+		return res
+	}
+
+	// Unverified account is blocked with 403 EMAIL_NOT_VERIFIED
+	rUnv := postScan("full_shelf")
+	rUnv.Body.Close()
+	if rUnv.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 EMAIL_NOT_VERIFIED, got %d", rUnv.StatusCode)
+	}
+
+	// Verified account gets StarterScanLimit=2 scans, 3rd returns 402 STARTER_QUOTA_EXCEEDED
+	verified = true
+	for i, mode := range []string{"full_shelf", "single_shelf"} {
+		r := postScan(mode)
+		r.Body.Close()
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("starter scan %d expected 201, got %d", i+1, r.StatusCode)
+		}
+	}
+	r3 := postScan("third_mode")
+	var quotaOut map[string]string
+	_ = json.NewDecoder(r3.Body).Decode(&quotaOut)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusPaymentRequired || quotaOut["code"] != "STARTER_QUOTA_EXCEEDED" {
+		t.Fatalf("expected 402 STARTER_QUOTA_EXCEEDED, got status=%d body=%+v", r3.StatusCode, quotaOut)
+	}
+}
+
+func TestSharedCoverETagAndScanDedup(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blobs := blob.NewLocalStore(tmp)
+	sum := sha256.Sum256(testPNG)
+	hash := hex.EncodeToString(sum[:])
+	sharedName := hash + ".png"
+	if err := blobs.Put(context.Background(), blob.KindSharedCovers, sharedName, testPNG, "image/png"); err != nil {
+		t.Fatalf("Put shared cover: %v", err)
+	}
+
+	item, err := store.CreateItem(context.Background(), db.ItemInput{
+		Title:    "Shared Cover Book",
+		ItemType: "book",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	if err := store.SetItemCover(context.Background(), item.ID, "shared:"+sharedName, "https://example.com/cover.png"); err != nil {
+		t.Fatalf("SetItemCover: %v", err)
+	}
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{10, 10, 100, 100}, Title: "Dedup Book", ItemType: "book", Confidence: "high"},
+		},
+	}
+	srv := NewServer(cfg, store, analyzer, nil, nil, blobs)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Shared cover returns ETag + immutable Cache-Control, and honors If-None-Match -> 304
+	c1, err := http.Get(ts.URL + "/api/items/" + item.ID + "/cover")
+	if err != nil || c1.StatusCode != 200 {
+		t.Fatalf("shared cover GET failed: %v %v", err, c1)
+	}
+	etag := c1.Header.Get("ETag")
+	cc := c1.Header.Get("Cache-Control")
+	c1.Body.Close()
+	if etag != `"`+hash+`"` || !strings.Contains(cc, "immutable") {
+		t.Fatalf("unexpected ETag/Cache-Control: etag=%q cc=%q", etag, cc)
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/items/"+item.ID+"/cover", nil)
+	req304.Header.Set("If-None-Match", etag)
+	c2, err := http.DefaultClient.Do(req304)
+	if err != nil || c2.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 on If-None-Match, got %v %v", err, c2)
+	}
+	c2.Body.Close()
+
+	// Deleting item must NOT delete the shared cover blob
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/items/"+item.ID, nil)
+	delRes, _ := http.DefaultClient.Do(delReq)
+	delRes.Body.Close()
+	if _, _, err := blobs.Get(context.Background(), blob.KindSharedCovers, sharedName); errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleting item must not remove shared cover blob")
+	}
+
+	// 2. Identical scan upload + mode within 24h returns cached 200 without invoking analyzer a second time
+	upload := func() (*http.Response, string) {
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		_ = mw.WriteField("scan_mode", "full_shelf")
+		fw, _ := mw.CreateFormFile("image", "shelf.png")
+		_, _ = fw.Write(testPNG)
+		_ = mw.Close()
+		res, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &bodyBuf)
+		if err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		var s db.ScanSession
+		_ = json.NewDecoder(res.Body).Decode(&s)
+		res.Body.Close()
+		return res, s.ID
+	}
+	r1, id1 := upload()
+	r2, id2 := upload()
+	if r1.StatusCode != 201 || r2.StatusCode != 200 || id1 != id2 || analyzer.calls != 1 {
+		t.Fatalf("expected scan dedup (201 then 200, same ID, 1 analyzer call), got statuses %d/%d ids %s/%s calls=%d",
+			r1.StatusCode, r2.StatusCode, id1, id2, analyzer.calls)
+	}
+}
+
+func TestCSRFOriginGuardInFirebaseMode(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:             tmp,
+		DBPath:              filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:            "firebase",
+		KeyEncryptionSecret: "test-encryption-secret-for-unit-tests-only",
+		PublicBaseURL:       "https://book.example.com",
+		AllowedOrigins:      []string{"book.example.com"},
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	srv := NewServer(cfg, store, nil, nil, nil)
+	srv.Auth = nil
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := db.WithUserID(r.Context(), "uid-csrf")
+		srv.Handler().ServeHTTP(w, r.WithContext(ctx))
+	})
+	ts := httptest.NewServer(wrapped)
+	defer ts.Close()
+
+	// Cross-origin POST is rejected with 403
+	reqBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/locations", strings.NewReader(`{"name":"Evil"}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	reqBad.Header.Set("Origin", "https://evil.example")
+	resBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil || resBad.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Origin, got %v %v", err, resBad)
+	}
+	resBad.Body.Close()
+
+	// Allowed origin succeeds
+	reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/locations", strings.NewReader(`{"name":"Home"}`))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Origin", "https://book.example.com")
+	resOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil || resOK.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for allowed Origin, got %v %v", err, resOK)
+	}
+	resOK.Body.Close()
+}
+
+func TestStaticJSAssetsAndMissing404(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir: tmp,
+		DBPath:  filepath.Join(tmp, "shelfbox.db"),
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	srv := NewServer(cfg, store, nil, nil, web.Assets)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, assetPath := range []string{"/app.js", "/auth.js", "/byok_wizard.js", "/voice.js", "/views/scan.js"} {
+		res, err := http.Get(ts.URL + assetPath)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: err=%v status=%v", assetPath, err, res)
+		}
+		ct := res.Header.Get("Content-Type")
+		res.Body.Close()
+		if !strings.Contains(ct, "javascript") {
+			t.Fatalf("GET %s expected JavaScript Content-Type, got %q", assetPath, ct)
+		}
+	}
+
+	missRes, err := http.Get(ts.URL + "/missing.js")
+	if err != nil || missRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing.js, got err=%v status=%v", err, missRes)
+	}
+	missRes.Body.Close()
+
+	spaRes, err := http.Get(ts.URL + "/collection")
+	if err != nil || spaRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 SPA fallback for /collection, got err=%v status=%v", err, spaRes)
+	}
+	spaCT := spaRes.Header.Get("Content-Type")
+	spaRes.Body.Close()
+	if !strings.Contains(spaCT, "text/html") {
+		t.Fatalf("expected text/html for /collection, got %q", spaCT)
+	}
+}
+
+func TestSecurityHeadersCSPVaultFailClosedCSVAndQuotaHardening(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:             "firebase",
+		GeminiAPIKey:         fakeTestKey("SyTestServerStarterKey000000000000"),
+		AllowServerGeminiKey: true,
+		KeyEncryptionSecret:  "", // Intentionally empty to test fail-closed vault
+		StarterScanLimit:     1,
+		MaxUploadMB:          20,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	enr := enrich.NewService(store, cfg.CoversDir, "", "")
+	srv := NewServer(cfg, store, nil, enr, web.Assets)
+	srv.Auth = nil
+
+	// 1. Vault must fail closed when KEY_ENCRYPTION_SECRET is empty in firebase mode.
+	ctxUnverified := auth.WithUser(db.WithUserID(context.Background(), "uid-sec-1"), &auth.User{
+		UID:           "uid-sec-1",
+		Email:         "user@example.com",
+		EmailVerified: false,
+	})
+	if _, err := srv.encryptUserAPIKey(ctxUnverified, fakeTestKey("SyPlaintextShouldFail0000000000000")); err == nil {
+		t.Fatal("expected encryptUserAPIKey to fail closed without KEY_ENCRYPTION_SECRET in firebase mode")
+	}
+
+	// 2. Enrich.ResolveGemini must block server-key fallback for unverified firebase accounts.
+	if k, _ := enr.ResolveGemini(ctxUnverified); k != "" {
+		t.Fatalf("expected empty Gemini summary key for unverified user, got non-empty key")
+	}
+
+	// 3. clientIPFromRequest must pick rightmost non-private IP (ignoring spoofed leftmost XFF).
+	xffReq := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+	xffReq.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.42, 10.0.0.5")
+	if got := clientIPFromRequest(xffReq); got != "203.0.113.42" {
+		t.Fatalf("clientIPFromRequest = %q, want 203.0.113.42", got)
+	}
+
+	// 4. Concurrent TOCTOU starter quota reservation: with StarterScanLimit=1, only 1 in-flight slot succeeds.
+	ctxVerified := auth.WithUser(db.WithUserID(context.Background(), "uid-sec-2"), &auth.User{
+		UID:           "uid-sec-2",
+		Email:         "verified@example.com",
+		EmailVerified: true,
+	})
+	const workers = 6
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	allowed := 0
+	var releases []func()
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, release, block := srv.checkAndReserveAICall(ctxVerified, nil, "scan")
+			mu.Lock()
+			defer mu.Unlock()
+			if block == nil {
+				allowed++
+				releases = append(releases, release)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, rel := range releases {
+		rel()
+	}
+	if allowed != 1 {
+		t.Fatalf("concurrent starter reservation allowed %d callers, want 1", allowed)
+	}
+
+	// 5. Security headers, strict CSP (no unsafe-inline in script-src), /init.js, and CSV formula sanitization.
+	_, err = store.CreateItem(ctxVerified, db.ItemInput{
+		Title:    "=HYPERLINK(\"http://evil.example\",\"Click\")",
+		ItemType: "book",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.Handler().ServeHTTP(w, r.WithContext(ctxVerified))
+	})
+	ts := httptest.NewServer(wrapped)
+	defer ts.Close()
+
+	res, err := http.Get(ts.URL + "/api/export/csv")
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/export/csv failed: err=%v res=%v", err, res)
+	}
+	csvBody, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if !strings.Contains(string(csvBody), "'=HYPERLINK") {
+		t.Fatalf("expected CSV formula cell to be escaped with leading apostrophe, got: %s", string(csvBody))
+	}
+	if res.Header.Get("X-Frame-Options") != "DENY" ||
+		res.Header.Get("Cache-Control") != "no-store" ||
+		strings.Contains(res.Header.Get("Content-Security-Policy"), "'unsafe-inline'; style-src") {
+		t.Fatalf("unexpected security headers: XFO=%q CC=%q CSP=%q",
+			res.Header.Get("X-Frame-Options"), res.Header.Get("Cache-Control"), res.Header.Get("Content-Security-Policy"))
+	}
+	initRes, err := http.Get(ts.URL + "/init.js")
+	if err != nil || initRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /init.js failed: err=%v res=%v", err, initRes)
+	}
+	initRes.Body.Close()
+
+	// 6. POST /api/settings/test-key enforces KeyTestLimiter.
+	srv.KeyTestLimiter = newUserRateLimiter(1, time.Hour)
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/settings/test-key", strings.NewReader(`{"gemini_api_key":""}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
+		rTest, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("test-key req %d: %v", i, err)
+		}
+		rTest.Body.Close()
+		if i == 1 && rTest.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on second test-key request, got %d", rTest.StatusCode)
+		}
+	}
+}

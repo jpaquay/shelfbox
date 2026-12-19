@@ -1,0 +1,22 @@
+services:
+  shelfbox:
+    build: .
+    image: shelfbox:latest
+    container_name: shelfbox
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/data"
+    volumes:
+      - ./data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

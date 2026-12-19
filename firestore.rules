@@ -1,0 +1,229 @@
+rules_version = '2';
+
+// =============================================================================
+// ShelfBox Cloud Firestore Security Rules (Firestore Standard Edition)
+// =============================================================================
+//
+// SECURITY ARCHITECTURE: ZERO-TRUST API-MEDIATED MULTI-TENANCY
+// -----------------------------------------------------------------------------
+// ShelfBox uses a strict server-mediated architecture:
+//   1. Browser/mobile clients authenticate with Firebase Auth only to obtain an
+//      ID token, which is exchanged via POST /api/auth/session for a signed
+//      HttpOnly session cookie on the Go Cloud Run backend.
+//   2. All application reads and writes flow exclusively through the Go backend
+//      REST/WebSocket API (/api/*). The frontend never bundles or invokes a
+//      client-side Firestore SDK.
+//   3. The Go backend connects to Cloud Firestore using the server-side
+//      `cloud.google.com/go/firestore` SDK with GCP service account (IAM)
+//      credentials, which bypasses client Security Rules.
+//
+// WHY DIRECT CLIENT ACCESS IS COMPLETELY LOCKED DOWN (DEFENSE-IN-DEPTH):
+// -----------------------------------------------------------------------------
+//   - Public Firebase Web Config Exposure: `/api/auth/config` intentionally
+//     serves `apiKey`, `authDomain`, `projectId`, and `appId` to the browser so
+//     Firebase Auth can sign users in. Without a hard deny-all rule set, any
+//     authenticated user (or anyone extracting the public config) could call the
+//     Firestore REST API or client SDK directly with a Firebase ID token.
+//   - Preventing Cross-Tenant Access & Raw Document Manipulation: Locking down
+//     all client access guarantees no client can ever enumerate `users/{uid}`,
+//     probe another tenant's collections, read sensitive settings (such as a
+//     user-configured Gemini API key in `users/{uid}/settings/{key}`), or
+//     mutate raw documents outside the Go backend's validation, sanitization,
+//     quota/rate-limiting, and GCS blob lifecycle logic.
+//   - Immutable Server Invariants: Fields such as `cover_path`, `image_path`,
+//     `series_id`, `confirmed_item_id`, and `updated_at` are managed solely by
+//     the Go backend and must never be directly writable by clients.
+//
+// =============================================================================
+// Assumed Data Model (Managed Exclusively by Go Backend via Server SDK)
+// =============================================================================
+//
+// Collection: _health
+// Document ID: ping
+//   Server-only health check probe read by FirestoreStore.Ping(); no client access.
+//
+// Collection: catalog_cache
+// Document ID: {docId} (normalized ISBN-13 + language cache key)
+//   Server-only global cache of public ISBN-13 metadata and cover hashes
+//   shared across tenants exclusively via the Go backend SDK; no client access.
+// Fields:
+//   - key: string (required, immutable)
+//   - isbn13: string (required)
+//   - language: string (optional)
+//   - cover_path: string (optional, server-managed blob key/hash)
+//   - cover_source_url: string (optional)
+//   - summary: string (optional)
+//   - publisher: string (optional)
+//   - published_year: int/null (optional)
+//   - page_count: int/null (optional)
+//   - updated_at: string (required, RFC3339)
+//
+// Collection: users/{uid}
+// Document ID: Firebase Auth UID
+//   Per-user tenant root container.
+//
+// Collection: users/{uid}/items
+// Document ID: {itemId}
+// Fields:
+//   - id: string (required, immutable)
+//   - title: string (required)
+//   - subtitle: string (optional)
+//   - item_type: string (required, 'book' | 'comic')
+//   - series_id: string (optional, server-resolved)
+//   - series_name: string (optional)
+//   - volume_number: string (optional)
+//   - volume_num_sort: float/null (optional)
+//   - authors: string (optional)
+//   - illustrators: string (optional)
+//   - publisher: string (optional)
+//   - published_year: int/null (optional)
+//   - isbn10: string (optional)
+//   - isbn13: string (optional)
+//   - language: string (optional)
+//   - page_count: int/null (optional)
+//   - summary: string (optional)
+//   - notes: string (optional)
+//   - location_id: string (optional)
+//   - reading_status: string (optional)
+//   - rating: int (optional)
+//   - loaned_to: string (optional)
+//   - loaned_at: string (optional, RFC3339)
+//   - loan_due_at: string (optional, RFC3339)
+//   - cover_path: string (optional, server-managed blob key)
+//   - cover_source_url: string (optional)
+//   - enrich_status: string (optional)
+//   - enrich_error: string (optional)
+//   - scan_candidate_id: string (optional)
+//   - label_ids: list<string> (optional)
+//   - created_at: string (required, RFC3339, immutable)
+//   - updated_at: string (required, RFC3339)
+//
+// Collection: users/{uid}/series
+// Document ID: {seriesId}
+// Fields:
+//   - id: string (required, immutable)
+//   - name: string (required)
+//   - name_lower: string (required, normalized lookup key)
+//   - item_type: string (required)
+//   - publisher: string (optional)
+//   - expected_total: int/null (optional)
+//   - notes: string (optional)
+//   - created_at: string (required, RFC3339, immutable)
+//   - updated_at: string (required, RFC3339)
+//
+// Collection: users/{uid}/locations
+// Document ID: {locationId}
+// Fields:
+//   - id: string (required, immutable)
+//   - name: string (required)
+//   - description: string (optional)
+//   - parent_id: string (optional)
+//   - created_at: string (required, RFC3339, immutable)
+//   - updated_at: string (required, RFC3339)
+//
+// Collection: users/{uid}/labels
+// Document ID: {labelId}
+// Fields:
+//   - id: string (required, immutable)
+//   - name: string (required)
+//   - name_lower: string (required, normalized lookup key)
+//   - color: string (optional)
+//   - created_at: string (required, RFC3339, immutable)
+//
+// Collection: users/{uid}/scan_sessions
+// Document ID: {sessionId}
+// Fields:
+//   - id: string (required, immutable)
+//   - image_path: string (required, server-managed blob key)
+//   - image_mime: string (required)
+//   - image_width: int (required)
+//   - image_height: int (required)
+//   - default_location_id: string (optional)
+//   - status: string (required)
+//   - error_message: string (optional)
+//   - model_used: string (optional)
+//   - triage_json: string (optional)
+//   - created_at: string (required, RFC3339, immutable)
+//   - updated_at: string (required, RFC3339)
+//
+// Collection: users/{uid}/scan_sessions/{sessionId}/candidates
+// Document ID: {candidateId}
+// Fields:
+//   - id: string (required, immutable)
+//   - session_id: string (required, immutable)
+//   - position: int (required)
+//   - box_ymin, box_xmin, box_ymax, box_xmax: int (required)
+//   - raw_spine_text: string (optional)
+//   - title, subtitle, series_name, volume_number: string (optional)
+//   - authors, illustrators, publisher, item_type, language, isbn: string (optional)
+//   - confidence: string (optional)
+//   - status: string (required)
+//   - confirmed_item_id: string (optional)
+//   - created_at: string (required, RFC3339, immutable)
+//   - updated_at: string (required, RFC3339)
+//
+// Collection: users/{uid}/settings
+// Document ID: {key} (e.g., gemini_api_key)
+// Fields:
+//   - value: string (sensitive user configuration; server-side only)
+//   - updated_at: string (required, RFC3339)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Server-only connectivity probe used by FirestoreStore.Ping().
+    // Direct client reads and writes are unconditionally denied.
+    match /_health/{docId} {
+      allow read, write: if false;
+    }
+
+    // Server-only global catalog cache (public ISBN-13 metadata & cover hashes
+    // shared across tenants exclusively by the Go backend via Server SDK).
+    // Direct client reads and writes are unconditionally denied.
+    match /catalog_cache/{docId} {
+      allow read, write: if false;
+    }
+
+    // Per-user tenant namespaces: all reads and writes are mediated by the
+    // Go Cloud Run backend via Admin/server SDK credentials. Direct client SDK
+    // access is denied on every collection and subcollection.
+    match /users/{uid} {
+      allow read, write: if false;
+
+      match /items/{itemId} {
+        allow read, write: if false;
+      }
+
+      match /series/{seriesId} {
+        allow read, write: if false;
+      }
+
+      match /locations/{locationId} {
+        allow read, write: if false;
+      }
+
+      match /labels/{labelId} {
+        allow read, write: if false;
+      }
+
+      match /scan_sessions/{sessionId} {
+        allow read, write: if false;
+
+        match /candidates/{candidateId} {
+          allow read, write: if false;
+        }
+      }
+
+      match /settings/{key} {
+        allow read, write: if false;
+      }
+    }
+
+    // Default deny catch-all for any other document or subcollection path.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

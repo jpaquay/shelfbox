@@ -1,0 +1,245 @@
+import { api, esc, url, state, toast, getThemePreference, setTheme } from '../app.js';
+import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
+import { getLocale, setLocale, t } from '../i18n.js';
+
+function getModelOptions() {
+  return [
+    { id: 'gemini-4-helium', label: t('settings.modelHelium') },
+    { id: 'gemini-4-neon', label: t('settings.modelNeon') },
+    { id: 'gemini-4-hydrogen', label: t('settings.modelHydrogen') },
+    { id: 'gemini-4-carbon', label: t('settings.modelCarbon') },
+    { id: 'gemini-3.8-flash', label: t('settings.modelFlash38') },
+    { id: 'gemini-3.5-flash-lite', label: t('settings.modelFlashLite35') },
+  ];
+}
+
+function renderModelSelect(name, current) {
+  const active = (current || 'gemini-4-helium').trim();
+  const options = getModelOptions();
+  const hasActive = options.some((m) => m.id === active);
+  const opts = hasActive
+    ? options
+    : [{ id: active, label: t('settings.modelCustom', { id: active }) }, ...options];
+  return `
+    <select name="${esc(name)}">
+      ${opts.map((m) => `<option value="${esc(m.id)}" ${m.id === active ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
+    </select>
+  `;
+}
+
+export async function renderSettings(container) {
+  const settings = await api('/api/settings');
+  const st = state.stats || {};
+  const quota = settings.quota || {};
+  state.quota = quota;
+  const currentLocale = getLocale();
+  const currentTheme = getThemePreference();
+
+  const vaultCard = quota.has_user_key ? `
+    <div class="byok-card">
+      <div class="byok-card-head">
+        <div>
+          <strong>${esc(t('settings.vaultTitle'))}</strong>
+          <div class="muted" style="font-size:0.78rem;margin-top:0.15rem;">
+            ${t('settings.vaultFingerprintHtml', { fp: esc(quota.user_key_fingerprint || 'AIza…') })}
+          </div>
+        </div>
+        ${renderQuotaPill(quota)}
+      </div>
+      ${quota.user_key_status === 'invalid' ? `
+        <div class="byok-banner danger" style="margin-top:0.6rem;margin-bottom:0.6rem;">
+          <span>${esc(t('settings.vaultInvalidBanner'))}</span>
+        </div>
+      ` : ''}
+      <div class="row-actions" style="margin-top:0.65rem;">
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-test-saved-key">${esc(t('settings.testSavedKey'))}</button>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-open-byok-wizard">${esc(t('settings.replaceKey'))}</button>
+        <button type="button" class="btn btn-sm btn-danger" id="btn-delete-user-key">${esc(t('settings.removeKey'))}</button>
+      </div>
+      <div id="byok-saved-probe-msg" class="byok-status-msg info" hidden></div>
+    </div>
+  ` : `
+    <div class="byok-card">
+      <div class="byok-card-head">
+        <div>
+          <strong>${esc(t('settings.byokPromptTitle'))}</strong>
+          <div class="muted" style="font-size:0.78rem;margin-top:0.15rem;">
+            ${esc(quota.server_key_available
+              ? t('settings.byokStarterInfo', {
+                  scans: Math.max(0, (quota.starter_scans_limit || 5) - (quota.starter_scans_used || 0)),
+                  scanLimit: quota.starter_scans_limit || 5,
+                  voice: Math.max(0, (quota.starter_voice_limit || 5) - (quota.starter_voice_used || 0)),
+                  voiceLimit: quota.starter_voice_limit || 5,
+                })
+              : t('settings.byokNoKeyInfo'))}
+          </div>
+        </div>
+        ${renderQuotaPill(quota)}
+      </div>
+      <div class="row-actions" style="margin-top:0.65rem;">
+        <button type="button" class="btn btn-primary" id="btn-open-byok-wizard">${esc(t('settings.connectFreeKeyBtn'))}</button>
+      </div>
+    </div>
+  `;
+
+  container.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:1rem;align-items:start;">
+      <section class="panel">
+        <h2 style="margin-top:0;">${esc(t('settings.aiSectionTitle'))}</h2>
+        ${vaultCard}
+
+        <form id="settings-form" class="form-grid">
+          <label class="field full">${esc(t('settings.fieldPasteKey'))}
+            <input type="password" name="gemini_api_key" placeholder="${esc(t('settings.pasteKeyPlaceholder'))}" autocomplete="off">
+          </label>
+          <label class="field full">${esc(t('settings.fieldVisionModel'))}
+            ${renderModelSelect('vision_model', settings.vision_model || 'gemini-4-helium')}
+          </label>
+          <label class="field full">${esc(t('settings.fieldSummaryModel'))}
+            ${renderModelSelect('summary_model', settings.summary_model || 'gemini-3.5-flash-lite')}
+          </label>
+          <label class="field full">${esc(t('settings.fieldPrefLang'))}
+            <select name="preferred_language">
+              <option value="" ${!settings.preferred_language ? 'selected' : ''}>${esc(t('settings.langAuto'))}</option>
+              <option value="fr" ${settings.preferred_language === 'fr' ? 'selected' : ''}>${esc(t('settings.langFr'))}</option>
+              <option value="en" ${settings.preferred_language === 'en' ? 'selected' : ''}>${esc(t('settings.langEn'))}</option>
+              <option value="nl" ${settings.preferred_language === 'nl' ? 'selected' : ''}>${esc(t('settings.langNl'))}</option>
+            </select>
+          </label>
+          <div class="full">
+            <button type="submit" class="btn btn-primary">${esc(t('settings.saveBtn'))}</button>
+          </div>
+        </form>
+      </section>
+
+      <div style="display:flex;flex-direction:column;gap:1rem;">
+        <section class="panel">
+          <h2 style="margin-top:0;">${esc(t('settings.prefsTitle'))}</h2>
+          <p class="muted" style="margin-top:0;font-size:0.84rem;">${esc(t('settings.prefsDesc'))}</p>
+          <div style="display:flex;flex-direction:column;gap:0.75rem;">
+            <label class="field">${esc(t('locale.label'))}
+              <select id="ui-locale-select">
+                <option value="en" ${currentLocale === 'en' ? 'selected' : ''}>${esc(t('locale.optionEn'))}</option>
+                <option value="fr" ${currentLocale === 'fr' ? 'selected' : ''}>${esc(t('locale.optionFr'))}</option>
+              </select>
+            </label>
+            <label class="field">${esc(t('theme.label'))}
+              <select id="ui-theme-select">
+                <option value="system" ${currentTheme === 'system' ? 'selected' : ''}>${esc(t('theme.system'))}</option>
+                <option value="light" ${currentTheme === 'light' ? 'selected' : ''}>${esc(t('theme.light'))}</option>
+                <option value="dark" ${currentTheme === 'dark' ? 'selected' : ''}>${esc(t('theme.dark'))}</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2 style="margin-top:0;">${esc(t('settings.enrichSectionTitle'))}</h2>
+          <p class="muted">
+            ${t('settings.missingStatsHtml', { covers: st.missing_covers || 0, summaries: st.missing_summaries || 0 })}
+          </p>
+          <div style="margin-bottom:1.25rem;">
+            <button type="button" class="btn btn-blue" id="btn-enrich-all">${esc(t('settings.fetchMissingBtn'))}</button>
+          </div>
+
+          <h3 style="margin-bottom:0.5rem;">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
+          <p class="muted" style="margin-top:0;font-size:0.8rem;">
+            ${t('settings.storageBackendHtml', { backend: esc(settings.storage_backend || 'sqlite') })}
+          </p>
+          <div class="row-actions">
+            <a href="${esc(url('/api/export/json'))}" class="btn" download>${esc(t('settings.exportJson'))}</a>
+            <a href="${esc(url('/api/export/csv'))}" class="btn" download>${esc(t('settings.exportCsv'))}</a>
+            ${settings.storage_backend === 'firestore' ? '' : `<a href="${esc(url('/api/backup/db'))}" class="btn btn-primary" download>${esc(t('settings.downloadDb'))}</a>`}
+          </div>
+        </section>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('ui-locale-select')?.addEventListener('change', (e) => {
+    setLocale(e.target.value);
+  });
+
+  document.getElementById('ui-theme-select')?.addEventListener('change', (e) => {
+    setTheme(e.target.value);
+  });
+
+  document.getElementById('btn-open-byok-wizard')?.addEventListener('click', () => {
+    openByokWizard({
+      reason: quota.user_key_status === 'invalid' ? 'USER_KEY_INVALID' : '',
+      onConnected: () => renderSettings(container),
+    });
+  });
+
+  document.getElementById('btn-test-saved-key')?.addEventListener('click', async () => {
+    const msgBox = document.getElementById('byok-saved-probe-msg');
+    if (msgBox) {
+      msgBox.hidden = false;
+      msgBox.className = 'byok-status-msg info';
+      msgBox.textContent = t('settings.probingSavedKey');
+    }
+    try {
+      const res = await api('/api/settings/test-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ use_saved: true }),
+      });
+      if (msgBox) {
+        msgBox.className = `byok-status-msg ${res.valid ? 'info' : 'error'}`;
+        msgBox.textContent = res.message || (res.valid ? t('settings.savedKeyValid') : t('settings.savedKeyInvalid'));
+      }
+      if (!res.valid) renderSettings(container);
+    } catch (err) {
+      if (msgBox) {
+        msgBox.className = 'byok-status-msg error';
+        msgBox.textContent = err.message;
+      }
+    }
+  });
+
+  document.getElementById('btn-delete-user-key')?.addEventListener('click', async () => {
+    try {
+      await api('/api/settings/api-key', { method: 'DELETE' });
+      toast(t('settings.removedKeyToast'));
+      renderSettings(container);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  document.getElementById('settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = {
+      vision_model: fd.get('vision_model'),
+      summary_model: fd.get('summary_model'),
+      preferred_language: fd.get('preferred_language'),
+    };
+    const key = fd.get('gemini_api_key').trim();
+    if (key) {
+      payload.gemini_api_key = key;
+      payload.verify_key = true;
+    }
+
+    try {
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      toast(t('settings.savedToast'));
+      renderSettings(container);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  document.getElementById('btn-enrich-all').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/enrich/missing', { method: 'POST' });
+      toast(t('settings.queuedEnrichToast', { count: res.queued }));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}

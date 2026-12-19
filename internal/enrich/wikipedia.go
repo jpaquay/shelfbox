@@ -1,0 +1,191 @@
+package enrich
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+type WikipediaClient struct {
+	// BaseURLTemplate formats language code into base URL, e.g. "https://%s.wikipedia.org".
+	BaseURLTemplate string
+	HTTPClient      *http.Client
+}
+
+type wikiSummaryResp struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Extract     string `json:"extract"`
+	Thumbnail   *struct {
+		Source string `json:"source"`
+	} `json:"thumbnail"`
+	OriginalImage *struct {
+		Source string `json:"source"`
+	} `json:"originalimage"`
+}
+
+func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+	langs := orderedWikiLangs(q.Language)
+	searchText := strings.TrimSpace(q.Title)
+	if q.SeriesName != "" && !strings.Contains(strings.ToLower(searchText), strings.ToLower(q.SeriesName)) {
+		searchText = strings.TrimSpace(q.SeriesName + " " + searchText)
+	}
+	if searchText == "" {
+		return nil, nil
+	}
+
+	tmpl := c.BaseURLTemplate
+	if tmpl == "" {
+		tmpl = "https://%s.wikipedia.org"
+	}
+
+	var out []MetadataCandidate
+	for _, lang := range langs {
+		base := fmt.Sprintf(tmpl, lang)
+		titles, err := c.openSearch(ctx, base, searchText)
+		if err != nil || len(titles) == 0 {
+			continue
+		}
+		for i, t := range titles {
+			if i >= 2 {
+				break
+			}
+			sum, err := c.fetchSummary(ctx, base, t)
+			if err != nil || sum == nil || strings.TrimSpace(sum.Extract) == "" {
+				continue
+			}
+			// Filter obvious disambiguation pages
+			if strings.Contains(strings.ToLower(sum.Description), "disambiguation") ||
+				strings.Contains(strings.ToLower(sum.Description), "homonymie") ||
+				strings.Contains(strings.ToLower(sum.Description), "doorverwijspagina") {
+				continue
+			}
+			cand := MetadataCandidate{
+				Source:   "wikipedia_" + lang,
+				Title:    strings.TrimSpace(sum.Title),
+				Language: lang,
+				Summary:  cleanSummary(sum.Extract),
+			}
+			// Only attach Wikipedia images when the article is clearly about a book/comic/album
+			// (avoids grabbing unrelated Commons photos for homonyms like "Carton jaune" or "John May").
+			if isLikelyBookArticle(sum.Description, sum.Extract) {
+				imgURL := ""
+				if sum.OriginalImage != nil && sum.OriginalImage.Source != "" {
+					imgURL = sum.OriginalImage.Source
+				} else if sum.Thumbnail != nil && sum.Thumbnail.Source != "" {
+					imgURL = sum.Thumbnail.Source
+				}
+				if imgURL != "" && !strings.HasSuffix(strings.ToLower(imgURL), ".svg") {
+					cand.CoverURL = imgURL
+				}
+			}
+			out = append(out, cand)
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (c *WikipediaClient) openSearch(ctx context.Context, base, query string) ([]string, error) {
+	params := url.Values{}
+	params.Set("action", "opensearch")
+	params.Set("search", query)
+	params.Set("limit", "3")
+	params.Set("namespace", "0")
+	params.Set("format", "json")
+
+	endpoint := fmt.Sprintf("%s/w/api.php?%s", strings.TrimRight(base, "/"), params.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("wikipedia opensearch HTTP %d", resp.StatusCode)
+	}
+
+	// OpenSearch returns [query, [titles], [descriptions], [urls]]
+	var raw []json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&raw); err != nil {
+		return nil, err
+	}
+	if len(raw) < 2 {
+		return nil, nil
+	}
+	var titles []string
+	if err := json.Unmarshal(raw[1], &titles); err != nil {
+		return nil, err
+	}
+	return titles, nil
+}
+
+func (c *WikipediaClient) fetchSummary(ctx context.Context, base, pageTitle string) (*wikiSummaryResp, error) {
+	escaped := url.PathEscape(strings.ReplaceAll(pageTitle, " ", "_"))
+	endpoint := fmt.Sprintf("%s/api/rest_v1/page/summary/%s", strings.TrimRight(base, "/"), escaped)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("wikipedia summary HTTP %d", resp.StatusCode)
+	}
+
+	var parsed wikiSummaryResp
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	return &parsed, nil
+}
+
+func orderedWikiLangs(preferred string) []string {
+	preferred = strings.ToLower(strings.TrimSpace(preferred))
+	defaults := []string{"fr", "en", "nl"}
+	if preferred != "fr" && preferred != "en" && preferred != "nl" {
+		if len(preferred) == 2 && preferred[0] >= 'a' && preferred[0] <= 'z' && preferred[1] >= 'a' && preferred[1] <= 'z' {
+			return append([]string{preferred}, defaults...)
+		}
+		return defaults
+	}
+	out := []string{preferred}
+	for _, d := range defaults {
+		if d != preferred {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func isLikelyBookArticle(desc, extract string) bool {
+	text := strings.ToLower(desc + " " + extract)
+	keywords := []string{
+		"bande dessinée", "album", "roman", "livre", "ouvrage", "essai", "manga",
+		"comic", "graphic novel", "novel", "book", "non-fiction", "anthology",
+		"encyclopédie", "scénario", "dessinateur", "publié", "published", "éditions",
+		"stripalbum", "stripreeks", "boek", "tome", "volume",
+	}
+	for _, kw := range keywords {
+		if strings.Contains(text, kw) {
+			return true
+		}
+	}
+	return false
+}

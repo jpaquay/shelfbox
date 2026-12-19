@@ -1,0 +1,89 @@
+package blob
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/jpaquay/shelfbox/internal/db"
+)
+
+func TestLocalStorePutGetExistsDeleteAndTraversalGuard(t *testing.T) {
+	ctx := context.Background()
+	st := NewLocalStore(t.TempDir())
+	defer st.Close()
+
+	payload := bytes.Repeat([]byte("A"), 128)
+	if err := st.Put(ctx, KindCovers, "book1.jpg", payload, "image/jpeg"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if !st.Exists(ctx, KindCovers, "book1.jpg") {
+		t.Fatal("expected Exists=true")
+	}
+
+	got, ct, err := st.Get(ctx, KindCovers, "book1.jpg")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("retrieved payload mismatch")
+	}
+	if ct == "" {
+		t.Fatal("expected non-empty content type")
+	}
+
+	if err := st.Delete(ctx, KindCovers, "book1.jpg"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if st.Exists(ctx, KindCovers, "book1.jpg") {
+		t.Fatal("expected Exists=false after delete")
+	}
+	if _, _, err := st.Get(ctx, KindCovers, "book1.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist after delete, got %v", err)
+	}
+
+	// Path traversal names collapse to filepath.Base or fail validation cleanly.
+	if err := st.Put(ctx, "invalid", "x.jpg", payload, "image/jpeg"); err == nil {
+		t.Fatal("expected invalid kind error")
+	}
+	if err := st.Put(ctx, KindCovers, "..", payload, "image/jpeg"); err == nil {
+		t.Fatal("expected invalid filename error")
+	}
+}
+
+func TestGCSObjectKeyScoping(t *testing.T) {
+	g := &GCSStore{bucket: "test-bucket"}
+	keyDefault, err := g.objectKey(db.WithUserID(context.Background(), db.DefaultUserID), KindCovers, "../evil/book.png")
+	if err != nil {
+		t.Fatalf("objectKey default: %v", err)
+	}
+	if keyDefault != "covers/book.png" {
+		t.Fatalf("expected sanitized covers/book.png, got %q", keyDefault)
+	}
+
+	keyUser, err := g.objectKey(db.WithUserID(context.Background(), "uid-123"), KindScans, "scan1.jpg")
+	if err != nil {
+		t.Fatalf("objectKey user: %v", err)
+	}
+	if keyUser != "scans/uid-123/scan1.jpg" {
+		t.Fatalf("expected scans/uid-123/scan1.jpg, got %q", keyUser)
+	}
+
+	keyCoverUser, err := g.objectKey(db.WithUserID(context.Background(), "uid-123"), KindCovers, "cover1.jpg")
+	if err != nil {
+		t.Fatalf("objectKey user cover: %v", err)
+	}
+	if keyCoverUser != "users/uid-123/covers/cover1.jpg" {
+		t.Fatalf("expected users/uid-123/covers/cover1.jpg, got %q", keyCoverUser)
+	}
+
+	keyShared, err := g.objectKey(db.WithUserID(context.Background(), "uid-123"), KindSharedCovers, "abc123.jpg")
+	if err != nil {
+		t.Fatalf("objectKey shared: %v", err)
+	}
+	if keyShared != "shared/covers/abc123.jpg" {
+		t.Fatalf("expected shared/covers/abc123.jpg, got %q", keyShared)
+	}
+}

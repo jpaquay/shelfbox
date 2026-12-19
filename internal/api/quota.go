@@ -1,0 +1,251 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/jpaquay/shelfbox/internal/auth"
+	"github.com/jpaquay/shelfbox/internal/crypto"
+	"github.com/jpaquay/shelfbox/internal/db"
+)
+
+const (
+	settingGeminiKey           = "gemini_api_key"
+	settingGeminiFingerprint   = "gemini_key_fingerprint"
+	settingGeminiTier          = "gemini_key_tier"
+	settingGeminiKeyStatus     = "gemini_key_status"
+	settingStarterScansUsed    = "starter_scans_used"
+	settingStarterVoiceUsed    = "starter_voice_used"
+	settingVisionModel         = "vision_model"
+	settingSummaryModel        = "summary_model"
+	settingPreferredLanguage   = "preferred_language"
+)
+
+// QuotaStatus summarizes the user's starter pack allowance and BYOK key state (never returning raw keys).
+type QuotaStatus struct {
+	StarterScansUsed   int    `json:"starter_scans_used"`
+	StarterScansLimit  int    `json:"starter_scans_limit"`
+	StarterVoiceUsed   int    `json:"starter_voice_used"`
+	StarterVoiceLimit  int    `json:"starter_voice_limit"`
+	HasUserKey         bool   `json:"has_user_key"`
+	UserKeyFingerprint string `json:"user_key_fingerprint,omitempty"`
+	UserKeyTier        string `json:"user_key_tier,omitempty"`
+	UserKeyStatus      string `json:"user_key_status,omitempty"`
+	ServerKeyAvailable bool   `json:"server_key_available"`
+}
+
+type quotaBlockError struct {
+	HTTPStatus int
+	Code       string
+	Message    string
+}
+
+func (s *Server) getIntSetting(ctx context.Context, key string) int {
+	raw, err := s.Store.GetSetting(ctx, key)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
+	_, source, _, _, _ := s.resolveGeminiConfig(ctx)
+	fp, _ := s.Store.GetSetting(ctx, settingGeminiFingerprint)
+	tier, _ := s.Store.GetSetting(ctx, settingGeminiTier)
+	status, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus)
+
+	hasUserKey := source == "settings"
+	if hasUserKey && status == "" {
+		status = "valid"
+	}
+
+	return QuotaStatus{
+		StarterScansUsed:   s.getIntSetting(ctx, settingStarterScansUsed),
+		StarterScansLimit:  s.Cfg.StarterScanLimit,
+		StarterVoiceUsed:   s.getIntSetting(ctx, settingStarterVoiceUsed),
+		StarterVoiceLimit:  s.Cfg.StarterVoiceLimit,
+		HasUserKey:         hasUserKey,
+		UserKeyFingerprint: fp,
+		UserKeyTier:        tier,
+		UserKeyStatus:      status,
+		ServerKeyAvailable: s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "",
+	}
+}
+
+func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kind string) (apiKey string, keySource string, commit func(), release func(), block *quotaBlockError) {
+	noop := func() {}
+	apiKey, keySource, _, _, _ = s.resolveGeminiConfig(ctx)
+	if strings.TrimSpace(apiKey) == "" {
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusPreconditionRequired,
+			Code:       "GEMINI_KEY_REQUIRED",
+			Message:    "Connect your free Google AI Studio API key in Settings to use ShelfBox AI.",
+		}
+	}
+
+	if keySource == "settings" {
+		if st, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus); st == "invalid" {
+			return "", "", noop, noop, &quotaBlockError{
+				HTTPStatus: http.StatusPreconditionRequired,
+				Code:       "USER_KEY_INVALID",
+				Message:    "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.",
+			}
+		}
+		return apiKey, keySource, noop, noop, nil
+	}
+
+	// Server-hosted key path ("env")
+	if s.Cfg.AuthMode != "firebase" {
+		return apiKey, keySource, noop, noop, nil
+	}
+
+	if !auth.IsEmailVerified(ctx) {
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "EMAIL_NOT_VERIFIED",
+			Message:    "Please verify your Google account email or connect your own AI Studio API key.",
+		}
+	}
+
+	if r != nil && s.IPBurstLimiter != nil && !s.IPBurstLimiter.Allow("ip:"+clientIPFromRequest(r)) {
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusTooManyRequests,
+			Code:       "IP_RATE_LIMITED",
+			Message:    "Too many AI requests from this network. Try again shortly or connect your own AI Studio API key.",
+		}
+	}
+
+	uid := db.UserIDFromContext(ctx)
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+
+	settingKey := settingStarterScansUsed
+	limit := s.Cfg.StarterScanLimit
+	dailyLimiter := s.DailyScanLimiter
+	dailyKey := "global:scan"
+	exceededMsg := "Your free starter scans are used up. Connect your own free Google AI Studio key in 60 seconds to continue."
+	capMsg := "Shared starter scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	if kind == "voice" {
+		settingKey = settingStarterVoiceUsed
+		limit = s.Cfg.StarterVoiceLimit
+		dailyLimiter = s.DailyVoiceLimiter
+		dailyKey = "global:voice"
+		exceededMsg = "Your free starter voice pack is used up. Connect your own free Google AI Studio key in 60 seconds to continue."
+		capMsg = "Shared starter voice capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	}
+
+	// Atomically check persisted usage + in-flight reservations to prevent concurrent TOCTOU bypasses.
+	slotKey := uid + ":" + kind
+	s.quotaMu.Lock()
+	if s.inFlightStarter == nil {
+		s.inFlightStarter = make(map[string]int)
+	}
+	used := s.getIntSetting(ctx, settingKey)
+	inFlight := s.inFlightStarter[slotKey]
+	if limit > 0 && used+inFlight >= limit {
+		s.quotaMu.Unlock()
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusPaymentRequired,
+			Code:       "STARTER_QUOTA_EXCEEDED",
+			Message:    exceededMsg,
+		}
+	}
+	if dailyLimiter != nil && !dailyLimiter.Allow(dailyKey) {
+		s.quotaMu.Unlock()
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       "SERVER_DAILY_CAP_REACHED",
+			Message:    capMsg,
+		}
+	}
+	s.inFlightStarter[slotKey] = inFlight + 1
+	s.quotaMu.Unlock()
+
+	var finalizeOnce sync.Once
+	releaseSlot := func(persist bool) {
+		finalizeOnce.Do(func() {
+			s.quotaMu.Lock()
+			defer s.quotaMu.Unlock()
+			if persist {
+				cur := s.getIntSetting(ctx, settingKey)
+				_ = s.Store.SetSetting(ctx, settingKey, strconv.Itoa(cur+1))
+			}
+			if n := s.inFlightStarter[slotKey]; n <= 1 {
+				delete(s.inFlightStarter, slotKey)
+			} else {
+				s.inFlightStarter[slotKey] = n - 1
+			}
+		})
+	}
+	commit = func() { releaseSlot(true) }
+	release = func() { releaseSlot(false) }
+	return apiKey, keySource, commit, release, nil
+}
+
+func (s *Server) markUserKeyInvalidIfAuthError(ctx context.Context, keySource string, err error) (handled bool) {
+	if err == nil || keySource != "settings" {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "api_key_invalid") ||
+		strings.Contains(lower, "api key not valid") ||
+		strings.Contains(lower, "permission_denied") ||
+		strings.Contains(lower, "status 401") ||
+		strings.Contains(lower, "status 403") {
+		_ = s.Store.SetSetting(ctx, settingGeminiKeyStatus, "invalid")
+		return true
+	}
+	return false
+}
+
+func writeCodeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": crypto.RedactSecrets(msg),
+		"code":  code,
+	})
+}
+
+func (s *Server) encryptUserAPIKey(ctx context.Context, plaintext string) (string, error) {
+	plaintext = strings.TrimSpace(plaintext)
+	if plaintext == "" {
+		return "", nil
+	}
+	uid := db.UserIDFromContext(ctx)
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	if s.Vault == nil {
+		if s.Cfg.AuthMode == "firebase" || s.Cfg.StorageBackend == "firestore" {
+			return "", errors.New("BYOK encryption vault unavailable: KEY_ENCRYPTION_SECRET is required")
+		}
+		return plaintext, nil
+	}
+	return s.Vault.Encrypt(uid, settingGeminiKey, plaintext)
+}
+
+func (s *Server) decryptUserAPIKey(ctx context.Context, stored string) (string, error) {
+	stored = strings.TrimSpace(stored)
+	if stored == "" {
+		return "", nil
+	}
+	uid := db.UserIDFromContext(ctx)
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	if s.Vault == nil {
+		if s.Cfg.AuthMode == "firebase" || s.Cfg.StorageBackend == "firestore" {
+			return "", errors.New("BYOK encryption vault unavailable: KEY_ENCRYPTION_SECRET is required")
+		}
+		return stored, nil
+	}
+	return s.Vault.Decrypt(uid, settingGeminiKey, stored)
+}

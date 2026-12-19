@@ -1,0 +1,894 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+var (
+	validItemTypes = map[string]bool{
+		"book":          true,
+		"comic":         true,
+		"manga":         true,
+		"graphic_novel": true,
+		"magazine":      true,
+	}
+	validReadingStatuses = map[string]bool{
+		"unread":    true,
+		"reading":   true,
+		"read":      true,
+		"abandoned": true,
+		"wishlist":  true,
+	}
+	numRe = regexp.MustCompile(`(\d+(?:\.\d+)?)`)
+)
+
+func normalizeItemType(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if validItemTypes[v] {
+		return v
+	}
+	return "book"
+}
+
+func normalizeReadingStatus(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if validReadingStatuses[v] {
+		return v
+	}
+	return "unread"
+}
+
+func parseVolumeSort(vol string) *float64 {
+	vol = strings.TrimSpace(vol)
+	if vol == "" {
+		return nil
+	}
+	// Special issues like "HS1" shouldn't collide with main series #1 in integer gap detection,
+	// so only parse pure numbers or standard Tome/Vol/# prefixes for volume_num_sort.
+	lower := strings.ToLower(vol)
+	if strings.Contains(lower, "hs") || strings.Contains(lower, "hors") || strings.Contains(lower, "special") {
+		return nil
+	}
+	m := numRe.FindStringSubmatch(vol)
+	if len(m) < 2 {
+		return nil
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil
+	}
+	return &f
+}
+
+func cleanISBN(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(strings.TrimSpace(s)) {
+		if (r >= '0' && r <= '9') || r == 'X' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeFTSQuery(q string) string {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return ""
+	}
+	fields := strings.Fields(q)
+	var terms []string
+	for _, f := range fields {
+		f = strings.ReplaceAll(f, `"`, "")
+		f = strings.TrimSpace(f)
+		if f != "" {
+			terms = append(terms, `"`+f+`"*`)
+		}
+	}
+	return strings.Join(terms, " AND ")
+}
+
+func (s *SQLiteStore) ensureSeriesTx(ctx context.Context, tx *sql.Tx, seriesName, itemType, publisher string) (string, error) {
+	seriesName = strings.TrimSpace(seriesName)
+	if seriesName == "" {
+		return "", nil
+	}
+	var id string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM series WHERE name = ? COLLATE NOCASE`, seriesName).Scan(&id)
+	if err == nil {
+		if publisher != "" {
+			_, _ = tx.ExecContext(ctx,
+				`UPDATE series SET publisher = CASE WHEN publisher = '' THEN ? ELSE publisher END, updated_at = ? WHERE id = ?`,
+				publisher, nowRFC3339(), id,
+			)
+		}
+		return id, nil
+	}
+	if err != sql.ErrNoRows {
+		return "", err
+	}
+
+	id = newID()
+	now := nowRFC3339()
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO series(id, name, item_type, publisher, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, id, seriesName, normalizeItemType(itemType), strings.TrimSpace(publisher), now, now)
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (s *SQLiteStore) setItemLabelsTx(ctx context.Context, tx *sql.Tx, itemID string, labelIDs []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM item_labels WHERE item_id = ?`, itemID); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for _, lid := range labelIDs {
+		lid = strings.TrimSpace(lid)
+		if lid == "" || seen[lid] {
+			continue
+		}
+		seen[lid] = true
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_labels(item_id, label_id) VALUES (?, ?)`, itemID, lid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CreateItem inserts a new book or comic strip into SQLite, linking series and labels.
+func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, error) {
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
+	}
+
+	itemType := normalizeItemType(in.ItemType)
+	readingStatus := normalizeReadingStatus(in.ReadingStatus)
+	rating := in.Rating
+	if rating < 0 {
+		rating = 0
+	} else if rating > 5 {
+		rating = 5
+	}
+
+	isbn10 := cleanISBN(in.ISBN10)
+	isbn13 := cleanISBN(in.ISBN13)
+	if len(isbn10) == 13 && isbn13 == "" {
+		isbn13 = isbn10
+		isbn10 = ""
+	}
+	if len(isbn13) == 10 && isbn10 == "" {
+		isbn10 = isbn13
+		isbn13 = ""
+	}
+
+	enrichStatus := strings.TrimSpace(in.EnrichStatus)
+	if enrichStatus == "" {
+		enrichStatus = "pending"
+	}
+
+	volSort := parseVolumeSort(in.VolumeNumber)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	seriesID, err := s.ensureSeriesTx(ctx, tx, in.SeriesName, itemType, in.Publisher)
+	if err != nil {
+		return nil, err
+	}
+
+	id := newID()
+	now := nowRFC3339()
+
+	var volSortVal any
+	if volSort != nil {
+		volSortVal = *volSort
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO items(
+			id, title, subtitle, item_type, series_id, series_name, volume_number, volume_num_sort,
+			authors, illustrators, publisher, published_year, isbn10, isbn13, language, page_count,
+			summary, notes, location_id, reading_status, rating, loaned_to, loaned_at, loan_due_at,
+			cover_source_url, enrich_status, scan_candidate_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		id,
+		title,
+		strings.TrimSpace(in.Subtitle),
+		itemType,
+		nullIfEmpty(seriesID),
+		strings.TrimSpace(in.SeriesName),
+		strings.TrimSpace(in.VolumeNumber),
+		volSortVal,
+		strings.TrimSpace(in.Authors),
+		strings.TrimSpace(in.Illustrators),
+		strings.TrimSpace(in.Publisher),
+		in.PublishedYear,
+		isbn10,
+		isbn13,
+		strings.ToLower(strings.TrimSpace(in.Language)),
+		in.PageCount,
+		strings.TrimSpace(in.Summary),
+		strings.TrimSpace(in.Notes),
+		nullIfEmpty(in.LocationID),
+		readingStatus,
+		rating,
+		strings.TrimSpace(in.LoanedTo),
+		strings.TrimSpace(in.LoanedAt),
+		strings.TrimSpace(in.LoanDueAt),
+		strings.TrimSpace(in.CoverSourceURL),
+		enrichStatus,
+		nullIfEmpty(in.ScanCandidateID),
+		now,
+		now,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.setItemLabelsTx(ctx, tx, id, in.LabelIDs); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetItem(ctx, id)
+}
+
+// UpdateItem updates all mutable fields of an existing item.
+func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (*Item, error) {
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
+	}
+
+	itemType := normalizeItemType(in.ItemType)
+	readingStatus := normalizeReadingStatus(in.ReadingStatus)
+	rating := in.Rating
+	if rating < 0 {
+		rating = 0
+	} else if rating > 5 {
+		rating = 5
+	}
+
+	isbn10 := cleanISBN(in.ISBN10)
+	isbn13 := cleanISBN(in.ISBN13)
+	volSort := parseVolumeSort(in.VolumeNumber)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	seriesID, err := s.ensureSeriesTx(ctx, tx, in.SeriesName, itemType, in.Publisher)
+	if err != nil {
+		return nil, err
+	}
+
+	var volSortVal any
+	if volSort != nil {
+		volSortVal = *volSort
+	}
+
+	enrichStatus := strings.TrimSpace(in.EnrichStatus)
+	if enrichStatus == "" {
+		enrichStatus = "manual"
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE items SET
+			title = ?, subtitle = ?, item_type = ?, series_id = ?, series_name = ?,
+			volume_number = ?, volume_num_sort = ?, authors = ?, illustrators = ?,
+			publisher = ?, published_year = ?, isbn10 = ?, isbn13 = ?, language = ?,
+			page_count = ?, summary = ?, notes = ?, location_id = ?, reading_status = ?,
+			rating = ?, loaned_to = ?, loaned_at = ?, loan_due_at = ?,
+			cover_source_url = CASE WHEN ? != '' THEN ? ELSE cover_source_url END,
+			enrich_status = ?, updated_at = ?
+		WHERE id = ?
+	`,
+		title,
+		strings.TrimSpace(in.Subtitle),
+		itemType,
+		nullIfEmpty(seriesID),
+		strings.TrimSpace(in.SeriesName),
+		strings.TrimSpace(in.VolumeNumber),
+		volSortVal,
+		strings.TrimSpace(in.Authors),
+		strings.TrimSpace(in.Illustrators),
+		strings.TrimSpace(in.Publisher),
+		in.PublishedYear,
+		isbn10,
+		isbn13,
+		strings.ToLower(strings.TrimSpace(in.Language)),
+		in.PageCount,
+		strings.TrimSpace(in.Summary),
+		strings.TrimSpace(in.Notes),
+		nullIfEmpty(in.LocationID),
+		readingStatus,
+		rating,
+		strings.TrimSpace(in.LoanedTo),
+		strings.TrimSpace(in.LoanedAt),
+		strings.TrimSpace(in.LoanDueAt),
+		strings.TrimSpace(in.CoverSourceURL),
+		strings.TrimSpace(in.CoverSourceURL),
+		enrichStatus,
+		nowRFC3339(),
+		id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+
+	if in.LabelIDs != nil {
+		if err := s.setItemLabelsTx(ctx, tx, id, in.LabelIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetItem(ctx, id)
+}
+
+// DeleteItem removes an item by ID.
+func (s *SQLiteStore) DeleteItem(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetItemEnrichment updates cover/summary enrichment fields without touching user fields unless empty.
+func (s *SQLiteStore) SetItemEnrichment(ctx context.Context, id, coverPath, coverSourceURL, summary, isbn10, isbn13, publisher string, year, pageCount *int, status, errMsg string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE items SET
+			cover_path = CASE WHEN ? != '' THEN ? ELSE cover_path END,
+			cover_source_url = CASE WHEN ? != '' THEN ? ELSE cover_source_url END,
+			summary = CASE WHEN summary = '' AND ? != '' THEN ? ELSE summary END,
+			isbn10 = CASE WHEN isbn10 = '' AND ? != '' THEN ? ELSE isbn10 END,
+			isbn13 = CASE WHEN isbn13 = '' AND ? != '' THEN ? ELSE isbn13 END,
+			publisher = CASE WHEN publisher = '' AND ? != '' THEN ? ELSE publisher END,
+			published_year = CASE WHEN published_year IS NULL AND ? IS NOT NULL THEN ? ELSE published_year END,
+			page_count = CASE WHEN page_count IS NULL AND ? IS NOT NULL THEN ? ELSE page_count END,
+			enrich_status = ?,
+			enrich_error = ?,
+			updated_at = ?
+		WHERE id = ?
+	`,
+		coverPath, coverPath,
+		coverSourceURL, coverSourceURL,
+		summary, summary,
+		isbn10, isbn10,
+		isbn13, isbn13,
+		publisher, publisher,
+		year, year,
+		pageCount, pageCount,
+		status, errMsg, nowRFC3339(), id,
+	)
+	return err
+}
+
+// SetItemCover explicitly sets an item's local cover path.
+func (s *SQLiteStore) SetItemCover(ctx context.Context, id, coverPath, sourceURL string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE items SET cover_path = ?, cover_source_url = CASE WHEN ? != '' THEN ? ELSE cover_source_url END, updated_at = ?
+		WHERE id = ?
+	`, coverPath, sourceURL, sourceURL, nowRFC3339(), id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClearItemCover clears both cover_path and cover_source_url on an item.
+func (s *SQLiteStore) ClearItemCover(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE items SET cover_path = '', cover_source_url = '', updated_at = ?
+		WHERE id = ?
+	`, nowRFC3339(), id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// LoanItem marks an item as loaned to someone.
+func (s *SQLiteStore) LoanItem(ctx context.Context, id, loanedTo, dueAt string) (*Item, error) {
+	loanedTo = strings.TrimSpace(loanedTo)
+	if loanedTo == "" {
+		return nil, fmt.Errorf("%w: loaned_to is required", ErrInvalid)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE items SET loaned_to = ?, loaned_at = ?, loan_due_at = ?, updated_at = ?
+		WHERE id = ?
+	`, loanedTo, nowRFC3339(), strings.TrimSpace(dueAt), nowRFC3339(), id)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetItem(ctx, id)
+}
+
+// ReturnItem clears loan tracking fields on an item.
+func (s *SQLiteStore) ReturnItem(ctx context.Context, id string) (*Item, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE items SET loaned_to = '', loaned_at = '', loan_due_at = '', updated_at = ?
+		WHERE id = ?
+	`, nowRFC3339(), id)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetItem(ctx, id)
+}
+
+// GetItem fetches a single item with its labels and location path.
+func (s *SQLiteStore) GetItem(ctx context.Context, id string) (*Item, error) {
+	items, _, err := s.queryItems(ctx, "WHERE i.id = ?", []any{id}, "ORDER BY i.updated_at DESC", 1, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, ErrNotFound
+	}
+	return &items[0], nil
+}
+
+// ListItems queries items with FTS5 search, filters, sorting, and pagination.
+func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, error) {
+	var where []string
+	var args []any
+	joinFTS := ""
+
+	if ftsQ := sanitizeFTSQuery(f.Query); ftsQ != "" {
+		joinFTS = "JOIN items_fts fts ON fts.rowid = i.rowid"
+		where = append(where, "items_fts MATCH ?")
+		args = append(args, ftsQ)
+	}
+
+	if strings.TrimSpace(f.LocationID) != "" {
+		ids, err := s.locationSubtreeIDs(ctx, strings.TrimSpace(f.LocationID))
+		if err == sql.ErrNoRows {
+			return []Item{}, 0, nil
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		placeholders := make([]string, len(ids))
+		for idx, lid := range ids {
+			placeholders[idx] = "?"
+			args = append(args, lid)
+		}
+		where = append(where, fmt.Sprintf("i.location_id IN (%s)", strings.Join(placeholders, ",")))
+	}
+
+	if strings.TrimSpace(f.LabelID) != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM item_labels il WHERE il.item_id = i.id AND il.label_id = ?)")
+		args = append(args, strings.TrimSpace(f.LabelID))
+	}
+
+	if strings.TrimSpace(f.ItemType) != "" {
+		where = append(where, "i.item_type = ?")
+		args = append(args, strings.TrimSpace(f.ItemType))
+	}
+
+	if strings.TrimSpace(f.ReadingStatus) != "" {
+		where = append(where, "i.reading_status = ?")
+		args = append(args, strings.TrimSpace(f.ReadingStatus))
+	}
+
+	switch strings.TrimSpace(f.CoverStatus) {
+	case "with_cover":
+		where = append(where, "i.cover_path != ''")
+	case "missing_cover":
+		where = append(where, "i.cover_path = ''")
+	}
+
+	if f.Loaned != nil {
+		if *f.Loaned {
+			where = append(where, "i.loaned_to != ''")
+		} else {
+			where = append(where, "i.loaned_to = ''")
+		}
+	}
+
+	if strings.TrimSpace(f.SeriesID) != "" {
+		where = append(where, "i.series_id = ?")
+		args = append(args, strings.TrimSpace(f.SeriesID))
+	}
+
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = "WHERE " + strings.Join(where, " AND ")
+	}
+	if joinFTS != "" {
+		whereSQL = joinFTS + " " + whereSQL
+	}
+
+	orderSQL := "ORDER BY i.updated_at DESC"
+	switch f.Sort {
+	case "title_asc":
+		orderSQL = "ORDER BY i.title COLLATE NOCASE ASC"
+	case "series_asc":
+		orderSQL = "ORDER BY CASE WHEN i.series_name = '' THEN 1 ELSE 0 END, i.series_name COLLATE NOCASE ASC, COALESCE(i.volume_num_sort, 999999) ASC, i.title COLLATE NOCASE ASC"
+	case "year_desc":
+		orderSQL = "ORDER BY COALESCE(i.published_year, 0) DESC, i.title COLLATE NOCASE ASC"
+	case "created_desc":
+		orderSQL = "ORDER BY i.created_at DESC"
+	}
+
+	limit := f.Limit
+	if limit <= 0 || limit > 2000 {
+		limit = 200
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	return s.queryItems(ctx, whereSQL, args, orderSQL, limit, offset)
+}
+
+// ListItemsNeedingEnrichment returns item IDs missing either a local cover or a summary.
+func (s *SQLiteStore) ListItemsNeedingEnrichment(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM items
+		WHERE reading_status != 'wishlist' AND (cover_path = '' OR summary = '')
+		ORDER BY CASE WHEN isbn13 != '' OR isbn10 != '' THEN 0 ELSE 1 END, updated_at DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []any, orderSQL string, limit, offset int) ([]Item, int, error) {
+	var total int
+	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM items i %s`, whereSQL)
+	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	queryArgs := append([]any{}, args...)
+	queryArgs = append(queryArgs, limit, offset)
+
+	query := fmt.Sprintf(`
+		SELECT
+			i.id, i.title, i.subtitle, i.item_type, COALESCE(i.series_id, ''), i.series_name,
+			i.volume_number, i.volume_num_sort, i.authors, i.illustrators, i.publisher,
+			i.published_year, i.isbn10, i.isbn13, i.language, i.page_count,
+			i.summary, i.notes, COALESCE(i.location_id, ''), i.reading_status, i.rating,
+			i.loaned_to, i.loaned_at, i.loan_due_at, i.cover_path, i.cover_source_url,
+			i.enrich_status, i.enrich_error, COALESCE(i.scan_candidate_id, ''),
+			i.created_at, i.updated_at
+		FROM items i
+		%s
+		%s
+		LIMIT ? OFFSET ?
+	`, whereSQL, orderSQL)
+
+	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var items []Item
+	var itemIDs []string
+	for rows.Next() {
+		var it Item
+		var volSort sql.NullFloat64
+		var pubYear sql.NullInt64
+		var pageCount sql.NullInt64
+		if err := rows.Scan(
+			&it.ID, &it.Title, &it.Subtitle, &it.ItemType, &it.SeriesID, &it.SeriesName,
+			&it.VolumeNumber, &volSort, &it.Authors, &it.Illustrators, &it.Publisher,
+			&pubYear, &it.ISBN10, &it.ISBN13, &it.Language, &pageCount,
+			&it.Summary, &it.Notes, &it.LocationID, &it.ReadingStatus, &it.Rating,
+			&it.LoanedTo, &it.LoanedAt, &it.LoanDueAt, &it.CoverPath, &it.CoverSourceURL,
+			&it.EnrichStatus, &it.EnrichError, &it.ScanCandidateID,
+			&it.CreatedAt, &it.UpdatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		if volSort.Valid {
+			v := volSort.Float64
+			it.VolumeNumSort = &v
+		}
+		if pubYear.Valid {
+			v := int(pubYear.Int64)
+			it.PublishedYear = &v
+		}
+		if pageCount.Valid {
+			v := int(pageCount.Int64)
+			it.PageCount = &v
+		}
+		if it.CoverPath != "" {
+			it.CoverURL = "/api/items/" + it.ID + "/cover"
+		}
+		it.Labels = []Label{}
+		items = append(items, it)
+		itemIDs = append(itemIDs, it.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	if len(items) == 0 {
+		return []Item{}, total, nil
+	}
+
+	locPaths := make(map[string]string)
+	if locs, err := s.ListLocations(ctx); err == nil {
+		for _, l := range locs {
+			locPaths[l.ID] = l.Path
+		}
+	}
+
+	labelsByItem, err := s.fetchLabelsForItems(ctx, itemIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	for i := range items {
+		if items[i].LocationID != "" {
+			items[i].LocationPath = locPaths[items[i].LocationID]
+		}
+		if lbs, ok := labelsByItem[items[i].ID]; ok {
+			items[i].Labels = lbs
+		}
+	}
+
+	return items, total, nil
+}
+
+func (s *SQLiteStore) fetchLabelsForItems(ctx context.Context, itemIDs []string) (map[string][]Label, error) {
+	result := make(map[string][]Label)
+	if len(itemIDs) == 0 {
+		return result, nil
+	}
+	placeholders := make([]string, len(itemIDs))
+	args := make([]any, len(itemIDs))
+	for i, id := range itemIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(`
+		SELECT il.item_id, lb.id, lb.name, lb.color, lb.created_at
+		FROM item_labels il
+		JOIN labels lb ON lb.id = il.label_id
+		WHERE il.item_id IN (%s)
+		ORDER BY lb.name COLLATE NOCASE ASC
+	`, strings.Join(placeholders, ","))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var itemID string
+		var lb Label
+		if err := rows.Scan(&itemID, &lb.ID, &lb.Name, &lb.Color, &lb.CreatedAt); err != nil {
+			return nil, err
+		}
+		result[itemID] = append(result[itemID], lb)
+	}
+	return result, rows.Err()
+}
+
+// ListSeries returns all series with owned, wishlist, and missing volume gap analysis.
+func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, item_type, publisher, expected_total, notes, created_at, updated_at
+		FROM series
+		ORDER BY name COLLATE NOCASE ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []Series
+	for rows.Next() {
+		var sr Series
+		var exp sql.NullInt64
+		if err := rows.Scan(&sr.ID, &sr.Name, &sr.ItemType, &sr.Publisher, &exp, &sr.Notes, &sr.CreatedAt, &sr.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if exp.Valid {
+			v := int(exp.Int64)
+			sr.ExpectedTotal = &v
+		}
+		sr.OwnedVolumes = []int{}
+		sr.WishlistVolumes = []int{}
+		sr.MissingVolumes = []int{}
+		list = append(list, sr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range list {
+		if err := s.populateSeriesMetrics(ctx, &list[i], false); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
+}
+
+// GetSeries returns a single series with its sorted items and missing-volume calculations.
+func (s *SQLiteStore) GetSeries(ctx context.Context, id string) (*Series, error) {
+	var sr Series
+	var exp sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, item_type, publisher, expected_total, notes, created_at, updated_at
+		FROM series WHERE id = ?
+	`, id).Scan(&sr.ID, &sr.Name, &sr.ItemType, &sr.Publisher, &exp, &sr.Notes, &sr.CreatedAt, &sr.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if exp.Valid {
+		v := int(exp.Int64)
+		sr.ExpectedTotal = &v
+	}
+	sr.OwnedVolumes = []int{}
+	sr.WishlistVolumes = []int{}
+	sr.MissingVolumes = []int{}
+
+	if err := s.populateSeriesMetrics(ctx, &sr, true); err != nil {
+		return nil, err
+	}
+	return &sr, nil
+}
+
+// UpdateSeries updates series metadata such as expected_total, publisher, item_type, and notes.
+func (s *SQLiteStore) UpdateSeries(ctx context.Context, id, itemType, publisher string, expectedTotal *int, notes string) (*Series, error) {
+	if expectedTotal != nil && *expectedTotal < 0 {
+		expectedTotal = nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE series
+		SET item_type = CASE WHEN ? != '' THEN ? ELSE item_type END,
+		    publisher = ?,
+		    expected_total = ?,
+		    notes = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, strings.TrimSpace(itemType), normalizeItemType(itemType), strings.TrimSpace(publisher), expectedTotal, strings.TrimSpace(notes), nowRFC3339(), id)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetSeries(ctx, id)
+}
+
+func (s *SQLiteStore) populateSeriesMetrics(ctx context.Context, sr *Series, includeItems bool) error {
+	items, _, err := s.ListItems(ctx, ItemFilter{
+		SeriesID: sr.ID,
+		Sort:     "series_asc",
+		Limit:    500,
+	})
+	if err != nil {
+		return err
+	}
+
+	ownedSet := make(map[int]bool)
+	wishlistSet := make(map[int]bool)
+	maxVol := 0
+
+	for _, it := range items {
+		if sr.CoverItemID == "" && it.CoverPath != "" {
+			sr.CoverItemID = it.ID
+			sr.CoverURL = it.CoverURL
+		}
+		isWhole := false
+		volInt := 0
+		if it.VolumeNumSort != nil && *it.VolumeNumSort >= 1 && *it.VolumeNumSort == math.Floor(*it.VolumeNumSort) {
+			isWhole = true
+			volInt = int(*it.VolumeNumSort)
+		}
+		if it.ReadingStatus == "wishlist" {
+			sr.WishlistCount++
+			if isWhole {
+				wishlistSet[volInt] = true
+				if volInt > maxVol {
+					maxVol = volInt
+				}
+			}
+		} else {
+			sr.OwnedCount++
+			if isWhole {
+				ownedSet[volInt] = true
+				if volInt > maxVol {
+					maxVol = volInt
+				}
+			}
+		}
+	}
+
+	for v := range ownedSet {
+		sr.OwnedVolumes = append(sr.OwnedVolumes, v)
+	}
+	sort.Ints(sr.OwnedVolumes)
+
+	for v := range wishlistSet {
+		sr.WishlistVolumes = append(sr.WishlistVolumes, v)
+	}
+	sort.Ints(sr.WishlistVolumes)
+
+	sr.MaxVolume = maxVol
+	upper := maxVol
+	if sr.ExpectedTotal != nil && *sr.ExpectedTotal > upper {
+		upper = *sr.ExpectedTotal
+	}
+	if upper > 0 && upper <= 500 {
+		for v := 1; v <= upper; v++ {
+			if !ownedSet[v] {
+				sr.MissingVolumes = append(sr.MissingVolumes, v)
+			}
+		}
+	}
+
+	if includeItems {
+		sr.Items = items
+	}
+	return nil
+}

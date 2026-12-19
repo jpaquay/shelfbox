@@ -1,0 +1,279 @@
+import { api, esc, state, toast } from './app.js';
+import { t } from './i18n.js';
+
+function getReasonCopy(reason) {
+  switch (reason) {
+    case 'STARTER_QUOTA_EXCEEDED':
+      return {
+        tone: 'warn',
+        title: t('byok.reasonStarterTitle'),
+        body: t('byok.reasonStarterBody'),
+      };
+    case 'USER_KEY_INVALID':
+      return {
+        tone: 'danger',
+        title: t('byok.reasonInvalidTitle'),
+        body: t('byok.reasonInvalidBody'),
+      };
+    case 'GEMINI_KEY_REQUIRED':
+      return {
+        tone: 'warn',
+        title: t('byok.reasonRequiredTitle'),
+        body: t('byok.reasonRequiredBody'),
+      };
+    case 'EMAIL_NOT_VERIFIED':
+      return {
+        tone: 'warn',
+        title: t('byok.reasonEmailTitle'),
+        body: t('byok.reasonEmailBody'),
+      };
+    default:
+      return null;
+  }
+}
+
+export function renderQuotaPill(quota) {
+  if (!quota) return '';
+  if (quota.has_user_key) {
+    if (quota.user_key_status === 'invalid') {
+      return `<span class="quota-pill danger">${esc(t('byok.pillInvalid', { fp: quota.user_key_fingerprint || 'BYOK' }))}</span>`;
+    }
+    const tierLabel = quota.user_key_tier === 'paid' ? t('byok.tierPaid') : t('byok.tierFree');
+    return `<span class="quota-pill ok">${esc(t('byok.pillByok', { tier: tierLabel, fp: quota.user_key_fingerprint || t('byok.pillConnected') }))}</span>`;
+  }
+  if (quota.server_key_available) {
+    const scanLimit = quota.starter_scans_limit || 5;
+    const voiceLimit = quota.starter_voice_limit || 5;
+    const scansLeft = Math.max(0, scanLimit - (quota.starter_scans_used || 0));
+    const voiceLeft = Math.max(0, voiceLimit - (quota.starter_voice_used || 0));
+    const cls = scansLeft === 0 || voiceLeft === 0 ? 'danger' : (scansLeft <= 2 ? 'warn' : 'ok');
+    return `<span class="quota-pill ${cls}">${esc(t('byok.pillStarter', { scans: scansLeft, scanLimit, voice: voiceLeft, voiceLimit }))}</span>`;
+  }
+  return `<span class="quota-pill warn">${esc(t('byok.pillRequired'))}</span>`;
+}
+
+export function openByokWizard(opts = {}) {
+  const modal = document.getElementById('byok-modal');
+  const body = document.getElementById('byok-modal-body');
+  if (!modal || !body) return;
+
+  const reason = opts.reason || '';
+  const onConnected = typeof opts.onConnected === 'function' ? opts.onConnected : null;
+  let step = reason === 'USER_KEY_INVALID' ? 2 : 1;
+  let connectedResult = null;
+  let saving = false;
+
+  const closeModal = () => {
+    try {
+      if (modal.open) modal.close();
+    } catch {}
+  };
+
+  if (!modal.dataset.backdropBound) {
+    modal.dataset.backdropBound = '1';
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeModal();
+    });
+  }
+
+  const renderStepPills = () => `
+    <div class="byok-steps" aria-label="${esc(t('byok.stepsAria'))}">
+      <span class="byok-step-pill ${step === 1 ? 'active' : (step > 1 ? 'done' : '')}">${esc(t('byok.step1'))}</span>
+      <span class="byok-step-pill ${step === 2 ? 'active' : (step > 2 ? 'done' : '')}">${esc(t('byok.step2'))}</span>
+      <span class="byok-step-pill ${step === 3 ? 'active' : ''}">${esc(t('byok.step3'))}</span>
+    </div>
+  `;
+
+  const renderReasonBanner = () => {
+    const info = getReasonCopy(reason);
+    if (!info) return '';
+    return `
+      <div class="byok-banner ${esc(info.tone)}">
+        <div>
+          <strong>${esc(info.title)}</strong>
+          <div style="font-size:0.8rem;margin-top:0.2rem;">${esc(info.body)}</div>
+        </div>
+      </div>
+    `;
+  };
+
+  const render = () => {
+    if (step === 1) {
+      body.innerHTML = `
+        <div class="byok-wizard">
+          <div class="modal-head">
+            <h2 id="byok-modal-title" style="margin:0;">${esc(t('byok.s1Title'))}</h2>
+            <button type="button" class="btn-icon-ghost" id="byok-close-x" aria-label="${esc(t('byok.closeAria'))}">✕</button>
+          </div>
+          ${renderStepsAndReason()}
+          <ol style="margin:0 0 0.85rem;padding-left:1.25rem;line-height:1.55;font-size:0.9rem;">
+            <li>${t('byok.s1Li1Html')}</li>
+            <li>${t('byok.s1Li2Html')}</li>
+            <li>${t('byok.s1Li3Html')}</li>
+          </ol>
+          <div class="byok-callout">
+            ${t('byok.s1CalloutHtml')}
+          </div>
+          <div class="row-actions" style="justify-content:space-between;margin-top:1rem;">
+            <button type="button" class="btn" id="byok-cancel-btn">${esc(t('byok.cancel'))}</button>
+            <div class="row-actions">
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">${esc(t('byok.openAiStudio'))}</a>
+              <button type="button" class="btn btn-primary" id="byok-next-btn">${esc(t('byok.haveKey'))}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      body.querySelector('#byok-close-x')?.addEventListener('click', closeModal);
+      body.querySelector('#byok-cancel-btn')?.addEventListener('click', closeModal);
+      body.querySelector('#byok-next-btn')?.addEventListener('click', () => {
+        step = 2;
+        render();
+      });
+      return;
+    }
+
+    if (step === 2) {
+      body.innerHTML = `
+        <div class="byok-wizard">
+          <div class="modal-head">
+            <h2 id="byok-modal-title" style="margin:0;">${esc(t('byok.s2Title'))}</h2>
+            <button type="button" class="btn-icon-ghost" id="byok-close-x" aria-label="${esc(t('byok.closeAria'))}">✕</button>
+          </div>
+          ${renderStepsAndReason()}
+          <form id="byok-key-form">
+            <label class="field">${esc(t('byok.s2FieldLabel'))}
+              <div class="byok-key-row">
+                <input type="password" id="byok-key-input" autocomplete="off" spellcheck="false" placeholder="AIza…" required>
+                <button type="button" class="btn btn-sm" id="byok-toggle-vis" aria-label="${esc(t('byok.s2ShowAria'))}">${esc(t('byok.s2Show'))}</button>
+              </div>
+            </label>
+            <p class="muted" style="font-size:0.78rem;margin:0.45rem 0 0;">
+              ${t('byok.s2HintHtml')}
+            </p>
+            <div id="byok-probe-status" class="byok-status-msg" hidden></div>
+            <div class="row-actions" style="justify-content:space-between;margin-top:1rem;">
+              <button type="button" class="btn" id="byok-back-btn">${esc(t('byok.back'))}</button>
+              <button type="submit" class="btn btn-primary" id="byok-test-save-btn">${esc(t('byok.testConnect'))}</button>
+            </div>
+          </form>
+        </div>
+      `;
+      body.querySelector('#byok-close-x')?.addEventListener('click', closeModal);
+      body.querySelector('#byok-back-btn')?.addEventListener('click', () => {
+        step = 1;
+        render();
+      });
+      const input = body.querySelector('#byok-key-input');
+      const toggleVis = body.querySelector('#byok-toggle-vis');
+      toggleVis?.addEventListener('click', () => {
+        const show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        toggleVis.textContent = show ? t('byok.s2Hide') : t('byok.s2Show');
+      });
+
+      const statusBox = body.querySelector('#byok-probe-status');
+      const submitBtn = body.querySelector('#byok-test-save-btn');
+      const showStatus = (msg, kind = 'info') => {
+        statusBox.hidden = false;
+        statusBox.className = `byok-status-msg ${kind}`;
+        statusBox.textContent = msg;
+      };
+
+      body.querySelector('#byok-key-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (saving) return;
+        const key = String(input.value || '').trim();
+        if (!/^AIza[0-9A-Za-z_-]{20,200}$/.test(key)) {
+          showStatus(t('byok.invalidFormat'), 'error');
+          return;
+        }
+        saving = true;
+        submitBtn.disabled = true;
+        showStatus(t('byok.probing'), 'info');
+        try {
+          const probe = await api('/api/settings/test-key', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ gemini_api_key: key }),
+          });
+          if (!probe.valid) {
+            showStatus(probe.message || t('byok.probeFailed'), 'error');
+            return;
+          }
+          showStatus(t('byok.encrypting', { tier: probe.tier === 'paid' ? t('byok.tierPaidFull') : t('byok.tierFreeFull') }), 'info');
+          await api('/api/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              gemini_api_key: key,
+              verify_key: true,
+            }),
+          });
+          const latest = await api('/api/settings');
+          state.quota = latest.quota || null;
+          connectedResult = {
+            ...probe,
+            vision_model: latest.vision_model || probe.recommended_vision_model,
+          };
+          step = 3;
+          toast(t('byok.connectedToast'));
+          render();
+        } catch (err) {
+          showStatus(err.message || t('byok.validateError'), 'error');
+        } finally {
+          saving = false;
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+
+      setTimeout(() => input?.focus(), 30);
+      return;
+    }
+
+    const res = connectedResult || {};
+    const tierBadge = res.tier === 'paid'
+      ? `<span class="badge badge-read">${esc(t('byok.tierPaidFull'))}</span>`
+      : `<span class="badge">${esc(t('byok.tierFreeFull'))}</span>`;
+    body.innerHTML = `
+      <div class="byok-wizard">
+        <div class="modal-head">
+          <h2 id="byok-modal-title" style="margin:0;">${esc(t('byok.s3Title'))}</h2>
+          <button type="button" class="btn-icon-ghost" id="byok-close-x" aria-label="${esc(t('byok.closeAria'))}">✕</button>
+        </div>
+        ${renderStepPills()}
+        <div class="byok-card">
+          <div class="byok-card-head">
+            <strong>${esc(t('byok.fingerprint'))} <code>${esc(res.fingerprint || 'AIza…')}</code></strong>
+            ${tierBadge}
+          </div>
+          <p class="muted" style="margin:0;font-size:0.84rem;">
+            ${t('byok.s3SummaryHtml', { model: esc(res.vision_model || 'gemini-4-helium') })}
+          </p>
+        </div>
+        ${res.tier === 'free' ? `
+          <div class="byok-callout">
+            ${t('byok.s3FreeCalloutHtml')}
+          </div>
+        ` : ''}
+        <div class="row-actions" style="justify-content:flex-end;margin-top:1rem;">
+          <button type="button" class="btn btn-primary" id="byok-done-btn">${esc(t('byok.done'))}</button>
+        </div>
+      </div>
+    `;
+    const finish = () => {
+      closeModal();
+      if (onConnected) onConnected(connectedResult);
+    };
+    body.querySelector('#byok-close-x')?.addEventListener('click', finish);
+    body.querySelector('#byok-done-btn')?.addEventListener('click', finish);
+  };
+
+  function renderStepsAndReason() {
+    return renderStepPills() + renderReasonBanner();
+  }
+
+  render();
+  if (!modal.open) {
+    modal.showModal();
+  }
+}

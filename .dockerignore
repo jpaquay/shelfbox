@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+data/
+shelfbox
+*.db
+*.db-wal
+*.db-shm
+k8s/secret.yaml

@@ -1,0 +1,20 @@
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: shelfbox-redirect
+  namespace: shelfbox
+spec:
+  redirectRegex:
+    permanent: true
+    regex: ^(.*)/shelfbox$
+    replacement: ${1}/shelfbox/
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: shelfbox-strip
+  namespace: shelfbox
+spec:
+  stripPrefix:
+    prefixes:
+      - /shelfbox

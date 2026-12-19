@@ -1,0 +1,282 @@
+import { api, esc, url, toast, openItemDetail } from '../app.js';
+import { getLocale, t, tItemType, tReadingStatus } from '../i18n.js';
+
+const seriesUiState = {
+  q: '',
+  filter: 'all', // 'all' | 'gaps' | 'complete'
+  sort: 'owned_desc', // 'owned_desc' | 'name_asc' | 'missing_desc'
+};
+
+export async function renderSeries(container, selectedSeriesId) {
+  const data = await api('/api/series');
+  const allSeries = (data.series || []).filter((sr) => sr.owned_count > 0 || sr.wishlist_count > 0);
+
+  let detail = null;
+  if (selectedSeriesId) {
+    try {
+      detail = await api('/api/series/' + encodeURIComponent(selectedSeriesId));
+    } catch {
+      detail = null;
+    }
+  }
+
+  const withGapsCount = allSeries.filter((s) => (s.missing_volumes || []).length > 0).length;
+  const completeCount = allSeries.length - withGapsCount;
+  const totalMissingVols = allSeries.reduce((acc, s) => acc + (s.missing_volumes || []).length, 0);
+
+  const qLower = seriesUiState.q.trim().toLowerCase();
+  let filtered = allSeries.filter((sr) => {
+    if (seriesUiState.filter === 'gaps' && (sr.missing_volumes || []).length === 0) return false;
+    if (seriesUiState.filter === 'complete' && (sr.missing_volumes || []).length > 0) return false;
+    if (qLower) {
+      const hay = `${sr.name} ${sr.publisher || ''}`.toLowerCase();
+      if (!hay.includes(qLower)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    const loc = getLocale();
+    if (seriesUiState.sort === 'owned_desc') {
+      if (b.owned_count !== a.owned_count) return b.owned_count - a.owned_count;
+      return a.name.localeCompare(b.name, loc);
+    }
+    if (seriesUiState.sort === 'missing_desc') {
+      const am = (a.missing_volumes || []).length;
+      const bm = (b.missing_volumes || []).length;
+      if (bm !== am) return bm - am;
+      return a.name.localeCompare(b.name, loc);
+    }
+    return a.name.localeCompare(b.name, loc);
+  });
+
+  container.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.85rem;flex-wrap:wrap;gap:0.5rem;">
+      <div>
+        <h2 style="margin:0;">${esc(t('series.heading'))}</h2>
+        <p class="muted" style="margin:0.2rem 0 0;">
+          ${t('series.summaryHtml', { total: allSeries.length, complete: completeCount, withGaps: withGapsCount, missingVols: totalMissingVols })}
+        </p>
+      </div>
+    </div>
+
+    ${detail ? renderSeriesDetail(detail) : ''}
+
+    <div class="toolbar">
+      <div class="search-box">
+        <input type="search" id="series-search" placeholder="${esc(t('series.searchPlaceholder'))}" value="${esc(seriesUiState.q)}">
+      </div>
+      <div class="pill-bar">
+        <button type="button" class="pill ${seriesUiState.filter === 'all' ? 'active' : ''}" data-sfilter="all">${esc(t('series.filterAll', { count: allSeries.length }))}</button>
+        <button type="button" class="pill ${seriesUiState.filter === 'gaps' ? 'active' : ''}" data-sfilter="gaps">${esc(t('series.filterGaps', { count: withGapsCount }))}</button>
+        <button type="button" class="pill ${seriesUiState.filter === 'complete' ? 'active' : ''}" data-sfilter="complete">${esc(t('series.filterComplete', { count: completeCount }))}</button>
+      </div>
+      <select id="series-sort" style="width:auto;">
+        <option value="owned_desc" ${seriesUiState.sort === 'owned_desc' ? 'selected' : ''}>${esc(t('series.sortOwned'))}</option>
+        <option value="missing_desc" ${seriesUiState.sort === 'missing_desc' ? 'selected' : ''}>${esc(t('series.sortMissing'))}</option>
+        <option value="name_asc" ${seriesUiState.sort === 'name_asc' ? 'selected' : ''}>${esc(t('series.sortName'))}</option>
+      </select>
+    </div>
+
+    ${filtered.length === 0
+      ? `<div class="panel empty-state"><p>${esc(t('series.empty'))}</p></div>`
+      : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:0.9rem;">
+          ${filtered.map((sr) => renderSeriesCard(sr)).join('')}
+        </div>`
+    }
+  `;
+
+  let sTimer = null;
+  const sInput = document.getElementById('series-search');
+  sInput?.addEventListener('input', () => {
+    clearTimeout(sTimer);
+    sTimer = setTimeout(() => {
+      seriesUiState.q = sInput.value;
+      renderSeries(container, selectedSeriesId);
+    }, 180);
+  });
+  if (seriesUiState.q && sInput) {
+    sInput.focus();
+    sInput.setSelectionRange(sInput.value.length, sInput.value.length);
+  }
+
+  container.querySelectorAll('[data-sfilter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      seriesUiState.filter = btn.dataset.sfilter;
+      renderSeries(container, selectedSeriesId);
+    });
+  });
+
+  document.getElementById('series-sort')?.addEventListener('change', (e) => {
+    seriesUiState.sort = e.target.value;
+    renderSeries(container, selectedSeriesId);
+  });
+
+  container.querySelectorAll('[data-open-series]').forEach((el) => {
+    el.addEventListener('click', () => {
+      window.location.hash = '#/series/' + el.dataset.openSeries;
+    });
+  });
+
+  container.querySelectorAll('[data-wishlist-vol]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const sid = btn.dataset.seriesId;
+      const vol = Number(btn.dataset.wishlistVol);
+      btn.disabled = true;
+      try {
+        await api(`/api/series/${encodeURIComponent(sid)}/wishlist-missing`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ volume: vol }),
+        });
+        toast(t('series.addedWishlistToast', { vol }));
+        renderSeries(container, selectedSeriesId);
+      } catch (err) {
+        toast(err.message, true);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  const editForm = document.getElementById('series-edit-form');
+  if (editForm && detail) {
+    editForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(editForm);
+      const expRaw = fd.get('expected_total').trim();
+      const exp = expRaw === '' ? null : Number(expRaw);
+      try {
+        await api('/api/series/' + encodeURIComponent(detail.id), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            item_type: fd.get('item_type'),
+            publisher: fd.get('publisher'),
+            expected_total: exp,
+            notes: fd.get('notes'),
+          }),
+        });
+        toast(t('series.updatedToast'));
+        renderSeries(container, detail.id);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
+  container.querySelectorAll('[data-item-id]').forEach((el) => {
+    el.addEventListener('click', () => openItemDetail(el.dataset.itemId));
+  });
+}
+
+function renderSeriesCard(sr) {
+  const denom = sr.expected_total || sr.max_volume || sr.owned_count;
+  const pct = denom > 0 ? Math.min(100, Math.round((sr.owned_volumes.length / denom) * 100)) : 100;
+
+  return `
+    <div class="panel" style="display:flex;flex-direction:column;gap:0.6rem;">
+      <div style="display:flex;gap:0.8rem;align-items:flex-start;">
+        <div style="width:56px;height:82px;border-radius:6px;overflow:hidden;background:var(--surface-alt);flex-shrink:0;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;">
+          ${sr.cover_url
+            ? `<img src="${esc(url(sr.cover_url))}" alt="${esc(sr.name)}" style="width:100%;height:100%;object-fit:cover;">`
+            : `<span class="muted" style="font-size:0.7rem;">BD</span>`
+          }
+        </div>
+        <div style="flex:1;min-width:0;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+            <strong style="font-size:1.02rem;cursor:pointer;" data-open-series="${esc(sr.id)}">${esc(sr.name)}</strong>
+            <span class="badge">${esc(tItemType(sr.item_type))}</span>
+          </div>
+          <div class="muted" style="font-size:0.8rem;">
+            ${sr.publisher ? esc(sr.publisher) + ' · ' : ''}
+            ${esc(t('series.ownedCount', { count: sr.owned_count }))}${sr.expected_total ? esc(t('series.totalSuffix', { count: sr.expected_total })) : ''}${sr.wishlist_count ? esc(t('series.wishlistSuffix', { count: sr.wishlist_count })) : ''}
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        </div>
+      </div>
+
+      ${renderVolumePills(sr)}
+
+      <div style="margin-top:auto;display:flex;justify-content:flex-end;">
+        <button type="button" class="btn btn-sm" data-open-series="${esc(sr.id)}">${esc(t('series.openDetails'))}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderVolumePills(sr) {
+  const owned = new Set(sr.owned_volumes || []);
+  const wish = new Set(sr.wishlist_volumes || []);
+  const missing = new Set(sr.missing_volumes || []);
+  const maxV = Math.max(sr.max_volume || 0, sr.expected_total || 0);
+  if (maxV === 0) return '';
+
+  const pills = [];
+  for (let v = 1; v <= Math.min(maxV, 80); v++) {
+    if (owned.has(v)) {
+      pills.push(`<span class="vol-pill owned" title="${esc(t('series.volOwnedTitle'))}">#${v}</span>`);
+    } else if (wish.has(v)) {
+      pills.push(`<span class="vol-pill wishlist" title="${esc(t('series.volWishlistTitle'))}">#${v}</span>`);
+    } else if (missing.has(v)) {
+      pills.push(`<button type="button" class="vol-pill missing" data-series-id="${esc(sr.id)}" data-wishlist-vol="${v}" title="${esc(t('series.volMissingTitle', { vol: v }))}">+ #${v}</button>`);
+    }
+  }
+  return `<div class="vol-pills">${pills.join('')}</div>`;
+}
+
+function renderSeriesDetail(sr) {
+  return `
+    <div class="panel" style="margin-bottom:1.1rem;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.8rem;">
+        <div>
+          <h3 style="margin:0;">${esc(sr.name)}</h3>
+          <span class="muted">${esc(t('series.detailStats', { owned: sr.owned_count, missing: (sr.missing_volumes || []).length }))}</span>
+        </div>
+        <a href="#/series" class="btn btn-sm">${esc(t('series.backAll'))}</a>
+      </div>
+
+      ${renderVolumePills(sr)}
+
+      <form id="series-edit-form" class="form-grid" style="margin-top:0.9rem;">
+        <label class="field">${esc(t('series.fieldType'))}
+          <select name="item_type">
+            ${['comic', 'manga', 'graphic_novel', 'book', 'magazine'].map((tp) => `<option value="${tp}" ${sr.item_type === tp ? 'selected' : ''}>${esc(tItemType(tp))}</option>`).join('')}
+          </select>
+        </label>
+        <label class="field">${esc(t('series.fieldExpectedTotal'))}
+          <input type="number" name="expected_total" min="1" max="500" placeholder="${esc(t('series.expectedTotalPlaceholder'))}" value="${sr.expected_total || ''}">
+        </label>
+        <label class="field">${esc(t('series.fieldPublisher'))}
+          <input type="text" name="publisher" value="${esc(sr.publisher)}">
+        </label>
+        <label class="field">${esc(t('series.fieldNotes'))}
+          <input type="text" name="notes" value="${esc(sr.notes)}">
+        </label>
+        <div class="full">
+          <button type="submit" class="btn btn-primary btn-sm">${esc(t('series.saveBtn'))}</button>
+        </div>
+      </form>
+
+      <div class="items-grid" style="margin-top:1rem;">
+        ${(sr.items || []).map((it) => `
+          <article class="book-card" data-item-id="${esc(it.id)}">
+            <div class="cover-frame">
+              ${it.cover_url
+                ? `<img src="${esc(url(it.cover_url))}" alt="${esc(it.title)}">`
+                : `<div class="cover-placeholder"><strong>${esc(it.title)}</strong></div>`
+              }
+              ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
+            </div>
+            <div class="book-card-body">
+              <div class="book-card-title">${esc(it.title)}</div>
+              <div class="book-card-footer">
+                <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
+              </div>
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}

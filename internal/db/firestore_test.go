@@ -1,0 +1,100 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func TestTenantContextAndFirestoreGuard(t *testing.T) {
+	if got := UserIDFromContext(context.Background()); got != "" {
+		t.Fatalf("expected empty user id, got %q", got)
+	}
+	ctx := WithUserID(context.Background(), "  user-42  ")
+	if got := UserIDFromContext(ctx); got != "user-42" {
+		t.Fatalf("expected user-42, got %q", got)
+	}
+
+	fsStore := &FirestoreStore{cache: make(map[string]*fsUserSnapshot)}
+	if fsStore.Backend() != "firestore" {
+		t.Fatalf("unexpected backend: %s", fsStore.Backend())
+	}
+	if _, err := fsStore.GetStats(context.Background()); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized without user context, got %v", err)
+	}
+	if err := fsStore.BackupTo(ctx, "/tmp/x.db"); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported for BackupTo, got %v", err)
+	}
+
+	// Verify in-memory snapshot cache hit & invalidation without a live Firestore client
+	fsStore.cache["user-42"] = &fsUserSnapshot{
+		items:     []fsItemDoc{{ID: "i1", Title: "Tintin", ItemType: "comic", ReadingStatus: "read"}},
+		locations: []fsLocationDoc{{ID: "l1", Name: "Shelf A"}},
+		labels:    []fsLabelDoc{{ID: "lb1", Name: "Signed", Color: "#c2410c"}},
+		fetchedAt: time.Now(),
+	}
+	st, err := fsStore.GetStats(ctx)
+	if err != nil || st.TotalItems != 1 || st.ComicsCount != 1 || st.LocationsCount != 1 {
+		t.Fatalf("expected cached stats hit, got st=%+v err=%v", st, err)
+	}
+	locs, err := fsStore.ListLocations(ctx)
+	if err != nil || len(locs) != 1 || locs[0].Name != "Shelf A" {
+		t.Fatalf("expected cached locations hit, got locs=%+v err=%v", locs, err)
+	}
+	fsStore.invalidateUser(ctx)
+	if _, ok := fsStore.cache["user-42"]; ok {
+		t.Fatal("expected invalidateUser to clear cached snapshot")
+	}
+}
+
+func TestSharedHelpersLocationSeriesSearchSort(t *testing.T) {
+	locs := buildLocationTree([]Location{
+		{ID: "shelf1", Name: "Shelf 1", ParentID: "case1", DirectCount: 2},
+		{ID: "room1", Name: "Living Room", DirectCount: 0},
+		{ID: "case1", Name: "Oak Bookcase", ParentID: "room1", DirectCount: 1},
+	})
+	if len(locs) != 3 {
+		t.Fatalf("expected 3 locations, got %d", len(locs))
+	}
+	if locs[0].Path != "Living Room" || locs[0].TotalCount != 3 {
+		t.Fatalf("unexpected root location: %+v", locs[0])
+	}
+	if locs[2].Path != "Living Room › Oak Bookcase › Shelf 1" {
+		t.Fatalf("unexpected leaf path: %q", locs[2].Path)
+	}
+
+	sub, ok := collectSubtreeIDs(locs, "room1")
+	if !ok || len(sub) != 3 {
+		t.Fatalf("expected 3 subtree IDs, got %v (ok=%v)", sub, ok)
+	}
+
+	v1, v2, v4 := 1.0, 2.0, 4.0
+	sr := Series{ID: "s1", Name: "Astérix"}
+	items := []Item{
+		{ID: "a", Title: "Vol 4", SeriesName: "Astérix", VolumeNumSort: &v4, ReadingStatus: "unread"},
+		{ID: "b", Title: "Vol 1", SeriesName: "Astérix", VolumeNumSort: &v1, ReadingStatus: "read", CoverPath: "b.jpg", CoverURL: "/api/items/b/cover"},
+		{ID: "c", Title: "Vol 2", SeriesName: "Astérix", VolumeNumSort: &v2, ReadingStatus: "wishlist"},
+	}
+	computeSeriesMetrics(&sr, items, true)
+	if !reflect.DeepEqual(sr.OwnedVolumes, []int{1, 4}) {
+		t.Fatalf("unexpected owned volumes: %v", sr.OwnedVolumes)
+	}
+	if !reflect.DeepEqual(sr.WishlistVolumes, []int{2}) {
+		t.Fatalf("unexpected wishlist volumes: %v", sr.WishlistVolumes)
+	}
+	if !reflect.DeepEqual(sr.MissingVolumes, []int{2, 3}) {
+		t.Fatalf("unexpected missing volumes: %v", sr.MissingVolumes)
+	}
+	if sr.CoverItemID != "b" {
+		t.Fatalf("expected cover item b, got %q", sr.CoverItemID)
+	}
+
+	if !matchesSearchTokens(Item{Title: "La Magicienne trahie", Authors: "Jean Van Hamme"}, "magicienne hamme") {
+		t.Fatal("expected multi-token search match")
+	}
+	if matchesSearchTokens(Item{Title: "La Magicienne trahie"}, "asterix") {
+		t.Fatal("unexpected search match")
+	}
+}

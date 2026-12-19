@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shelfbox
+  namespace: shelfbox
+  labels:
+    app: shelfbox
+    app.kubernetes.io/name: shelfbox
+  annotations:
+    ingress.kubernetes.io/ssl-redirect: "true"
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.middlewares: shelfbox-shelfbox-redirect@kubernetescrd,shelfbox-shelfbox-strip@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: shelfbox.example.com
+      http:
+        paths:
+          - path: /shelfbox
+            pathType: Prefix
+            backend:
+              service:
+                name: shelfbox
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - shelfbox.example.com
+      secretName: shelfbox-tls

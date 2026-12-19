@@ -1,0 +1,638 @@
+package api
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jpaquay/shelfbox/internal/blob"
+	"github.com/jpaquay/shelfbox/internal/crypto"
+	"github.com/jpaquay/shelfbox/internal/db"
+	"github.com/jpaquay/shelfbox/internal/enrich"
+	"github.com/jpaquay/shelfbox/internal/vision"
+)
+
+func (s *Server) handleListScans(w http.ResponseWriter, r *http.Request) {
+	sessions, err := s.Store.ListScanSessions(r.Context(), 25)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scans": sessions})
+}
+
+func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
+	maxBytes := s.Cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
+	if err := r.ParseMultipartForm(maxBytes); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid upload or exceeds %dMB limit", s.Cfg.MaxUploadMB))
+		return
+	}
+
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "missing image form field")
+		return
+	}
+	defer file.Close()
+
+	imageBytes, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || len(imageBytes) == 0 || int64(len(imageBytes)) > maxBytes {
+		writeError(w, http.StatusBadRequest, "image empty or exceeds size limit")
+		return
+	}
+
+	mimeType := http.DetectContentType(imageBytes)
+	ext := imageExtForMime(mimeType)
+	if ext == "" {
+		writeError(w, http.StatusBadRequest, "unsupported image format: "+mimeType)
+		return
+	}
+
+	locationID := strings.TrimSpace(r.FormValue("location_id"))
+	scanMode := strings.TrimSpace(r.FormValue("scan_mode"))
+	if scanMode == "" {
+		scanMode = vision.ScanModeFullShelf
+	}
+	width, _ := strconv.Atoi(r.FormValue("width"))
+	height, _ := strconv.Atoi(r.FormValue("height"))
+
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	imgSum := sha256.Sum256(imageBytes)
+	scanDedupKey := uid + ":" + hex.EncodeToString(imgSum[:]) + ":" + scanMode
+	if existingSessID := s.lookupRecentScan(scanDedupKey); existingSessID != "" {
+		if existingSess, gErr := s.Store.GetScanSession(r.Context(), existingSessID); gErr == nil && existingSess.Status != "failed" {
+			writeJSON(w, http.StatusOK, existingSess)
+			return
+		}
+	}
+
+	if s.Vision == nil {
+		writeError(w, http.StatusServiceUnavailable, "vision analyzer unavailable")
+		return
+	}
+	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "scan")
+	if block != nil {
+		writeCodeError(w, block.HTTPStatus, block.Code, block.Message)
+		return
+	}
+	defer releaseUsage()
+	_, _, visionModel, _, _ := s.resolveGeminiConfig(r.Context())
+
+	if s.Blobs == nil {
+		writeError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+
+	sess, err := s.Store.CreateScanSession(r.Context(), "", mimeType, width, height, locationID, visionModel)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	filename := sess.ID + ext
+	if err := s.Blobs.Put(r.Context(), blob.KindScans, filename, imageBytes, mimeType); err != nil {
+		_, _ = s.Store.DeleteScanSession(r.Context(), sess.ID)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Update stored image filename
+	if err := s.Store.SetScanImagePath(r.Context(), sess.ID, filename); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	var detected []vision.DetectedBook
+	var triage *vision.ScanTriage
+	if detailed, ok := s.Vision.(vision.DetailedAnalyzer); ok {
+		scanRes, analyzeErr := detailed.AnalyzeBookshelfDetailed(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode)
+		err = analyzeErr
+		if scanRes != nil {
+			detected = scanRes.Books
+			triage = scanRes.Triage
+		}
+	} else {
+		detected, err = s.Vision.AnalyzeBookshelf(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode)
+	}
+	if triage != nil {
+		if rawTriage, mErr := json.Marshal(triage); mErr == nil {
+			_ = s.Store.SetScanTriage(r.Context(), sess.ID, string(rawTriage))
+		}
+	}
+	if err != nil {
+		_, _ = s.Store.SaveScanResults(r.Context(), sess.ID, "failed", crypto.RedactSecrets(err.Error()), nil)
+		if s.markUserKeyInvalidIfAuthError(r.Context(), keySource, err) {
+			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
+			return
+		}
+		if errors.Is(err, vision.ErrMissingAPIKey) {
+			writeCodeError(w, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", "GEMINI_API_KEY is not configured. Connect your free AI Studio key in Settings to scan bookshelf photos.")
+			return
+		}
+		if errors.Is(err, vision.ErrNoBooksDetected) {
+			writeError(w, http.StatusUnprocessableEntity, "No books or comic spines detected in this photo. Please take a clearer shot of your shelves.")
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	commitUsage()
+	s.recordRecentScan(scanDedupKey, sess.ID)
+
+	cands := make([]db.ScanCandidateInput, 0, len(detected))
+	for i, d := range detected {
+		cands = append(cands, db.ScanCandidateInput{
+			Position:     i + 1,
+			BoxYMin:      d.Box2D[0],
+			BoxXMin:      d.Box2D[1],
+			BoxYMax:      d.Box2D[2],
+			BoxXMax:      d.Box2D[3],
+			RawSpineText: d.RawSpineText,
+			Title:        d.Title,
+			Subtitle:     d.Subtitle,
+			SeriesName:   d.SeriesName,
+			VolumeNumber: d.VolumeNumber,
+			Authors:      d.Authors,
+			Illustrators: d.Illustrators,
+			Publisher:    d.Publisher,
+			ItemType:     d.ItemType,
+			Language:     d.Language,
+			ISBN:         d.ISBN,
+			Confidence:   d.Confidence,
+		})
+	}
+
+	updated, err := s.Store.SaveScanResults(r.Context(), sess.ID, "reviewing", "", cands)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, updated)
+}
+
+func (s *Server) handleGetScan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.Store.GetScanSession(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleDeleteScan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	imgPath, err := s.Store.DeleteScanSession(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if imgPath != "" && s.Blobs != nil {
+		_ = s.Blobs.Delete(r.Context(), blob.KindScans, filepath.Base(imgPath))
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.Store.GetScanSession(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if sess.ImagePath == "" || s.Blobs == nil {
+		writeError(w, http.StatusNotFound, "scan image not found")
+		return
+	}
+	data, ct, err := s.Blobs.Get(r.Context(), blob.KindScans, filepath.Base(sess.ImagePath))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "scan image missing")
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleLookupCandidate(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	cid := r.PathValue("cid")
+	cand, err := s.Store.GetScanCandidate(r.Context(), sid, cid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.Enrich == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"matches": []any{}})
+		return
+	}
+	matches := s.Enrich.SearchMatches(r.Context(), enrich.SearchQuery{
+		ISBN:         cand.ISBN,
+		Title:        cand.Title,
+		SeriesName:   cand.SeriesName,
+		VolumeNumber: cand.VolumeNumber,
+		Author:       cand.Authors,
+		Language:     cand.Language,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"matches": matches})
+}
+
+func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	cid := r.PathValue("cid")
+
+	sess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	cand, err := s.Store.GetScanCandidate(r.Context(), sid, cid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	var in db.ItemInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(in.LocationID) == "" {
+		in.LocationID = sess.DefaultLocationID
+	}
+	in.ScanCandidateID = cand.ID
+	if in.Summary != "" && in.CoverSourceURL != "" {
+		in.EnrichStatus = "manual"
+	} else {
+		in.EnrichStatus = "pending"
+	}
+
+	var item *db.Item
+	if cand.ConfirmedItemID != "" {
+		item, err = s.Store.UpdateItem(r.Context(), cand.ConfirmedItemID, in)
+	} else {
+		item, err = s.Store.CreateItem(r.Context(), in)
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cid, item.ID, in); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	// Fetch/cache cover & summary right away if cover URL was picked or missing, otherwise background queue handles it.
+	if s.Enrich != nil && (item.CoverPath == "" || item.Summary == "") {
+		if in.CoverSourceURL != "" && in.Summary != "" {
+			if cp, dlErr := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, in.CoverSourceURL); dlErr == nil {
+				_ = s.Store.SetItemCover(r.Context(), item.ID, cp, in.CoverSourceURL)
+				if refreshed, err := s.Store.GetItem(r.Context(), item.ID); err == nil {
+					item = refreshed
+				}
+			} else {
+				s.Enrich.Enqueue(r.Context(), item.ID)
+			}
+		} else {
+			s.Enrich.Enqueue(r.Context(), item.ID)
+		}
+	}
+
+	updatedSess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"item":    item,
+		"session": updatedSess,
+	})
+}
+
+func (s *Server) handleSkipCandidate(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	cid := r.PathValue("cid")
+	if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "skipped"); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	sess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleReopenCandidate(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	cid := r.PathValue("cid")
+	if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "pending"); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	sess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	sess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	var body struct {
+		CandidateIDs   []string `json:"candidate_ids"`
+		MinConfidence  string   `json:"min_confidence"` // high, medium, all
+		LocationID     string   `json:"location_id"`
+		LabelIDs       []string `json:"label_ids"`
+		SkipDuplicates *bool    `json:"skip_duplicates"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	skipDupes := body.SkipDuplicates == nil || *body.SkipDuplicates
+	existingCounts := make(map[string]int)
+	if skipDupes {
+		if sigs, err := s.Store.ListItemSignatures(r.Context()); err == nil {
+			for _, sig := range sigs {
+				isbn := sig.ISBN13
+				if isbn == "" {
+					isbn = sig.ISBN10
+				}
+				for _, k := range vision.BookMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, isbn) {
+					existingCounts[k]++
+				}
+			}
+		}
+	}
+	sessionSeenCounts := make(map[string]int)
+
+	wantSet := make(map[string]bool, len(body.CandidateIDs))
+	for _, cid := range body.CandidateIDs {
+		cid = strings.TrimSpace(cid)
+		if cid != "" {
+			wantSet[cid] = true
+		}
+	}
+
+	minConf := strings.ToLower(strings.TrimSpace(body.MinConfidence))
+	if minConf == "" {
+		minConf = "all"
+	}
+	locID := strings.TrimSpace(body.LocationID)
+	if locID == "" {
+		locID = sess.DefaultLocationID
+	}
+
+	var createdItems []*db.Item
+	skippedDuplicates := 0
+	for _, cand := range sess.Candidates {
+		if cand.Status != "pending" {
+			continue
+		}
+		if len(wantSet) > 0 {
+			if !wantSet[cand.ID] {
+				continue
+			}
+		} else if !meetsConfidence(cand.Confidence, minConf) {
+			continue
+		}
+
+		title := strings.TrimSpace(cand.Title)
+		if title == "" {
+			continue
+		}
+
+		cleanCandISBN := vision.SanitizeISBN(cand.ISBN)
+		if skipDupes {
+			keys := vision.BookMatchKeys(cand.SeriesName, cand.VolumeNumber, title, cand.Authors, cleanCandISBN)
+			maxExisting := 0
+			for _, k := range keys {
+				sessionSeenCounts[k]++
+				if existingCounts[k] >= sessionSeenCounts[k] && existingCounts[k] > maxExisting {
+					maxExisting = existingCounts[k]
+				}
+			}
+			if maxExisting > 0 {
+				_ = s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped")
+				skippedDuplicates++
+				continue
+			}
+		}
+
+		in := db.ItemInput{
+			Title:           title,
+			Subtitle:        cand.Subtitle,
+			ItemType:        cand.ItemType,
+			SeriesName:      cand.SeriesName,
+			VolumeNumber:    cand.VolumeNumber,
+			Authors:         cand.Authors,
+			Illustrators:    cand.Illustrators,
+			Publisher:       cand.Publisher,
+			ISBN13:          cleanCandISBN,
+			Language:        cand.Language,
+			LocationID:      locID,
+			ReadingStatus:   "unread",
+			EnrichStatus:    "pending",
+			ScanCandidateID: cand.ID,
+			LabelIDs:        body.LabelIDs,
+		}
+		item, err := s.Store.CreateItem(r.Context(), in)
+		if err != nil {
+			continue
+		}
+		if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cand.ID, item.ID, in); err != nil {
+			continue
+		}
+		if s.Enrich != nil {
+			s.Enrich.Enqueue(r.Context(), item.ID)
+		}
+		createdItems = append(createdItems, item)
+	}
+
+	updatedSess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"confirmed_count":    len(createdItems),
+		"skipped_duplicates": skippedDuplicates,
+		"items":              createdItems,
+		"session":            updatedSess,
+	})
+}
+
+func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	sess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var body struct {
+		CandidateIDs []string `json:"candidate_ids"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	wantSet := make(map[string]bool, len(body.CandidateIDs))
+	for _, cid := range body.CandidateIDs {
+		cid = strings.TrimSpace(cid)
+		if cid != "" {
+			wantSet[cid] = true
+		}
+	}
+	for _, cand := range sess.Candidates {
+		if cand.Status != "pending" {
+			continue
+		}
+		if len(wantSet) > 0 && !wantSet[cand.ID] {
+			continue
+		}
+		_ = s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped")
+	}
+	updatedSess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updatedSess)
+}
+
+func meetsConfidence(actual, minRequired string) bool {
+	rank := func(c string) int {
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "high":
+			return 3
+		case "medium":
+			return 2
+		default:
+			return 1
+		}
+	}
+	switch minRequired {
+	case "high":
+		return rank(actual) >= 3
+	case "medium":
+		return rank(actual) >= 2
+	default:
+		return true
+	}
+}
+
+func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	if _, err := s.Store.GetScanSession(r.Context(), sid); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var body struct {
+		Title        string `json:"title"`
+		SeriesName   string `json:"series_name"`
+		VolumeNumber string `json:"volume_number"`
+		Authors      string `json:"authors"`
+		Publisher    string `json:"publisher"`
+		ItemType     string `json:"item_type"`
+		Language     string `json:"language"`
+		ISBN         string `json:"isbn"`
+		Box2D        [4]int `json:"box_2d"`
+	}
+	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Title) == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	cand, err := s.Store.AddScanCandidate(r.Context(), sid, db.ScanCandidateInput{
+		BoxYMin:      body.Box2D[0],
+		BoxXMin:      body.Box2D[1],
+		BoxYMax:      body.Box2D[2],
+		BoxXMax:      body.Box2D[3],
+		Title:        body.Title,
+		SeriesName:   body.SeriesName,
+		VolumeNumber: body.VolumeNumber,
+		Authors:      body.Authors,
+		Publisher:    body.Publisher,
+		ItemType:     body.ItemType,
+		Language:     body.Language,
+		ISBN:         body.ISBN,
+	})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	sess, _ := s.Store.GetScanSession(r.Context(), sid)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"candidate": cand,
+		"session":   sess,
+	})
+}
+
+func (s *Server) lookupRecentScan(key string) string {
+	s.recentScanMu.Lock()
+	defer s.recentScanMu.Unlock()
+	ent, ok := s.recentScans[key]
+	if !ok {
+		return ""
+	}
+	if time.Now().After(ent.ExpiresAt) {
+		delete(s.recentScans, key)
+		return ""
+	}
+	return ent.SessionID
+}
+
+func (s *Server) recordRecentScan(key, sessionID string) {
+	s.recentScanMu.Lock()
+	defer s.recentScanMu.Unlock()
+	if len(s.recentScans) > 5000 {
+		now := time.Now()
+		for k, v := range s.recentScans {
+			if now.After(v.ExpiresAt) {
+				delete(s.recentScans, k)
+			}
+		}
+	}
+	s.recentScans[key] = recentScanEntry{
+		SessionID: sessionID,
+		ExpiresAt: time.Now().Add(24 * time.Hour),
+	}
+}
+
+func imageExtForMime(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ""
+	}
+}

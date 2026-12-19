@@ -1,0 +1,497 @@
+package auth
+
+import (
+	"context"
+	"crypto"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jpaquay/shelfbox/internal/db"
+)
+
+const (
+	// DefaultFirebaseCertsURL is Google's public X.509 certificate map for Firebase Auth ID tokens.
+	DefaultFirebaseCertsURL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+	SessionCookieName       = "shelfbox_session"
+	DefaultSessionTTL       = 7 * 24 * time.Hour
+)
+
+// User represents the authenticated ShelfBox user extracted from a Firebase ID token or session cookie.
+type User struct {
+	UID           string `json:"uid"`
+	Email         string `json:"email,omitempty"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name,omitempty"`
+	Picture       string `json:"picture,omitempty"`
+}
+
+type authUserContextKey struct{}
+
+// WithUser attaches User to ctx.
+func WithUser(ctx context.Context, u *User) context.Context {
+	return context.WithValue(ctx, authUserContextKey{}, u)
+}
+
+// UserFromContext returns the authenticated User if present in ctx.
+func UserFromContext(ctx context.Context) *User {
+	if ctx == nil {
+		return nil
+	}
+	if u, ok := ctx.Value(authUserContextKey{}).(*User); ok {
+		return u
+	}
+	return nil
+}
+
+// IsEmailVerified reports whether the authenticated user has a verified email
+// (always true when no user is attached in single-user mode).
+func IsEmailVerified(ctx context.Context) bool {
+	u := UserFromContext(ctx)
+	if u == nil {
+		return true
+	}
+	return u.EmailVerified
+}
+
+// FirebaseVerifier verifies Firebase Auth RS256 ID tokens against Google's X.509 public keys.
+type FirebaseVerifier struct {
+	ProjectID  string
+	CertsURL   string
+	HTTPClient *http.Client
+	Now        func() time.Time
+
+	mu        sync.RWMutex
+	keys      map[string]*rsa.PublicKey
+	expiresAt time.Time
+	fetchedAt time.Time
+}
+
+// NewFirebaseVerifier constructs a FirebaseVerifier for the given Firebase project ID.
+func NewFirebaseVerifier(projectID string) *FirebaseVerifier {
+	return &FirebaseVerifier{
+		ProjectID:  strings.TrimSpace(projectID),
+		CertsURL:   DefaultFirebaseCertsURL,
+		HTTPClient: &http.Client{Timeout: 8 * time.Second},
+		Now:        time.Now,
+		keys:       make(map[string]*rsa.PublicKey),
+	}
+}
+
+type jwtHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+}
+
+type firebaseClaims struct {
+	Iss           string `json:"iss"`
+	Aud           string `json:"aud"`
+	Sub           string `json:"sub"`
+	UserID        string `json:"user_id"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name"`
+	Picture       string `json:"picture"`
+	Exp           int64  `json:"exp"`
+	Iat           int64  `json:"iat"`
+	AuthTim       int64  `json:"auth_time"`
+}
+
+// Verify checks the RS256 signature and standard Firebase claims of idToken.
+func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, error) {
+	if v.ProjectID == "" {
+		return nil, errors.New("firebase project ID not configured")
+	}
+	parts := strings.Split(strings.TrimSpace(idToken), ".")
+	if len(parts) != 3 {
+		return nil, errors.New("malformed JWT")
+	}
+
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("invalid JWT header encoding")
+	}
+	var hdr jwtHeader
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return nil, errors.New("invalid JWT header JSON")
+	}
+	if hdr.Alg != "RS256" || strings.TrimSpace(hdr.Kid) == "" {
+		return nil, errors.New("unsupported JWT algorithm or missing kid")
+	}
+
+	pubKey, err := v.getPublicKey(ctx, hdr.Kid)
+	if err != nil {
+		return nil, err
+	}
+
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, errors.New("invalid JWT signature encoding")
+	}
+	signed := []byte(parts[0] + "." + parts[1])
+	digest := sha256.Sum256(signed)
+	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, digest[:], sigBytes); err != nil {
+		return nil, errors.New("invalid JWT signature")
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, errors.New("invalid JWT payload encoding")
+	}
+	var claims firebaseClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, errors.New("invalid JWT payload JSON")
+	}
+
+	now := v.now().Unix()
+	const clockSkew = 60
+	if claims.Exp <= now-clockSkew {
+		return nil, errors.New("token expired")
+	}
+	if claims.Iat > now+clockSkew {
+		return nil, errors.New("token issued in the future")
+	}
+	if claims.AuthTim > 0 && claims.AuthTim > now+clockSkew {
+		return nil, errors.New("token auth_time in the future")
+	}
+	if claims.Aud != v.ProjectID {
+		return nil, fmt.Errorf("invalid audience %q", claims.Aud)
+	}
+	expectedIss := "https://securetoken.google.com/" + v.ProjectID
+	if claims.Iss != expectedIss {
+		return nil, fmt.Errorf("invalid issuer %q", claims.Iss)
+	}
+	uid := strings.TrimSpace(claims.Sub)
+	if uid == "" {
+		uid = strings.TrimSpace(claims.UserID)
+	}
+	if uid == "" {
+		return nil, errors.New("missing subject uid")
+	}
+
+	return &User{
+		UID:           uid,
+		Email:         strings.TrimSpace(claims.Email),
+		EmailVerified: claims.EmailVerified,
+		Name:          strings.TrimSpace(claims.Name),
+		Picture:       strings.TrimSpace(claims.Picture),
+	}, nil
+}
+
+func (v *FirebaseVerifier) now() time.Time {
+	if v.Now != nil {
+		return v.Now()
+	}
+	return time.Now()
+}
+
+func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	now := v.now()
+	v.mu.RLock()
+	key := v.keys[kid]
+	expired := now.After(v.expiresAt)
+	recentlyFetched := now.Sub(v.fetchedAt) < 30*time.Second
+	v.mu.RUnlock()
+
+	if key != nil && !expired {
+		return key, nil
+	}
+	if key == nil && recentlyFetched && !expired {
+		return nil, errors.New("unknown signing key id")
+	}
+
+	if err := v.refreshKeys(ctx); err != nil {
+		if key != nil {
+			return key, nil
+		}
+		return nil, err
+	}
+
+	v.mu.RLock()
+	key = v.keys[kid]
+	v.mu.RUnlock()
+	if key == nil {
+		return nil, errors.New("unknown signing key id")
+	}
+	return key, nil
+}
+
+func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
+	certsURL := v.CertsURL
+	if certsURL == "" {
+		certsURL = DefaultFirebaseCertsURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, certsURL, nil)
+	if err != nil {
+		return err
+	}
+	client := v.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("fetch firebase certs: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("firebase certs HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+
+	var rawMap map[string]string
+	if err := json.Unmarshal(body, &rawMap); err != nil {
+		return fmt.Errorf("decode firebase certs: %w", err)
+	}
+
+	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
+	for kid, pemStr := range rawMap {
+		block, _ := pem.Decode([]byte(pemStr))
+		if block == nil {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		if pub, ok := cert.PublicKey.(*rsa.PublicKey); ok {
+			parsed[kid] = pub
+		}
+	}
+	if len(parsed) == 0 {
+		return errors.New("no valid RSA certificates returned")
+	}
+
+	maxAge := parseMaxAge(resp.Header.Get("Cache-Control"))
+	if maxAge < 60*time.Second {
+		maxAge = time.Hour
+	}
+
+	now := v.now()
+	v.mu.Lock()
+	v.keys = parsed
+	v.fetchedAt = now
+	v.expiresAt = now.Add(maxAge)
+	v.mu.Unlock()
+	return nil
+}
+
+func parseMaxAge(cc string) time.Duration {
+	for _, part := range strings.Split(cc, ",") {
+		part = strings.TrimSpace(strings.ToLower(part))
+		if strings.HasPrefix(part, "max-age=") {
+			if sec, err := strconv.Atoi(strings.TrimPrefix(part, "max-age=")); err == nil && sec > 0 {
+				return time.Duration(sec) * time.Second
+			}
+		}
+	}
+	return 0
+}
+
+// SessionManager issues and verifies HMAC-SHA256 session cookies backed by Firebase Auth.
+type SessionManager struct {
+	AuthMode string // "none" or "firebase"
+	Verifier *FirebaseVerifier
+	secret   []byte
+	TTL      time.Duration
+}
+
+type sessionPayload struct {
+	User
+	Exp int64 `json:"exp"`
+}
+
+// NewSessionManager creates a SessionManager; if secret is empty in firebase mode,
+// an ephemeral key is generated (sessions will not survive container restarts).
+func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *SessionManager {
+	key := []byte(strings.TrimSpace(secret))
+	if len(key) < 16 {
+		buf := make([]byte, 32)
+		_, _ = rand.Read(buf)
+		key = buf
+		if authMode == "firebase" {
+			log.Println("WARN: SESSION_SECRET not set; generated ephemeral cookie signing key")
+		}
+	}
+	return &SessionManager{
+		AuthMode: authMode,
+		Verifier: verifier,
+		secret:   key,
+		TTL:      DefaultSessionTTL,
+	}
+}
+
+// SignToken encodes and signs a session cookie value for user.
+func (m *SessionManager) SignToken(user User) (string, error) {
+	ttl := m.TTL
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	payload, err := json.Marshal(sessionPayload{
+		User: user,
+		Exp:  time.Now().Add(ttl).Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	enc := base64.RawURLEncoding.EncodeToString(payload)
+	sig := m.signString(enc)
+	return enc + "." + sig, nil
+}
+
+// VerifyToken validates a signed session cookie value and returns the User.
+func (m *SessionManager) VerifyToken(tok string) (*User, error) {
+	parts := strings.Split(strings.TrimSpace(tok), ".")
+	if len(parts) != 2 {
+		return nil, errors.New("malformed session token")
+	}
+	expected := m.signString(parts[0])
+	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
+		return nil, errors.New("invalid session signature")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("invalid session encoding")
+	}
+	var sp sessionPayload
+	if err := json.Unmarshal(raw, &sp); err != nil {
+		return nil, errors.New("invalid session payload")
+	}
+	if sp.UID == "" || time.Now().Unix() >= sp.Exp {
+		return nil, errors.New("session expired")
+	}
+	u := sp.User
+	return &u, nil
+}
+
+func (m *SessionManager) signString(s string) string {
+	mac := hmac.New(sha256.New, m.secret)
+	_, _ = mac.Write([]byte(s))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+// SetSessionCookie writes the HttpOnly signed session cookie onto w.
+func (m *SessionManager) SetSessionCookie(w http.ResponseWriter, r *http.Request, user User) error {
+	tok, err := m.SignToken(user)
+	if err != nil {
+		return err
+	}
+	ttl := m.TTL
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   int(ttl.Seconds()),
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+// ClearSessionCookie removes the session cookie from w.
+func (m *SessionManager) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// UserFromRequest resolves the authenticated User from cookie or Authorization Bearer ID token.
+func (m *SessionManager) UserFromRequest(r *http.Request) (*User, bool) {
+	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
+		if u, vErr := m.VerifyToken(c.Value); vErr == nil {
+			return u, true
+		}
+	}
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+		raw := strings.TrimSpace(authHdr[7:])
+		if raw != "" && m.Verifier != nil {
+			if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
+				return u, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// Middleware enforces authentication on protected API/WS routes when AuthMode == "firebase"
+// and injects the tenant UserID into request context for all downstream handlers.
+func (m *SessionManager) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m == nil || m.AuthMode != "firebase" {
+			ctx := db.WithUserID(r.Context(), db.DefaultUserID)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
+		user, ok := m.UserFromRequest(r)
+		if ok && user != nil {
+			ctx := WithUser(db.WithUserID(r.Context(), user.UID), user)
+			r = r.WithContext(ctx)
+		}
+
+		if isPublicRoute(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if !ok || user == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"authentication required"}`))
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isPublicRoute(rawPath string) bool {
+	cleanPath := path.Clean("/" + rawPath)
+	if cleanPath == "/healthz" || cleanPath == "/readyz" || strings.HasPrefix(cleanPath, "/api/auth/") {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/api/") || cleanPath == "/api" || strings.HasPrefix(cleanPath, "/ws/") || cleanPath == "/ws" {
+		return false
+	}
+	return true
+}

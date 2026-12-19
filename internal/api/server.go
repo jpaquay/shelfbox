@@ -1,0 +1,487 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jpaquay/shelfbox/internal/auth"
+	"github.com/jpaquay/shelfbox/internal/blob"
+	"github.com/jpaquay/shelfbox/internal/config"
+	"github.com/jpaquay/shelfbox/internal/crypto"
+	"github.com/jpaquay/shelfbox/internal/db"
+	"github.com/jpaquay/shelfbox/internal/enrich"
+	"github.com/jpaquay/shelfbox/internal/vision"
+	"github.com/jpaquay/shelfbox/internal/voice"
+)
+
+type recentScanEntry struct {
+	SessionID string
+	ExpiresAt time.Time
+}
+
+// Server holds dependencies for the HTTP API and embedded static UI.
+type Server struct {
+	Cfg               config.Config
+	Store             db.Store
+	Blobs             blob.Store
+	Vault             *crypto.KeyVault
+	Vision            vision.Analyzer
+	Enrich            *enrich.Service
+	Auth              *auth.SessionManager
+	Voice             *voice.Service
+	ScanLimiter         *userRateLimiter
+	VoiceLimiter        *userRateLimiter
+	KeyTestLimiter      *userRateLimiter
+	SummaryLimiter      *userRateLimiter
+	DailyScanLimiter    *userRateLimiter
+	DailyVoiceLimiter   *userRateLimiter
+	DailySummaryLimiter *userRateLimiter
+	IPBurstLimiter      *userRateLimiter
+	ProbeBaseURL        string
+	WebFS               fs.FS
+	mux                 *http.ServeMux
+
+	quotaMu         sync.Mutex
+	inFlightStarter map[string]int
+
+	recentScanMu sync.Mutex
+	recentScans  map[string]recentScanEntry
+}
+
+// NewServer registers all REST API routes and the embedded SPA handler.
+func NewServer(cfg config.Config, store db.Store, analyzer vision.Analyzer, enricher *enrich.Service, webFS fs.FS, blobs ...blob.Store) *Server {
+	var blobStore blob.Store
+	if len(blobs) > 0 && blobs[0] != nil {
+		blobStore = blobs[0]
+	} else if enricher != nil && enricher.Blobs != nil {
+		blobStore = enricher.Blobs
+	} else if cfg.DataDir != "" {
+		blobStore = blob.NewLocalStore(cfg.DataDir)
+	}
+	var verifier *auth.FirebaseVerifier
+	if cfg.AuthMode == "firebase" && cfg.FirebaseProjectID != "" {
+		verifier = auth.NewFirebaseVerifier(cfg.FirebaseProjectID)
+	}
+	authMgr := auth.NewSessionManager(cfg.AuthMode, cfg.SessionSecret, verifier)
+
+	vaultReq := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
+	vault, _ := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultReq)
+	if cfg.StarterScanLimit == 0 {
+		if _, set := os.LookupEnv("STARTER_SCAN_LIMIT"); !set {
+			cfg.StarterScanLimit = 5
+		}
+	}
+	if cfg.StarterVoiceLimit == 0 {
+		if _, set := os.LookupEnv("STARTER_VOICE_LIMIT"); !set {
+			cfg.StarterVoiceLimit = 5
+		}
+	}
+	if cfg.ServerDailyScanCap == 0 {
+		if _, set := os.LookupEnv("SERVER_DAILY_SCAN_CAP"); !set {
+			cfg.ServerDailyScanCap = 25
+		}
+	}
+	if cfg.ServerDailyVoiceCap == 0 {
+		if _, set := os.LookupEnv("SERVER_DAILY_VOICE_CAP"); !set {
+			cfg.ServerDailyVoiceCap = 25
+		}
+	}
+
+	dailySummaryCap := cfg.ServerDailyScanCap * 4
+	if dailySummaryCap < 100 {
+		dailySummaryCap = 100
+	}
+
+	s := &Server{
+		Cfg:                 cfg,
+		Store:               store,
+		Blobs:               blobStore,
+		Vault:               vault,
+		Vision:              analyzer,
+		Enrich:              enricher,
+		Auth:                authMgr,
+		ScanLimiter:         newUserRateLimiter(20, time.Hour),
+		VoiceLimiter:        newUserRateLimiter(30, time.Hour),
+		KeyTestLimiter:      newUserRateLimiter(15, time.Hour),
+		SummaryLimiter:      newUserRateLimiter(20, time.Hour),
+		DailyScanLimiter:    newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
+		DailyVoiceLimiter:   newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
+		DailySummaryLimiter: newUserRateLimiter(dailySummaryCap, 24*time.Hour),
+		IPBurstLimiter:      newUserRateLimiter(20, time.Hour),
+		WebFS:               webFS,
+		mux:                 http.NewServeMux(),
+		inFlightStarter:     make(map[string]int),
+		recentScans:         make(map[string]recentScanEntry),
+	}
+	if s.Enrich != nil {
+		s.Enrich.ResolveGemini = func(ctx context.Context) (string, string) {
+			apiKey, source, _, summaryModel, _ := s.resolveGeminiConfig(ctx)
+			if strings.TrimSpace(apiKey) == "" {
+				return "", summaryModel
+			}
+			if source == "settings" {
+				if st, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus); st == "invalid" {
+					return "", summaryModel
+				}
+				return apiKey, summaryModel
+			}
+			if s.Cfg.AuthMode == "firebase" {
+				if !auth.IsEmailVerified(ctx) {
+					return "", summaryModel
+				}
+				uid := db.UserIDFromContext(ctx)
+				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
+					return "", summaryModel
+				}
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+					return "", summaryModel
+				}
+			}
+			return apiKey, summaryModel
+		}
+	}
+	s.Voice = voice.NewService(voice.Config{
+		Model:                 cfg.LiveModel,
+		Voice:                 cfg.LiveVoice,
+		AllowedOriginPatterns: sanitizeOriginPatterns(cfg.PublicBaseURL, cfg.AllowedOrigins),
+		ResolveKey: func(ctx context.Context) (string, bool) {
+			apiKey, source, _, _, _ := s.resolveGeminiConfig(ctx)
+			return apiKey, source == "env"
+		},
+		ReserveSession: func(ctx context.Context, r *http.Request) (string, string, func(), func(), int, string, string) {
+			apiKey, source, commit, release, block := s.checkAndReserveAICall(ctx, r, "voice")
+			if block != nil {
+				return "", "", nil, nil, block.HTTPStatus, block.Code, block.Message
+			}
+			return apiKey, source, commit, release, 0, "", ""
+		},
+		OnUpstreamError: func(ctx context.Context, keySource string, err error) {
+			s.markUserKeyInvalidIfAuthError(ctx, keySource, err)
+		},
+	}, store)
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	h := s.csrfOriginGuard(s.mux)
+	if s.Auth != nil {
+		h = s.Auth.Middleware(h)
+	}
+	return securityHeaders(h)
+}
+
+func (s *Server) registerRoutes() {
+	// Health
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+
+	// Auth
+	s.mux.HandleFunc("GET /api/auth/config", s.handleAuthConfig)
+	s.mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
+	s.mux.HandleFunc("POST /api/auth/session", s.handleAuthSession)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+
+	// Voice (Gemini Live 1)
+	if s.Voice != nil {
+		s.mux.HandleFunc("GET /api/voice/status", s.Voice.HandleStatus)
+		s.mux.HandleFunc("GET /ws/voice", s.Voice.HandleWS)
+	}
+
+	// Stats & Settings
+	s.mux.HandleFunc("GET /api/stats", s.handleGetStats)
+	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
+	s.mux.HandleFunc("POST /api/settings/test-key", s.handleTestAPIKey)
+	s.mux.HandleFunc("DELETE /api/settings/api-key", s.handleDeleteAPIKey)
+	s.mux.HandleFunc("POST /api/enrich/missing", s.handleEnrichMissing)
+
+	// Items
+	s.mux.HandleFunc("GET /api/items", s.handleListItems)
+	s.mux.HandleFunc("POST /api/items", s.handleCreateItem)
+	s.mux.HandleFunc("GET /api/items/{id}", s.handleGetItem)
+	s.mux.HandleFunc("PUT /api/items/{id}", s.handleUpdateItem)
+	s.mux.HandleFunc("DELETE /api/items/{id}", s.handleDeleteItem)
+	s.mux.HandleFunc("GET /api/items/{id}/cover", s.handleGetItemCover)
+	s.mux.HandleFunc("POST /api/items/{id}/cover", s.handleUploadItemCover)
+	s.mux.HandleFunc("DELETE /api/items/{id}/cover", s.handleDeleteItemCover)
+	s.mux.HandleFunc("POST /api/items/{id}/enrich", s.handleEnrichItem)
+	s.mux.HandleFunc("POST /api/items/{id}/loan", s.handleLoanItem)
+	s.mux.HandleFunc("POST /api/items/{id}/return", s.handleReturnItem)
+
+	// Series
+	s.mux.HandleFunc("GET /api/series", s.handleListSeries)
+	s.mux.HandleFunc("GET /api/series/{id}", s.handleGetSeries)
+	s.mux.HandleFunc("PUT /api/series/{id}", s.handleUpdateSeries)
+	s.mux.HandleFunc("POST /api/series/{id}/wishlist-missing", s.handleWishlistMissing)
+
+	// Locations & Labels
+	s.mux.HandleFunc("GET /api/locations", s.handleListLocations)
+	s.mux.HandleFunc("POST /api/locations", s.handleCreateLocation)
+	s.mux.HandleFunc("PUT /api/locations/{id}", s.handleUpdateLocation)
+	s.mux.HandleFunc("DELETE /api/locations/{id}", s.handleDeleteLocation)
+
+	s.mux.HandleFunc("GET /api/labels", s.handleListLabels)
+	s.mux.HandleFunc("POST /api/labels", s.handleCreateLabel)
+	s.mux.HandleFunc("PUT /api/labels/{id}", s.handleUpdateLabel)
+	s.mux.HandleFunc("DELETE /api/labels/{id}", s.handleDeleteLabel)
+
+	// Lookup & Quick Identify
+	s.mux.HandleFunc("GET /api/lookup", s.handleLookup)
+	s.mux.HandleFunc("POST /api/quick-identify", s.handleQuickIdentify)
+
+	// Bookshelf Scans
+	s.mux.HandleFunc("GET /api/scans", s.handleListScans)
+	s.mux.HandleFunc("POST /api/scans", s.handleCreateScan)
+	s.mux.HandleFunc("GET /api/scans/{id}", s.handleGetScan)
+	s.mux.HandleFunc("DELETE /api/scans/{id}", s.handleDeleteScan)
+	s.mux.HandleFunc("GET /api/scans/{id}/image", s.handleGetScanImage)
+	s.mux.HandleFunc("GET /api/scans/{id}/candidates/{cid}/lookup", s.handleLookupCandidate)
+	s.mux.HandleFunc("POST /api/scans/{id}/candidates/{cid}/confirm", s.handleConfirmCandidate)
+	s.mux.HandleFunc("POST /api/scans/{id}/candidates/{cid}/skip", s.handleSkipCandidate)
+	s.mux.HandleFunc("POST /api/scans/{id}/candidates/{cid}/reopen", s.handleReopenCandidate)
+	s.mux.HandleFunc("POST /api/scans/{id}/confirm-batch", s.handleConfirmBatch)
+	s.mux.HandleFunc("POST /api/scans/{id}/skip-batch", s.handleSkipBatch)
+	s.mux.HandleFunc("POST /api/scans/{id}/candidates", s.handleAddScanCandidate)
+
+	// Exports & Backup
+	s.mux.HandleFunc("GET /api/export/json", s.handleExportJSON)
+	s.mux.HandleFunc("GET /api/export/csv", s.handleExportCSV)
+	s.mux.HandleFunc("GET /api/backup/db", s.handleBackupDB)
+
+	// Embedded Static SPA UI
+	if s.WebFS != nil {
+		s.mux.HandleFunc("GET /", s.handleStatic)
+	}
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if err := s.Store.Ping(r.Context()); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	cleanPath := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
+	if cleanPath == "" || cleanPath == "." {
+		cleanPath = "index.html"
+	}
+
+	// Serve exact embedded file if present; never fall back to index.html for missing static assets.
+	if f, err := s.WebFS.Open(cleanPath); err == nil {
+		_ = f.Close()
+		http.FileServerFS(s.WebFS).ServeHTTP(w, r)
+		return
+	}
+	switch strings.ToLower(filepath.Ext(cleanPath)) {
+	case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".map", ".json":
+		http.NotFound(w, r)
+		return
+	}
+
+	indexBytes, err := fs.ReadFile(s.WebFS, "index.html")
+	if err != nil {
+		writeError(w, http.StatusNotFound, "ui not found")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(indexBytes)
+}
+
+func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visionModel, summaryModel, prefLang string) {
+	if s.Cfg.AllowServerGeminiKey {
+		if envKey := strings.TrimSpace(s.Cfg.GeminiAPIKey); envKey != "" {
+			apiKey = envKey
+			source = "env"
+		}
+	}
+	if dbKey, err := s.Store.GetSetting(ctx, "gemini_api_key"); err == nil && strings.TrimSpace(dbKey) != "" {
+		source = "settings"
+		apiKey = ""
+		if plain, dErr := s.decryptUserAPIKey(ctx, dbKey); dErr == nil && strings.TrimSpace(plain) != "" {
+			apiKey = strings.TrimSpace(plain)
+		}
+	}
+	visionModel = s.Cfg.VisionModel
+	if m, err := s.Store.GetSetting(ctx, "vision_model"); err == nil && strings.TrimSpace(m) != "" {
+		visionModel = strings.TrimSpace(m)
+	}
+	summaryModel = s.Cfg.SummaryModel
+	if m, err := s.Store.GetSetting(ctx, "summary_model"); err == nil && strings.TrimSpace(m) != "" {
+		summaryModel = strings.TrimSpace(m)
+	}
+	if lang, err := s.Store.GetSetting(ctx, "preferred_language"); err == nil {
+		prefLang = strings.TrimSpace(lang)
+	}
+	return
+}
+
+func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Cfg.AuthMode == "firebase" && strings.HasPrefix(r.URL.Path, "/api/") {
+			switch r.Method {
+			case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+				authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+				if !strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+					if !s.isTrustedOrigin(r) {
+						writeCodeError(w, http.StatusForbidden, "CSRF_ORIGIN_REJECTED", "untrusted request origin")
+						return
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	addHost := func(h string) {
+		clean := strings.ToLower(strings.TrimSpace(h))
+		if clean == "" || strings.Contains(clean, "*") {
+			return
+		}
+		if strings.Contains(clean, "://") {
+			if u, err := url.Parse(clean); err == nil && u.Host != "" {
+				clean = strings.ToLower(u.Host)
+			} else {
+				return
+			}
+		}
+		if strings.ContainsAny(clean, " /\\?#@") {
+			return
+		}
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	if publicBaseURL != "" {
+		addHost(publicBaseURL)
+	}
+	for _, pat := range raw {
+		addHost(pat)
+	}
+	return out
+}
+
+func (s *Server) isTrustedOrigin(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin") {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	for _, allowed := range sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins) {
+		if strings.EqualFold(u.Host, allowed) || strings.EqualFold(u.Hostname(), allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+const shelfboxCSP = "default-src 'self'; " +
+	"script-src 'self' https://www.gstatic.com https://apis.google.com blob:; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob: https: http:; " +
+	"media-src 'self' blob:; " +
+	"worker-src 'self' blob:; " +
+	"connect-src 'self' wss: ws: https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com; " +
+	"frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'none'"
+
+func isRequestHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+		h.Set("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+		h.Set("Content-Security-Policy", shelfboxCSP)
+		if isRequestHTTPS(r) {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": crypto.RedactSecrets(msg)})
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, db.ErrUnauthorized):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, db.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, db.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, db.ErrInvalid):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, db.ErrUnsupported):
+		writeError(w, http.StatusNotImplemented, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	return dec.Decode(dst)
+}

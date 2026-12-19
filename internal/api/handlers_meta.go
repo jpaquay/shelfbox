@@ -1,0 +1,466 @@
+package api
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/jpaquay/shelfbox/internal/crypto"
+	"github.com/jpaquay/shelfbox/internal/db"
+	"github.com/jpaquay/shelfbox/internal/enrich"
+	"github.com/jpaquay/shelfbox/internal/vision"
+)
+
+func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
+	st, err := s.Store.GetStats(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	apiKey, source, visionModel, summaryModel, prefLang := s.resolveGeminiConfig(r.Context())
+	quota := s.getQuotaStatus(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_api_key":        apiKey != "",
+		"api_key_source":     source,
+		"vision_model":       visionModel,
+		"summary_model":      summaryModel,
+		"preferred_language": prefLang,
+		"storage_backend":    s.Store.Backend(),
+		"quota":              quota,
+	})
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		GeminiAPIKey      *string `json:"gemini_api_key"`
+		VisionModel       *string `json:"vision_model"`
+		SummaryModel      *string `json:"summary_model"`
+		PreferredLanguage *string `json:"preferred_language"`
+		VerifyKey         *bool   `json:"verify_key"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	var autoVisionModel string
+	if body.GeminiAPIKey != nil {
+		rawKey := strings.TrimSpace(*body.GeminiAPIKey)
+		if rawKey != "" {
+			if err := crypto.ValidateGeminiKeyFormat(rawKey); err != nil {
+				writeCodeError(w, http.StatusBadRequest, "INVALID_KEY_FORMAT", err.Error())
+				return
+			}
+			tier := ""
+			if body.VerifyKey == nil || *body.VerifyKey {
+				probe := vision.ProbeGeminiAPIKey(r.Context(), rawKey, s.ProbeBaseURL)
+				if !probe.Valid {
+					writeCodeError(w, http.StatusBadRequest, probe.Code, probe.Message)
+					return
+				}
+				tier = probe.Tier
+				if tier == "free" && (body.VisionModel == nil || strings.TrimSpace(*body.VisionModel) == "" || strings.TrimSpace(*body.VisionModel) == "gemini-4-neon") {
+					autoVisionModel = "gemini-4-helium"
+				}
+			}
+			encKey, encErr := s.encryptUserAPIKey(r.Context(), rawKey)
+			if encErr != nil {
+				writeError(w, http.StatusInternalServerError, "failed to secure API key")
+				return
+			}
+			if err := s.Store.SetSetting(r.Context(), settingGeminiKey, encKey); err != nil {
+				writeStoreError(w, err)
+				return
+			}
+			_ = s.Store.SetSetting(r.Context(), settingGeminiFingerprint, crypto.Fingerprint(rawKey))
+			_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid")
+			if tier != "" {
+				_ = s.Store.SetSetting(r.Context(), settingGeminiTier, tier)
+			}
+		}
+	}
+	if autoVisionModel != "" {
+		if err := s.Store.SetSetting(r.Context(), settingVisionModel, autoVisionModel); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	} else if body.VisionModel != nil {
+		if err := s.Store.SetSetting(r.Context(), settingVisionModel, strings.TrimSpace(*body.VisionModel)); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
+	if body.SummaryModel != nil {
+		if err := s.Store.SetSetting(r.Context(), settingSummaryModel, strings.TrimSpace(*body.SummaryModel)); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
+	if body.PreferredLanguage != nil {
+		if err := s.Store.SetSetting(r.Context(), settingPreferredLanguage, strings.ToLower(strings.TrimSpace(*body.PreferredLanguage))); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
+	s.handleGetSettings(w, r)
+}
+
+func (s *Server) handleTestAPIKey(w http.ResponseWriter, r *http.Request) {
+	if s.KeyTestLimiter != nil {
+		keyID := db.UserIDFromContext(r.Context())
+		if keyID == "" || keyID == db.DefaultUserID {
+			keyID = "ip:" + clientIPFromRequest(r)
+		}
+		if !s.KeyTestLimiter.Allow("testkey:" + keyID) {
+			writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many API key test attempts. Please wait before trying again.")
+			return
+		}
+	}
+	var body struct {
+		GeminiAPIKey string `json:"gemini_api_key"`
+		UseSaved     bool   `json:"use_saved"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	key := strings.TrimSpace(body.GeminiAPIKey)
+	usingSaved := false
+	if key == "" && body.UseSaved {
+		savedKey, source, _, _, _ := s.resolveGeminiConfig(r.Context())
+		if source == "settings" && savedKey != "" {
+			key = savedKey
+			usingSaved = true
+		}
+	}
+	if key == "" {
+		writeCodeError(w, http.StatusBadRequest, "MISSING_KEY", "Provide an AI Studio API key to test.")
+		return
+	}
+	res := vision.ProbeGeminiAPIKey(r.Context(), key, s.ProbeBaseURL)
+	if usingSaved {
+		if res.Valid {
+			_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid")
+			if res.Tier != "" {
+				_ = s.Store.SetSetting(r.Context(), settingGeminiTier, res.Tier)
+			}
+		} else if res.Code == "INVALID_KEY" || res.Code == "KEY_RESTRICTED" {
+			_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "invalid")
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	for _, k := range []string{settingGeminiKey, settingGeminiFingerprint, settingGeminiTier, settingGeminiKeyStatus} {
+		if err := s.Store.SetSetting(r.Context(), k, ""); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
+	s.handleGetSettings(w, r)
+}
+
+func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
+	if s.Enrich == nil {
+		writeError(w, http.StatusServiceUnavailable, "enrichment disabled")
+		return
+	}
+	ids, err := s.Store.ListItemsNeedingEnrichment(r.Context(), 2000)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	for _, id := range ids {
+		s.Enrich.Enqueue(r.Context(), id)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"queued": len(ids),
+	})
+}
+
+func (s *Server) handleListLocations(w http.ResponseWriter, r *http.Request) {
+	locs, err := s.Store.ListLocations(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"locations": locs})
+}
+
+func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		ParentID    string `json:"parent_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	loc, err := s.Store.CreateLocation(r.Context(), body.Name, body.Description, body.ParentID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, loc)
+}
+
+func (s *Server) handleUpdateLocation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		ParentID    string `json:"parent_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	loc, err := s.Store.UpdateLocation(r.Context(), id, body.Name, body.Description, body.ParentID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, loc)
+}
+
+func (s *Server) handleDeleteLocation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.Store.DeleteLocation(r.Context(), id); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) handleListLabels(w http.ResponseWriter, r *http.Request) {
+	labels, err := s.Store.ListLabels(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"labels": labels})
+}
+
+func (s *Server) handleCreateLabel(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string `json:"name"`
+		Color string `json:"color"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	lb, err := s.Store.CreateLabel(r.Context(), body.Name, body.Color)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, lb)
+}
+
+func (s *Server) handleUpdateLabel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Name  string `json:"name"`
+		Color string `json:"color"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	lb, err := s.Store.UpdateLabel(r.Context(), id, body.Name, body.Color)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, lb)
+}
+
+func (s *Server) handleDeleteLabel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.Store.DeleteLabel(r.Context(), id); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
+	if s.Enrich == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"matches": []any{}})
+		return
+	}
+	q := r.URL.Query()
+	matches := s.Enrich.SearchMatches(r.Context(), enrich.SearchQuery{
+		ISBN:         q.Get("isbn"),
+		Title:        q.Get("title"),
+		SeriesName:   q.Get("series"),
+		VolumeNumber: q.Get("volume"),
+		Author:       q.Get("author"),
+		Language:     q.Get("lang"),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"matches": matches})
+}
+
+func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
+	if s.Vision == nil {
+		writeError(w, http.StatusServiceUnavailable, "vision analyzer unavailable")
+		return
+	}
+	maxBytes := s.Cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
+	if err := r.ParseMultipartForm(maxBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid upload")
+		return
+	}
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "missing image field")
+		return
+	}
+	defer file.Close()
+
+	imageBytes, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || len(imageBytes) == 0 || int64(len(imageBytes)) > maxBytes {
+		writeError(w, http.StatusBadRequest, "invalid image size")
+		return
+	}
+	mimeType := http.DetectContentType(imageBytes)
+	if imageExtForMime(mimeType) == "" {
+		writeError(w, http.StatusBadRequest, "unsupported image format")
+		return
+	}
+
+	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "scan")
+	if block != nil {
+		writeCodeError(w, block.HTTPStatus, block.Code, block.Message)
+		return
+	}
+	defer releaseUsage()
+	_, _, visionModel, _, _ := s.resolveGeminiConfig(r.Context())
+	detected, err := s.Vision.IdentifySingleItem(r.Context(), imageBytes, mimeType, apiKey, visionModel)
+	if err != nil {
+		if s.markUserKeyInvalidIfAuthError(r.Context(), keySource, err) {
+			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
+			return
+		}
+		if errors.Is(err, vision.ErrMissingAPIKey) {
+			writeCodeError(w, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", "GEMINI_API_KEY is not configured")
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	commitUsage()
+
+	var matches []enrich.MetadataCandidate
+	if s.Enrich != nil {
+		matches = s.Enrich.SearchMatches(r.Context(), enrich.SearchQuery{
+			ISBN:         detected.ISBN,
+			Title:        detected.Title,
+			SeriesName:   detected.SeriesName,
+			VolumeNumber: detected.VolumeNumber,
+			Author:       detected.Authors,
+			Language:     detected.Language,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"detected": detected,
+		"matches":  matches,
+	})
+}
+
+func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
+	items, _, err := s.Store.ListItems(r.Context(), db.ItemFilter{Limit: 2000, Sort: "series_asc"})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	locs, _ := s.Store.ListLocations(r.Context())
+	series, _ := s.Store.ListSeries(r.Context())
+	labels, _ := s.Store.ListLabels(r.Context())
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-export.json"`)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"items":     items,
+		"series":    series,
+		"locations": locs,
+		"labels":    labels,
+	})
+}
+
+func sanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	first := s[0]
+	if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' ||
+		(len(trimmed) > 0 && (trimmed[0] == '=' || trimmed[0] == '+' || trimmed[0] == '-' || trimmed[0] == '@')) {
+		return "'" + s
+	}
+	return s
+}
+
+func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+	items, _, err := s.Store.ListItems(r.Context(), db.ItemFilter{Limit: 2000, Sort: "series_asc"})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-export.csv"`)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{
+		"id", "title", "subtitle", "item_type", "series_name", "volume_number",
+		"authors", "illustrators", "publisher", "published_year",
+		"isbn13", "isbn10", "language", "location", "reading_status",
+		"rating", "loaned_to", "summary",
+	})
+	for _, it := range items {
+		yr := ""
+		if it.PublishedYear != nil {
+			yr = strconv.Itoa(*it.PublishedYear)
+		}
+		_ = cw.Write([]string{
+			sanitizeCSVCell(it.ID), sanitizeCSVCell(it.Title), sanitizeCSVCell(it.Subtitle),
+			sanitizeCSVCell(it.ItemType), sanitizeCSVCell(it.SeriesName), sanitizeCSVCell(it.VolumeNumber),
+			sanitizeCSVCell(it.Authors), sanitizeCSVCell(it.Illustrators), sanitizeCSVCell(it.Publisher), yr,
+			sanitizeCSVCell(it.ISBN13), sanitizeCSVCell(it.ISBN10), sanitizeCSVCell(it.Language),
+			sanitizeCSVCell(it.LocationPath), sanitizeCSVCell(it.ReadingStatus),
+			strconv.Itoa(it.Rating), sanitizeCSVCell(it.LoanedTo), sanitizeCSVCell(it.Summary),
+		})
+	}
+	cw.Flush()
+}
+
+func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
+	f, err := os.CreateTemp("", "shelfbox-backup-*.db")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tmpFile := f.Name()
+	_ = f.Close()
+	_ = os.Remove(tmpFile)
+	defer os.Remove(tmpFile)
+
+	if err := s.Store.BackupTo(r.Context(), tmpFile); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-sqlite3")
+	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-backup.db"`)
+	http.ServeFile(w, r, tmpFile)
+}

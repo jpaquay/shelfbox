@@ -1,0 +1,534 @@
+package voice
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/jpaquay/shelfbox/internal/db"
+)
+
+// UIAction represents a UI navigation, filter, modal, or theme update dispatched to the browser.
+type UIAction struct {
+	Action  string         `json:"action"`
+	Payload map[string]any `json:"payload,omitempty"`
+}
+
+// ToolDeclarations returns the Gemini Live function declarations for ShelfBox voice navigation and queries.
+func ToolDeclarations() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "navigate_to",
+			"description": "Navigate the ShelfBox web UI to a specific page (collection, scan, series, locations, settings) or a specific series detail view.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"page": map[string]any{
+						"type":        "STRING",
+						"description": "Target page route: collection, scan, series, locations, or settings.",
+						"enum":        []string{"collection", "scan", "series", "locations", "settings"},
+					},
+					"series_id": map[string]any{
+						"type":        "STRING",
+						"description": "Optional series ID when navigating to page=series.",
+					},
+				},
+				"required": []string{"page"},
+			},
+		},
+		{
+			"name":        "search_collection",
+			"description": "Search and filter the user's books and comics collection in ShelfBox, updating the UI view and returning matching items.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "STRING",
+						"description": "Free-text search query (title, series, author, publisher, or ISBN).",
+					},
+					"item_type": map[string]any{
+						"type":        "STRING",
+						"description": "Filter by item type.",
+						"enum":        []string{"book", "comic", "manga", "graphic_novel", "magazine"},
+					},
+					"reading_status": map[string]any{
+						"type":        "STRING",
+						"description": "Filter by reading status.",
+						"enum":        []string{"unread", "reading", "read", "abandoned", "wishlist"},
+					},
+					"loaned": map[string]any{
+						"type":        "BOOLEAN",
+						"description": "True to show only items currently loaned out.",
+					},
+					"cover_status": map[string]any{
+						"type":        "STRING",
+						"description": "Filter by cover presence.",
+						"enum":        []string{"with_cover", "missing_cover"},
+					},
+					"location_name": map[string]any{
+						"type":        "STRING",
+						"description": "Filter by room, bookcase, or shelf name (partial match).",
+					},
+					"sort": map[string]any{
+						"type":        "STRING",
+						"description": "Sort order for results.",
+						"enum":        []string{"updated_desc", "series_asc", "title_asc", "year_desc"},
+					},
+				},
+			},
+		},
+		{
+			"name":        "open_item",
+			"description": "Open the detail sheet for a specific book or comic by ID or title query.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"item_id": map[string]any{
+						"type":        "STRING",
+						"description": "Exact item ID if already known.",
+					},
+					"title_query": map[string]any{
+						"type":        "STRING",
+						"description": "Title, series, or author query to find and open the best matching book.",
+					},
+				},
+			},
+		},
+		{
+			"name":        "get_library_stats",
+			"description": "Get summary counts of the user's library (total items, books, comics, series, locations, loaned items, wishlist, missing covers).",
+			"parameters": map[string]any{
+				"type":       "OBJECT",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "get_series_gaps",
+			"description": "Inspect comic or book series and report missing volume numbers or open a series page.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"series_name": map[string]any{
+						"type":        "STRING",
+						"description": "Optional series name filter. Omit to list top series with missing volumes.",
+					},
+				},
+			},
+		},
+		{
+			"name":        "list_locations",
+			"description": "List all shelf locations, bookcases, and rooms with their item counts.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"navigate": map[string]any{
+						"type":        "BOOLEAN",
+						"description": "Whether to also navigate the UI to the Locations page.",
+					},
+				},
+			},
+		},
+		{
+			"name":        "set_theme",
+			"description": "Switch ShelfBox UI between light mode and dark mode.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"theme": map[string]any{
+						"type": "STRING",
+						"enum": []string{"light", "dark", "toggle"},
+					},
+				},
+				"required": []string{"theme"},
+			},
+		},
+		{
+			"name":        "open_quick_add",
+			"description": "Open the Add Book / ISBN modal pre-filled with optional book details.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"title":       map[string]any{"type": "STRING"},
+					"isbn":        map[string]any{"type": "STRING"},
+					"series_name": map[string]any{"type": "STRING"},
+					"item_type": map[string]any{
+						"type": "STRING",
+						"enum": []string{"book", "comic", "manga", "graphic_novel", "magazine"},
+					},
+				},
+			},
+		},
+		{
+			"name":        "update_reading_status",
+			"description": "Update the reading status of a book or comic (e.g., mark as read, reading, unread, abandoned, or wishlist).",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"item_id": map[string]any{
+						"type":        "STRING",
+						"description": "Item ID if known.",
+					},
+					"title_query": map[string]any{
+						"type":        "STRING",
+						"description": "Title or series search query if item_id is not known.",
+					},
+					"reading_status": map[string]any{
+						"type": "STRING",
+						"enum": []string{"unread", "reading", "read", "abandoned", "wishlist"},
+					},
+				},
+				"required": []string{"reading_status"},
+			},
+		},
+	}
+}
+
+// ExecuteTool runs a declared ShelfBox voice tool against store (scoped to ctx's tenant)
+// and returns the JSON-serializable tool result plus an optional UIAction for the browser.
+func ExecuteTool(ctx context.Context, store db.Store, name string, args map[string]any) (map[string]any, *UIAction) {
+	if store == nil {
+		return map[string]any{"error": "store unavailable"}, nil
+	}
+
+	switch name {
+	case "navigate_to":
+		page := strArg(args, "page")
+		if page == "" {
+			page = "collection"
+		}
+		seriesID := strArg(args, "series_id")
+		hash := "#/" + page
+		if page == "series" && seriesID != "" {
+			hash = "#/series/" + seriesID
+		}
+		return map[string]any{"ok": true, "navigated_to": hash}, &UIAction{
+			Action:  "navigate",
+			Payload: map[string]any{"hash": hash, "page": page, "series_id": seriesID},
+		}
+
+	case "search_collection":
+		filter := db.ItemFilter{
+			Query:         strArg(args, "query"),
+			ItemType:      strArg(args, "item_type"),
+			ReadingStatus: strArg(args, "reading_status"),
+			CoverStatus:   strArg(args, "cover_status"),
+			Sort:          strArg(args, "sort"),
+			Limit:         10,
+		}
+		if b, ok := boolArg(args, "loaned"); ok {
+			filter.Loaned = &b
+		}
+		var resolvedLocationName string
+		if locName := strArg(args, "location_name"); locName != "" {
+			if locs, err := store.ListLocations(ctx); err == nil {
+				lower := strings.ToLower(locName)
+				for _, l := range locs {
+					if strings.Contains(strings.ToLower(l.Path), lower) || strings.Contains(strings.ToLower(l.Name), lower) {
+						filter.LocationID = l.ID
+						resolvedLocationName = l.Path
+						break
+					}
+				}
+			}
+		}
+		items, total, err := store.ListItems(ctx, filter)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		summaries := make([]map[string]any, 0, len(items))
+		for _, it := range items {
+			summaries = append(summaries, map[string]any{
+				"id":             it.ID,
+				"title":          it.Title,
+				"series_name":    it.SeriesName,
+				"volume_number":  it.VolumeNumber,
+				"authors":        it.Authors,
+				"item_type":      it.ItemType,
+				"reading_status": it.ReadingStatus,
+				"location":       it.LocationPath,
+				"loaned_to":      it.LoanedTo,
+			})
+		}
+		uiFilter := map[string]any{
+			"q":              filter.Query,
+			"location_id":    filter.LocationID,
+			"item_type":      filter.ItemType,
+			"reading_status": filter.ReadingStatus,
+			"cover_status":   filter.CoverStatus,
+			"sort":           filter.Sort,
+		}
+		if filter.Loaned != nil {
+			if *filter.Loaned {
+				uiFilter["loaned"] = "true"
+			} else {
+				uiFilter["loaned"] = "false"
+			}
+		}
+		return map[string]any{
+				"total":             total,
+				"returned":          len(summaries),
+				"resolved_location": resolvedLocationName,
+				"items":             summaries,
+			}, &UIAction{
+				Action:  "filter_collection",
+				Payload: uiFilter,
+			}
+
+	case "open_item":
+		itemID := strArg(args, "item_id")
+		var item *db.Item
+		if itemID != "" {
+			if it, err := store.GetItem(ctx, itemID); err == nil {
+				item = it
+			}
+		}
+		if item == nil {
+			q := strArg(args, "title_query")
+			if q == "" {
+				return map[string]any{"error": "item_id or title_query is required"}, nil
+			}
+			items, _, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 3})
+			if err != nil {
+				return map[string]any{"error": err.Error()}, nil
+			}
+			if len(items) == 0 {
+				return map[string]any{"found": false, "message": "No matching book or comic found."}, nil
+			}
+			item = &items[0]
+		}
+		return map[string]any{
+				"found":          true,
+				"id":             item.ID,
+				"title":          item.Title,
+				"series_name":    item.SeriesName,
+				"volume_number":  item.VolumeNumber,
+				"authors":        item.Authors,
+				"publisher":      item.Publisher,
+				"location":       item.LocationPath,
+				"reading_status": item.ReadingStatus,
+				"loaned_to":      item.LoanedTo,
+				"summary":        item.Summary,
+			}, &UIAction{
+				Action:  "open_item",
+				Payload: map[string]any{"item_id": item.ID},
+			}
+
+	case "get_library_stats":
+		st, err := store.GetStats(ctx)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		return map[string]any{
+			"total_items":       st.TotalItems,
+			"books_count":       st.BooksCount,
+			"comics_count":      st.ComicsCount,
+			"series_count":      st.SeriesCount,
+			"locations_count":   st.LocationsCount,
+			"loaned_count":      st.LoanedCount,
+			"wishlist_count":    st.WishlistCount,
+			"missing_covers":    st.MissingCovers,
+			"missing_summaries": st.MissingSummaries,
+			"pending_scans":     st.PendingScans,
+		}, nil
+
+	case "get_series_gaps":
+		allSeries, err := store.ListSeries(ctx)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		q := strings.ToLower(strArg(args, "series_name"))
+		var matches []map[string]any
+		var navSeriesID string
+		for _, sr := range allSeries {
+			if sr.OwnedCount == 0 && sr.WishlistCount == 0 {
+				continue
+			}
+			if q != "" {
+				if !strings.Contains(strings.ToLower(sr.Name), q) {
+					continue
+				}
+				if navSeriesID == "" {
+					navSeriesID = sr.ID
+				}
+			} else if len(sr.MissingVolumes) == 0 {
+				continue
+			}
+			matches = append(matches, map[string]any{
+				"id":              sr.ID,
+				"name":            sr.Name,
+				"owned_count":     sr.OwnedCount,
+				"missing_volumes": sr.MissingVolumes,
+				"max_volume":      sr.MaxVolume,
+				"expected_total":  sr.ExpectedTotal,
+			})
+			if len(matches) >= 10 {
+				break
+			}
+		}
+		var ui *UIAction
+		if navSeriesID != "" {
+			ui = &UIAction{
+				Action:  "navigate",
+				Payload: map[string]any{"hash": "#/series/" + navSeriesID, "page": "series", "series_id": navSeriesID},
+			}
+		} else if q == "" {
+			ui = &UIAction{
+				Action:  "navigate",
+				Payload: map[string]any{"hash": "#/series", "page": "series"},
+			}
+		}
+		return map[string]any{
+			"count":  len(matches),
+			"series": matches,
+		}, ui
+
+	case "list_locations":
+		locs, err := store.ListLocations(ctx)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		out := make([]map[string]any, 0, len(locs))
+		for _, l := range locs {
+			out = append(out, map[string]any{
+				"id":          l.ID,
+				"name":        l.Name,
+				"path":        l.Path,
+				"total_count": l.TotalCount,
+			})
+		}
+		var ui *UIAction
+		if nav, ok := boolArg(args, "navigate"); ok && nav {
+			ui = &UIAction{
+				Action:  "navigate",
+				Payload: map[string]any{"hash": "#/locations", "page": "locations"},
+			}
+		}
+		return map[string]any{"count": len(out), "locations": out}, ui
+
+	case "set_theme":
+		theme := strings.ToLower(strArg(args, "theme"))
+		if theme != "light" && theme != "dark" && theme != "toggle" {
+			theme = "toggle"
+		}
+		return map[string]any{"ok": true, "theme": theme}, &UIAction{
+			Action:  "set_theme",
+			Payload: map[string]any{"theme": theme},
+		}
+
+	case "open_quick_add":
+		defaults := map[string]any{}
+		for _, k := range []string{"title", "isbn", "series_name", "item_type"} {
+			if v := strArg(args, k); v != "" {
+				defaults[k] = v
+			}
+		}
+		return map[string]any{"ok": true, "opened": true}, &UIAction{
+			Action:  "open_quick_add",
+			Payload: defaults,
+		}
+
+	case "update_reading_status":
+		status := strArg(args, "reading_status")
+		if status == "" {
+			return map[string]any{"error": "reading_status is required"}, nil
+		}
+		itemID := strArg(args, "item_id")
+		var item *db.Item
+		if itemID != "" {
+			if it, err := store.GetItem(ctx, itemID); err == nil {
+				item = it
+			}
+		}
+		if item == nil {
+			q := strArg(args, "title_query")
+			if q == "" {
+				return map[string]any{"error": "item_id or title_query is required"}, nil
+			}
+			items, _, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 2})
+			if err != nil {
+				return map[string]any{"error": err.Error()}, nil
+			}
+			if len(items) == 0 {
+				return map[string]any{"updated": false, "message": "No matching book found."}, nil
+			}
+			item = &items[0]
+		}
+		labelIDs := make([]string, 0, len(item.Labels))
+		for _, lb := range item.Labels {
+			labelIDs = append(labelIDs, lb.ID)
+		}
+		updated, err := store.UpdateItem(ctx, item.ID, db.ItemInput{
+			Title:          item.Title,
+			Subtitle:       item.Subtitle,
+			ItemType:       item.ItemType,
+			SeriesName:     item.SeriesName,
+			VolumeNumber:   item.VolumeNumber,
+			Authors:        item.Authors,
+			Illustrators:   item.Illustrators,
+			Publisher:      item.Publisher,
+			PublishedYear:  item.PublishedYear,
+			ISBN10:         item.ISBN10,
+			ISBN13:         item.ISBN13,
+			Language:       item.Language,
+			PageCount:      item.PageCount,
+			Summary:        item.Summary,
+			Notes:          item.Notes,
+			LocationID:     item.LocationID,
+			ReadingStatus:  status,
+			Rating:         item.Rating,
+			LoanedTo:       item.LoanedTo,
+			LoanedAt:       item.LoanedAt,
+			LoanDueAt:      item.LoanDueAt,
+			CoverSourceURL: item.CoverSourceURL,
+			EnrichStatus:   item.EnrichStatus,
+			LabelIDs:       labelIDs,
+		})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		return map[string]any{
+				"updated":        true,
+				"id":             updated.ID,
+				"title":          updated.Title,
+				"reading_status": updated.ReadingStatus,
+			}, &UIAction{
+				Action:  "refresh",
+				Payload: map[string]any{"item_id": updated.ID},
+			}
+
+	default:
+		return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil
+	}
+}
+
+func strArg(args map[string]any, key string) string {
+	if args == nil {
+		return ""
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	default:
+		b, _ := json.Marshal(t)
+		return strings.Trim(string(b), `"`)
+	}
+}
+
+func boolArg(args map[string]any, key string) (bool, bool) {
+	if args == nil {
+		return false, false
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return false, false
+	}
+	if b, ok := v.(bool); ok {
+		return b, true
+	}
+	return false, false
+}

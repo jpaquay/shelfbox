@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <script src="./init.js"></script>
+  <meta name="theme-color" content="#f7f6f2">
+  <title>ShelfBox — Books &amp; Comics</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Unified Inline SVG Icon Sprite -->
+  <svg class="svg-sprite" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+    <defs>
+      <symbol id="ic-library" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+      </symbol>
+      <symbol id="ic-scan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+        <circle cx="12" cy="13" r="4"/>
+      </symbol>
+      <symbol id="ic-series" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="4" height="16" rx="1"/>
+        <rect x="10" y="4" width="4" height="16" rx="1"/>
+        <path d="m17 5 4 14"/>
+      </symbol>
+      <symbol id="ic-locations" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/>
+        <circle cx="12" cy="10" r="3"/>
+      </symbol>
+      <symbol id="ic-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+        <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+        <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+        <line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>
+      </symbol>
+      <symbol id="ic-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+      </symbol>
+      <symbol id="ic-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+        <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+        <line x1="12" y1="19" x2="12" y2="22"/>
+      </symbol>
+      <symbol id="ic-mic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="2" y1="2" x2="22" y2="22"/>
+        <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/>
+        <path d="M5 10v2a7 7 0 0 0 12 5"/>
+        <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
+        <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
+        <line x1="12" y1="19" x2="12" y2="22"/>
+      </symbol>
+      <symbol id="ic-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="6" y="6" width="12" height="12" rx="2"/>
+      </symbol>
+      <symbol id="ic-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="22" y1="2" x2="11" y2="13"/>
+        <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+      </symbol>
+      <symbol id="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="4"/>
+        <path d="M12 2v2"/><path d="M12 20v2"/>
+        <path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/>
+        <path d="M2 12h2"/><path d="M20 12h2"/>
+        <path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+      </symbol>
+      <symbol id="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+      </symbol>
+      <symbol id="ic-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+      </symbol>
+      <symbol id="ic-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+        <polyline points="16 17 21 12 16 7"/>
+        <line x1="21" y1="12" x2="9" y2="12"/>
+      </symbol>
+      <symbol id="ic-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
+      </symbol>
+      <symbol id="ic-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+        <polyline points="2 17 12 22 22 17"/>
+        <polyline points="2 12 12 17 22 12"/>
+      </symbol>
+      <symbol id="ic-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+        <circle cx="8.5" cy="8.5" r="1.5"/>
+        <polyline points="21 15 16 10 5 21"/>
+      </symbol>
+      <symbol id="ic-image-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="2" y1="2" x2="22" y2="22"/>
+        <path d="M10.41 10.41a2 2 0 1 1-2.83-2.83"/>
+        <line x1="13.5" y1="13.5" x2="6" y2="21"/>
+        <line x1="18" y1="12" x2="21" y2="15"/>
+        <path d="M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.05-.22 1.41-.59"/>
+        <path d="M21 15V5a2 2 0 0 0-2-2H9"/>
+      </symbol>
+      <symbol id="ic-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+        <circle cx="9" cy="7" r="4"/>
+        <polyline points="16 11 18 13 22 9"/>
+      </symbol>
+      <symbol id="ic-bookmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>
+      </symbol>
+      <symbol id="ic-book-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/>
+        <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>
+      </symbol>
+      <symbol id="ic-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="10"/>
+        <path d="M2 12h20"/>
+        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="#/collection" class="brand">
+          <img src="./favicon.svg" alt="" class="brand-icon" width="32" height="32">
+          <span class="brand-text">
+            <strong>ShelfBox</strong>
+            <small data-i18n="app.brandSubtitle">Books &amp; BD</small>
+          </span>
+        </a>
+
+        <nav class="main-nav" aria-label="Primary" data-i18n-aria-label="nav.primaryAria">
+          <a href="#/collection" data-route="collection">
+            <svg class="nav-icon" width="16" height="16" aria-hidden="true"><use href="#ic-library"/></svg>
+            <span data-i18n="nav.collection">Collection</span>
+          </a>
+          <a href="#/scan" data-route="scan">
+            <svg class="nav-icon" width="16" height="16" aria-hidden="true"><use href="#ic-scan"/></svg>
+            <span data-i18n="nav.scanShelf">Scan</span>
+          </a>
+          <a href="#/series" data-route="series">
+            <svg class="nav-icon" width="16" height="16" aria-hidden="true"><use href="#ic-series"/></svg>
+            <span data-i18n="nav.series">Series</span>
+          </a>
+          <a href="#/locations" data-route="locations">
+            <svg class="nav-icon" width="16" height="16" aria-hidden="true"><use href="#ic-locations"/></svg>
+            <span data-i18n="nav.locations">Locations</span>
+          </a>
+          <a href="#/settings" data-route="settings">
+            <svg class="nav-icon" width="16" height="16" aria-hidden="true"><use href="#ic-settings"/></svg>
+            <span data-i18n="nav.settings">Settings</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary" id="btn-top-add" title="Add book or ISBN" data-i18n-title="nav.addIsbnTitle" aria-label="Add book or ISBN" data-i18n-aria-label="nav.addIsbnTitle">
+          <svg width="16" height="16" aria-hidden="true"><use href="#ic-plus"/></svg>
+          <span class="hide-sm" data-i18n="nav.addIsbn">Add / ISBN</span>
+        </button>
+        <button type="button" class="btn-icon-ghost btn-voice-trigger" id="btn-voice-toggle"
+          title="Gemini Live Voice Control" data-i18n-title="voice.toggleTitle" aria-label="Toggle Gemini Live Voice Assistant" data-i18n-aria-label="voice.toggleAria" aria-expanded="false">
+          <svg width="18" height="18" aria-hidden="true"><use href="#ic-mic"/></svg>
+          <span class="voice-dot" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="btn-icon-ghost btn-locale-switch" id="btn-locale-toggle"
+          title="Switch to French (FR)" aria-label="Switch language to French">
+          <span class="locale-code" id="topbar-locale-code">EN</span>
+        </button>
+        <button type="button" class="btn-icon-ghost btn-theme-switch" id="btn-theme-toggle"
+          title="Switch light/dark theme" aria-label="Switch to dark theme">
+          <svg class="theme-icon theme-icon-sun" width="18" height="18" aria-hidden="true"><use href="#ic-sun"/></svg>
+          <svg class="theme-icon theme-icon-moon" width="18" height="18" aria-hidden="true"><use href="#ic-moon"/></svg>
+        </button>
+        <div id="topbar-user-slot" class="topbar-user-slot" hidden></div>
+      </div>
+    </header>
+
+    <main id="app-main" class="app-main">
+      <div class="loading-state" data-i18n="app.loading">Loading ShelfBox…</div>
+    </main>
+
+    <!-- Floating Gemini Live 1 Voice Dock -->
+    <aside id="voice-dock" class="voice-dock" hidden aria-label="Gemini Live Voice Assistant" data-i18n-aria-label="voice.dockAria">
+      <div class="voice-dock-head">
+        <div class="voice-dock-title">
+          <span class="voice-orb" id="voice-orb" aria-hidden="true"></span>
+          <div>
+            <strong data-i18n="voice.title">ShelfBox Voice</strong>
+            <small id="voice-status-text" data-i18n="voice.statusInitial">Ready · Gemini Live 1</small>
+          </div>
+        </div>
+        <div class="voice-dock-controls">
+          <select id="voice-select" class="voice-select" aria-label="Voice persona" data-i18n-aria-label="voice.personaAria"></select>
+          <button type="button" class="btn-icon-ghost" id="voice-dock-close" title="Close voice dock" data-i18n-title="voice.closeDock" aria-label="Close voice dock" data-i18n-aria-label="voice.closeDock">
+            <svg width="18" height="18" aria-hidden="true"><use href="#ic-close"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="voice-transcripts" id="voice-transcripts">
+        <div class="voice-hint muted" data-i18n-html="voice.hintHtml">Tap <strong>Start Mic</strong> or type a command — ask for stats, search books, check missing series volumes, or navigate anywhere.</div>
+      </div>
+      <div class="voice-action-pill-row" id="voice-action-row" hidden></div>
+      <div class="voice-chips" aria-label="Voice command examples" data-i18n-aria-label="voice.chipsAria">
+        <button type="button" class="pill voice-chip" data-i18n="voice.chipStatsLabel" data-i18n-voice-prompt="voice.chipStatsPrompt" data-voice-prompt="Give me a quick summary of my library stats">Library stats</button>
+        <button type="button" class="pill voice-chip" data-i18n="voice.chipMissingLabel" data-i18n-voice-prompt="voice.chipMissingPrompt" data-voice-prompt="Which series have missing volumes?">Missing volumes</button>
+        <button type="button" class="pill voice-chip" data-i18n="voice.chipUnreadLabel" data-i18n-voice-prompt="voice.chipUnreadPrompt" data-voice-prompt="Show me my unread comics">Unread comics</button>
+        <button type="button" class="pill voice-chip" data-i18n="voice.chipThemeLabel" data-i18n-voice-prompt="voice.chipThemePrompt" data-voice-prompt="Toggle dark mode">Switch theme</button>
+      </div>
+      <form id="voice-text-form" class="voice-input-row">
+        <button type="button" class="btn btn-primary btn-sm" id="voice-mic-btn">
+          <svg width="15" height="15" aria-hidden="true"><use href="#ic-mic"/></svg>
+          <span data-i18n="voice.startMic">Start Mic</span>
+        </button>
+        <button type="button" class="btn btn-danger btn-sm" id="voice-stop-btn" hidden>
+          <svg width="15" height="15" aria-hidden="true"><use href="#ic-stop"/></svg>
+          <span data-i18n="voice.stop">Stop</span>
+        </button>
+        <input type="text" id="voice-text-input" placeholder="Or ask ShelfBox…" data-i18n-placeholder="voice.inputPlaceholder" autocomplete="off">
+        <button type="submit" class="btn btn-secondary btn-sm" aria-label="Send message" data-i18n-aria-label="voice.sendAria">
+          <svg width="15" height="15" aria-hidden="true"><use href="#ic-send"/></svg>
+        </button>
+      </form>
+    </aside>
+
+    <!-- Mobile Bottom Tab Bar -->
+    <nav class="mobile-tabbar" aria-label="Mobile Navigation" data-i18n-aria-label="nav.mobileAria">
+      <a href="#/collection" class="tab-item" data-route="collection">
+        <svg width="20" height="20" aria-hidden="true"><use href="#ic-library"/></svg>
+        <span data-i18n="nav.mobileLibrary">Library</span>
+      </a>
+      <a href="#/series" class="tab-item" data-route="series">
+        <svg width="20" height="20" aria-hidden="true"><use href="#ic-series"/></svg>
+        <span data-i18n="nav.mobileSeries">Series</span>
+      </a>
+      <a href="#/scan" class="tab-item tab-scan" data-route="scan" aria-label="Scan Bookshelf" data-i18n-aria-label="nav.mobileScanAria">
+        <span class="tab-scan-pill">
+          <svg width="20" height="20" aria-hidden="true"><use href="#ic-scan"/></svg>
+        </span>
+        <span data-i18n="nav.mobileScan">Scan</span>
+      </a>
+      <a href="#/locations" class="tab-item" data-route="locations">
+        <svg width="20" height="20" aria-hidden="true"><use href="#ic-locations"/></svg>
+        <span data-i18n="nav.mobileShelves">Shelves</span>
+      </a>
+      <a href="#/settings" class="tab-item" data-route="settings">
+        <svg width="20" height="20" aria-hidden="true"><use href="#ic-settings"/></svg>
+        <span data-i18n="nav.mobileSettings">Settings</span>
+      </a>
+    </nav>
+  </div>
+
+  <!-- Shared Modal Dialogs using native <dialog> -->
+  <dialog id="item-modal" class="sheet-modal" aria-labelledby="item-modal-title">
+    <div id="item-modal-body"></div>
+  </dialog>
+
+  <dialog id="add-modal" class="sheet-modal" aria-labelledby="add-modal-title">
+    <div id="add-modal-body"></div>
+  </dialog>
+
+  <dialog id="byok-modal" class="sheet-modal" aria-labelledby="byok-modal-title">
+    <div id="byok-modal-body"></div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

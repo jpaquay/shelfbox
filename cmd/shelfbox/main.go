@@ -1,0 +1,114 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jpaquay/shelfbox/internal/api"
+	"github.com/jpaquay/shelfbox/internal/blob"
+	"github.com/jpaquay/shelfbox/internal/config"
+	"github.com/jpaquay/shelfbox/internal/crypto"
+	"github.com/jpaquay/shelfbox/internal/db"
+	"github.com/jpaquay/shelfbox/internal/enrich"
+	"github.com/jpaquay/shelfbox/internal/vision"
+	"github.com/jpaquay/shelfbox/web"
+)
+
+func main() {
+	cfg := config.Load()
+
+	vaultRequired := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
+	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
+		log.Fatalf("key vault config error: %v", vErr)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		store db.Store
+		err   error
+	)
+	if cfg.StorageBackend == "firestore" {
+		store, err = db.OpenFirestore(ctx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
+		if err != nil {
+			log.Fatalf("open firestore: %v", err)
+		}
+		log.Printf("Using Firestore backend (project=%s database=%s)", cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
+	} else {
+		if err := os.MkdirAll(cfg.CoversDir, 0o755); err != nil {
+			log.Fatalf("create covers dir: %v", err)
+		}
+		if err := os.MkdirAll(cfg.ScansDir, 0o755); err != nil {
+			log.Fatalf("create scans dir: %v", err)
+		}
+		store, err = db.Open(ctx, cfg.DBPath)
+		if err != nil {
+			log.Fatalf("open sqlite db: %v", err)
+		}
+		log.Printf("Using SQLite backend (db=%s)", cfg.DBPath)
+	}
+	defer store.Close()
+
+	var blobs blob.Store
+	if cfg.GCSBucket != "" {
+		gcsBlobs, gErr := blob.NewGCSStore(ctx, cfg.GCSBucket)
+		if gErr != nil {
+			log.Fatalf("open gcs blob store: %v", gErr)
+		}
+		blobs = gcsBlobs
+		log.Printf("Using GCS media bucket (gs://%s)", cfg.GCSBucket)
+	} else {
+		blobs = blob.NewLocalStore(cfg.DataDir)
+	}
+	defer blobs.Close()
+
+	analyzer := vision.NewGeminiAnalyzer(cfg.GeminiAPIKey, cfg.VisionModel)
+	enricher := enrich.NewService(store, cfg.CoversDir, cfg.GeminiAPIKey, cfg.SummaryModel, blobs)
+	enricher.Start(ctx)
+	defer enricher.Stop()
+
+	// Resume any incomplete/pending enrichment items after pod restarts on single-tenant SQLite.
+	if cfg.StorageBackend == "sqlite" {
+		go func() {
+			defCtx := db.WithUserID(ctx, db.DefaultUserID)
+			if ids, qErr := store.ListItemsNeedingEnrichment(defCtx, 2000); qErr == nil && len(ids) > 0 {
+				log.Printf("Resuming background enrichment for %d items", len(ids))
+				for _, id := range ids {
+					enricher.Enqueue(defCtx, id)
+				}
+			}
+		}()
+	}
+
+	srv := api.NewServer(cfg, store, analyzer, enricher, web.Assets, blobs)
+
+	addr := cfg.Host + ":" + cfg.Port
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      240 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		log.Printf("ShelfBox listening on http://%s (backend=%s auth=%s)", addr, cfg.StorageBackend, cfg.AuthMode)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("http server failed: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("Shutting down ShelfBox...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+}

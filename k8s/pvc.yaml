@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shelfbox-data
+  namespace: shelfbox
+  labels:
+    app: shelfbox
+    app.kubernetes.io/name: shelfbox
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

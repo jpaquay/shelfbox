@@ -1,0 +1,18 @@
+# Binaries & build artifacts
+/shelfbox
+*.exe
+*.test
+*.out
+
+# Local runtime data & secrets
+/data/
+.env
+.env.local
+*.db
+*.db-wal
+*.db-shm
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
