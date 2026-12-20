@@ -30,7 +30,11 @@ const (
 	DefaultFirebaseCertsURL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
 	SessionCookieName       = "shelfbox_session"
 	DefaultSessionTTL       = 7 * 24 * time.Hour
+	MinSessionSecretBytes   = 32
 )
+
+// ErrInvalidSessionSecret is returned when SESSION_SECRET is empty or shorter than MinSessionSecretBytes in firebase auth mode.
+var ErrInvalidSessionSecret = errors.New("SESSION_SECRET must be at least 32 bytes in firebase auth mode")
 
 // User represents the authenticated ShelfBox user extracted from a Firebase ID token or session cookie.
 type User struct {
@@ -69,6 +73,11 @@ func IsEmailVerified(ctx context.Context) bool {
 	return u.EmailVerified
 }
 
+type certRefreshCall struct {
+	done chan struct{}
+	err  error
+}
+
 // FirebaseVerifier verifies Firebase Auth RS256 ID tokens against Google's X.509 public keys.
 type FirebaseVerifier struct {
 	ProjectID  string
@@ -80,6 +89,9 @@ type FirebaseVerifier struct {
 	keys      map[string]*rsa.PublicKey
 	expiresAt time.Time
 	fetchedAt time.Time
+
+	refreshMu sync.Mutex
+	inFlight  *certRefreshCall
 }
 
 // NewFirebaseVerifier constructs a FirebaseVerifier for the given Firebase project ID.
@@ -205,7 +217,8 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 	v.mu.RLock()
 	key := v.keys[kid]
 	expired := now.After(v.expiresAt)
-	recentlyFetched := now.Sub(v.fetchedAt) < 30*time.Second
+	fetchedAt := v.fetchedAt
+	recentlyFetched := now.Sub(fetchedAt) < 30*time.Second
 	v.mu.RUnlock()
 
 	if key != nil && !expired {
@@ -215,7 +228,7 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 		return nil, errors.New("unknown signing key id")
 	}
 
-	if err := v.refreshKeys(ctx); err != nil {
+	if err := v.refreshKeysCoalesced(ctx, fetchedAt); err != nil {
 		if key != nil {
 			return key, nil
 		}
@@ -229,6 +242,53 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 		return nil, errors.New("unknown signing key id")
 	}
 	return key, nil
+}
+
+// refreshKeysCoalesced ensures concurrent callers share a single in-flight HTTP fetch
+// to Google's Firebase certificate endpoint (singleflight coalescing).
+func (v *FirebaseVerifier) refreshKeysCoalesced(ctx context.Context, prevFetchedAt time.Time) error {
+	v.refreshMu.Lock()
+	if call := v.inFlight; call != nil {
+		v.refreshMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	// If another goroutine completed a refresh after prevFetchedAt was read, reuse it.
+	v.mu.RLock()
+	alreadyRefreshed := !v.fetchedAt.Equal(prevFetchedAt) && !v.fetchedAt.IsZero()
+	v.mu.RUnlock()
+	if alreadyRefreshed {
+		v.refreshMu.Unlock()
+		return nil
+	}
+
+	call := &certRefreshCall{done: make(chan struct{})}
+	v.inFlight = call
+	v.refreshMu.Unlock()
+
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err := v.refreshKeys(fetchCtx)
+
+		v.refreshMu.Lock()
+		call.err = err
+		v.inFlight = nil
+		close(call.done)
+		v.refreshMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
@@ -309,10 +369,11 @@ func parseMaxAge(cc string) time.Duration {
 
 // SessionManager issues and verifies HMAC-SHA256 session cookies backed by Firebase Auth.
 type SessionManager struct {
-	AuthMode string // "none" or "firebase"
-	Verifier *FirebaseVerifier
-	secret   []byte
-	TTL      time.Duration
+	AuthMode  string // "none" or "firebase"
+	Verifier  *FirebaseVerifier
+	secret    []byte
+	TTL       time.Duration
+	configErr error
 }
 
 type sessionPayload struct {
@@ -320,28 +381,74 @@ type sessionPayload struct {
 	Exp int64 `json:"exp"`
 }
 
-// NewSessionManager creates a SessionManager; if secret is empty in firebase mode,
-// an ephemeral key is generated (sessions will not survive container restarts).
-func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *SessionManager {
-	key := []byte(strings.TrimSpace(secret))
-	if len(key) < 16 {
-		buf := make([]byte, 32)
-		_, _ = rand.Read(buf)
-		key = buf
-		if authMode == "firebase" {
-			log.Println("WARN: SESSION_SECRET not set; generated ephemeral cookie signing key")
+// ValidateSessionSecret checks whether secret satisfies the minimum length requirement for authMode.
+func ValidateSessionSecret(authMode, secret string) error {
+	if strings.EqualFold(strings.TrimSpace(authMode), "firebase") {
+		if len(strings.TrimSpace(secret)) < MinSessionSecretBytes {
+			return ErrInvalidSessionSecret
 		}
 	}
+	return nil
+}
+
+// NewSessionManagerStrict constructs a SessionManager and returns an error if
+// SESSION_SECRET is missing or shorter than MinSessionSecretBytes in firebase mode.
+func NewSessionManagerStrict(authMode, secret string, verifier *FirebaseVerifier) (*SessionManager, error) {
+	mgr := NewSessionManager(authMode, secret, verifier)
+	if mgr.configErr != nil {
+		return nil, mgr.configErr
+	}
+	return mgr, nil
+}
+
+// NewSessionManager creates a SessionManager.
+// In firebase mode, an empty or < 32-byte secret fails closed (no ephemeral key is generated,
+// and all token signing, verification, and protected middleware requests are rejected).
+func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *SessionManager {
+	mode := strings.ToLower(strings.TrimSpace(authMode))
+	key := []byte(strings.TrimSpace(secret))
+	if mode == "firebase" {
+		if len(key) < MinSessionSecretBytes {
+			log.Println("ERROR: SESSION_SECRET is empty or shorter than 32 bytes in firebase mode; failing closed")
+			return &SessionManager{
+				AuthMode:  mode,
+				Verifier:  verifier,
+				TTL:       DefaultSessionTTL,
+				configErr: ErrInvalidSessionSecret,
+			}
+		}
+	} else if len(key) < MinSessionSecretBytes {
+		buf := make([]byte, MinSessionSecretBytes)
+		_, _ = rand.Read(buf)
+		key = buf
+	}
 	return &SessionManager{
-		AuthMode: authMode,
+		AuthMode: mode,
 		Verifier: verifier,
 		secret:   key,
 		TTL:      DefaultSessionTTL,
 	}
 }
 
+// Err returns any configuration error that causes this SessionManager to fail closed.
+func (m *SessionManager) Err() error {
+	if m == nil {
+		return nil
+	}
+	return m.configErr
+}
+
 // SignToken encodes and signs a session cookie value for user.
 func (m *SessionManager) SignToken(user User) (string, error) {
+	if m == nil {
+		return "", errors.New("session manager not configured")
+	}
+	if m.configErr != nil {
+		return "", m.configErr
+	}
+	if m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes {
+		return "", ErrInvalidSessionSecret
+	}
 	ttl := m.TTL
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
@@ -360,6 +467,15 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 
 // VerifyToken validates a signed session cookie value and returns the User.
 func (m *SessionManager) VerifyToken(tok string) (*User, error) {
+	if m == nil {
+		return nil, errors.New("session manager not configured")
+	}
+	if m.configErr != nil {
+		return nil, m.configErr
+	}
+	if m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes {
+		return nil, ErrInvalidSessionSecret
+	}
 	parts := strings.Split(strings.TrimSpace(tok), ".")
 	if len(parts) != 2 {
 		return nil, errors.New("malformed session token")
@@ -437,6 +553,9 @@ func (m *SessionManager) ClearSessionCookie(w http.ResponseWriter, r *http.Reque
 
 // UserFromRequest resolves the authenticated User from cookie or Authorization Bearer ID token.
 func (m *SessionManager) UserFromRequest(r *http.Request) (*User, bool) {
+	if m == nil || m.configErr != nil {
+		return nil, false
+	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
 		if u, vErr := m.VerifyToken(c.Value); vErr == nil {
 			return u, true
@@ -460,6 +579,17 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 		if m == nil || m.AuthMode != "firebase" {
 			ctx := db.WithUserID(r.Context(), db.DefaultUserID)
 			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
+		if m.configErr != nil {
+			if isPublicRoute(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"authentication misconfigured"}`))
 			return
 		}
 

@@ -1,12 +1,39 @@
 package crypto
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"io"
 	"strings"
 	"testing"
 )
 
+func encryptLegacyV1(t *testing.T, secret, uid, purpose, plaintext string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(secret))
+	block, err := aes.NewCipher(sum[:])
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("cipher.NewGCM: %v", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatalf("rand.Reader: %v", err)
+	}
+	aad := []byte(strings.TrimSpace(uid) + ":" + strings.TrimSpace(purpose))
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
+	return EncPrefixV1 + base64.RawStdEncoding.EncodeToString(sealed)
+}
+
 func TestKeyVaultRoundTripAndAADIsolation(t *testing.T) {
-	v, err := NewKeyVault("test-master-secret-32-chars-minimum", true)
+	const masterSecret = "test-master-secret-32-chars-minimum"
+	v, err := NewKeyVault(masterSecret, true)
 	if err != nil {
 		t.Fatalf("NewKeyVault: %v", err)
 	}
@@ -16,8 +43,11 @@ func TestKeyVaultRoundTripAndAADIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	if !strings.HasPrefix(enc, encPrefix) || strings.Contains(enc, "AIza") {
-		t.Fatalf("expected encrypted envelope without plaintext, got %q", enc)
+	if !strings.HasPrefix(enc, EncPrefixV2) || strings.Contains(enc, "AIza") {
+		t.Fatalf("expected enc:v2 ciphertext without plaintext, got %q", enc)
+	}
+	if NeedsReencrypt(enc) {
+		t.Fatal("expected enc:v2 ciphertext not to need re-encryption")
 	}
 
 	dec, err := v.Decrypt("uid-alice", "gemini_api_key", enc)
@@ -39,6 +69,62 @@ func TestKeyVaultRoundTripAndAADIsolation(t *testing.T) {
 	// Required vault must reject plaintext secrets
 	if _, err := v.Decrypt("uid-alice", "gemini_api_key", sampleKey); err == nil {
 		t.Fatal("expected required vault to reject unencrypted secret")
+	}
+}
+
+func TestKeyVaultMinSecretLengthAndLegacyV1Compatibility(t *testing.T) {
+	// Reject empty secret when required
+	if _, err := NewKeyVault("", true); err == nil {
+		t.Fatal("expected error when secret is empty and required=true")
+	}
+
+	// Reject short non-empty secrets (< 32 bytes) regardless of required flag
+	shortSecret := strings.Repeat("k", MinVaultSecretBytes-1)
+	if _, err := NewKeyVault(shortSecret, true); err == nil {
+		t.Fatal("expected error for short secret with required=true")
+	}
+	if _, err := NewKeyVault(shortSecret, false); err == nil {
+		t.Fatal("expected error for short secret with required=false")
+	}
+
+	// Optional local vault with empty secret passes plaintext through
+	localVault, err := NewKeyVault("", false)
+	if err != nil {
+		t.Fatalf("NewKeyVault('', false): %v", err)
+	}
+	if out, err := localVault.Encrypt("u", "p", "plain-val"); err != nil || out != "plain-val" {
+		t.Fatalf("expected local plaintext passthrough, got out=%q err=%v", out, err)
+	}
+
+	// Backward-compatible decryption of legacy enc:v1: ciphertexts
+	masterSecret := strings.Repeat("m", MinVaultSecretBytes)
+	v, err := NewKeyVault(masterSecret, true)
+	if err != nil {
+		t.Fatalf("NewKeyVault(32 bytes): %v", err)
+	}
+	sampleKey := "AI" + "zaSyLegacyV1Key1234567890abcdefgh"
+	legacyEnc := encryptLegacyV1(t, masterSecret, "uid-legacy", "gemini_api_key", sampleKey)
+	if !NeedsReencrypt(legacyEnc) {
+		t.Fatal("expected enc:v1 ciphertext to report NeedsReencrypt=true")
+	}
+
+	dec, err := v.Decrypt("uid-legacy", "gemini_api_key", legacyEnc)
+	if err != nil || dec != sampleKey {
+		t.Fatalf("expected legacy enc:v1 decrypt to succeed, got dec=%q err=%v", dec, err)
+	}
+	// Legacy enc:v1 still enforces AAD tenant isolation
+	if _, err := v.Decrypt("uid-other", "gemini_api_key", legacyEnc); err == nil {
+		t.Fatal("expected legacy enc:v1 decrypt with wrong UID to fail")
+	}
+
+	// HKDF key must differ from legacy SHA-256 key (v2 ciphertext cannot be decrypted as v1)
+	v2Enc, err := v.Encrypt("uid-legacy", "gemini_api_key", sampleKey)
+	if err != nil {
+		t.Fatalf("Encrypt v2: %v", err)
+	}
+	downgraded := EncPrefixV1 + strings.TrimPrefix(v2Enc, EncPrefixV2)
+	if _, err := v.Decrypt("uid-legacy", "gemini_api_key", downgraded); err == nil {
+		t.Fatal("expected v2 ciphertext with v1 prefix to fail authentication (HKDF key must differ from SHA-256 key)")
 	}
 }
 

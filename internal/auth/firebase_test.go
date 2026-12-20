@@ -13,6 +13,9 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,7 +89,7 @@ func TestFirebaseVerifierAndSessionMiddleware(t *testing.T) {
 		t.Fatal("expected expired JWT to fail")
 	}
 
-	mgr := NewSessionManager("firebase", "super-secret-signing-key-123456", verifier)
+	mgr := NewSessionManager("firebase", "super-secret-signing-key-1234567890", verifier)
 
 	var seenUID string
 	protected := mgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,5 +148,145 @@ func TestFirebaseVerifierAndSessionMiddleware(t *testing.T) {
 	httpsReq.Header.Set("X-Forwarded-Proto", "https, http")
 	if !isHTTPS(httpsReq) {
 		t.Fatal("expected comma-separated X-Forwarded-Proto 'https, http' to be detected as HTTPS")
+	}
+}
+
+func TestSessionManagerFailClosedWhenSecretMissingOrShort(t *testing.T) {
+	const projectID = "shelfbox-failclosed-proj"
+	certPEM, validJWT := generateTestCertAndJWT(t, projectID, "kid-fc", "uid-fc", time.Hour)
+
+	certsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kid-fc": certPEM})
+	}))
+	defer certsSrv.Close()
+
+	verifier := NewFirebaseVerifier(projectID)
+	verifier.CertsURL = certsSrv.URL
+	verifier.HTTPClient = certsSrv.Client()
+
+	for _, badSecret := range []string{"", "   ", "too-short-secret", strings.Repeat("a", MinSessionSecretBytes-1)} {
+		if err := ValidateSessionSecret("firebase", badSecret); err == nil {
+			t.Fatalf("expected ValidateSessionSecret to reject secret of len %d", len(badSecret))
+		}
+		if _, err := NewSessionManagerStrict("firebase", badSecret, verifier); err == nil {
+			t.Fatalf("expected NewSessionManagerStrict to fail for secret of len %d", len(badSecret))
+		}
+
+		mgr := NewSessionManager("firebase", badSecret, verifier)
+		if mgr.Err() == nil {
+			t.Fatalf("expected non-nil Err() for secret of len %d", len(badSecret))
+		}
+		if _, err := mgr.SignToken(User{UID: "uid-fc"}); err == nil {
+			t.Fatalf("expected SignToken to fail closed for secret of len %d", len(badSecret))
+		}
+		if _, err := mgr.VerifyToken("abc.def"); err == nil {
+			t.Fatalf("expected VerifyToken to fail closed for secret of len %d", len(badSecret))
+		}
+
+		nextCalled := false
+		protected := mgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		// Even with a valid Bearer JWT, protected route MUST fail closed when SESSION_SECRET is misconfigured.
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+		req.Header.Set("Authorization", "Bearer "+validJWT)
+		protected.ServeHTTP(rec, req)
+		if nextCalled || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected fail-closed 503 without calling next, got code=%d nextCalled=%v", rec.Code, nextCalled)
+		}
+
+		// Public health check still responds.
+		recHealth := httptest.NewRecorder()
+		reqHealth := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		protected.ServeHTTP(recHealth, reqHealth)
+		if recHealth.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /healthz, got %d", recHealth.Code)
+		}
+	}
+
+	// Exact 32-byte secret succeeds.
+	validSecret := strings.Repeat("s", MinSessionSecretBytes)
+	mgr, err := NewSessionManagerStrict("firebase", validSecret, verifier)
+	if err != nil || mgr.Err() != nil {
+		t.Fatalf("expected 32-byte secret to succeed, got err=%v", err)
+	}
+	tok, err := mgr.SignToken(User{UID: "uid-32"})
+	if err != nil {
+		t.Fatalf("SignToken with 32-byte secret: %v", err)
+	}
+	u, err := mgr.VerifyToken(tok)
+	if err != nil || u.UID != "uid-32" {
+		t.Fatalf("VerifyToken with 32-byte secret: u=%+v err=%v", u, err)
+	}
+
+	// Non-firebase ("none") mode does not require SESSION_SECRET.
+	if err := ValidateSessionSecret("none", ""); err != nil {
+		t.Fatalf("expected empty secret to be allowed in none mode, got %v", err)
+	}
+}
+
+func TestFirebaseCertRefreshCoalescing(t *testing.T) {
+	const projectID = "shelfbox-coalesce-proj"
+	certPEM, validJWT := generateTestCertAndJWT(t, projectID, "kid-sf", "uid-sf", time.Hour)
+
+	var fetchCount atomic.Int32
+	gate := make(chan struct{})
+	firstStarted := make(chan struct{}, 1)
+
+	certsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := fetchCount.Add(1)
+		if n == 1 {
+			select {
+			case firstStarted <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kid-sf": certPEM})
+	}))
+	defer certsSrv.Close()
+
+	verifier := NewFirebaseVerifier(projectID)
+	verifier.CertsURL = certsSrv.URL
+	verifier.HTTPClient = certsSrv.Client()
+
+	const workers = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u, err := verifier.Verify(t.Context(), validJWT)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if u.UID != "uid-sf" {
+				errs <- err
+			}
+		}()
+	}
+
+	<-firstStarted
+	// Give sibling goroutines time to pile onto the singleflight call before releasing the HTTP response.
+	time.Sleep(40 * time.Millisecond)
+	close(gate)
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Verify failed: %v", err)
+		}
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 coalesced cert fetch for %d concurrent verifications, got %d", workers, got)
 	}
 }

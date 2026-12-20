@@ -3,65 +3,181 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 const (
-	DefaultPort         = "8080"
-	DefaultHost         = "0.0.0.0"
-	DefaultDataDir      = "./data"
-	DefaultVisionModel  = "gemini-4-helium"
-	DefaultSummaryModel = "gemini-3.5-flash-lite"
-	DefaultLiveModel    = "gemini-live-1"
-	DefaultLiveVoice    = "Puck"
-	DefaultMaxUploadMB  = 20
+	DefaultPort        = "8080"
+	DefaultHost        = "0.0.0.0"
+	DefaultDataDir     = "./data"
+	DefaultMaxUploadMB = 20
+
+	// Single source-of-truth Gemini model identifiers.
+	ModelGemini4Helium     = "gemini-4-helium"
+	ModelGemini4Neon       = "gemini-4-neon"
+	ModelGemini4Hydrogen   = "gemini-4-hydrogen"
+	ModelGemini4Carbon     = "gemini-4-carbon"
+	ModelGemini38Flash     = "gemini-3.8-flash"
+	ModelGemini35FlashLite = "gemini-3.5-flash-lite"
+	ModelGeminiDecision2   = "gemini-decision-2"
+	ModelGeminiLive1       = "gemini-live-1"
+
+	DefaultVisionModel       = ModelGemini4Helium
+	DefaultPaidVisionModel   = ModelGemini4Neon
+	DefaultLayoutVisionModel = ModelGemini4Helium
+	DefaultDecisionModel     = ModelGeminiDecision2
+	DefaultSummaryModel      = ModelGemini35FlashLite
+	DefaultLiveModel         = ModelGeminiLive1
+	DefaultLiveVoice         = "Puck"
+
+	// Dual AI backend defaults.
+	DefaultAIBackend      = "auto"
+	DefaultVertexLocation = "us-central1"
+
+	// Cost-guardrail defaults.
+	DefaultEnableGeminiSearchGrounding  = false
+	DefaultGeminiSummaryThinkingLevel   = "minimal"
+	DefaultGeminiSummaryMaxOutputTokens = 256
+	DefaultServerDailyEnrichCap         = 100
+	DefaultServerDailyGroundingCap      = 50
+	DefaultEnrichMissingBatchLimit      = 200
 )
+
+var (
+	// AllowedVisionModels enumerates the supported vision models for shelf and cover scanning.
+	AllowedVisionModels = []string{
+		ModelGemini4Helium,
+		ModelGemini4Neon,
+		ModelGemini4Hydrogen,
+		ModelGemini4Carbon,
+		ModelGemini38Flash,
+		ModelGemini35FlashLite,
+	}
+
+	// AllowedSummaryModels enumerates the supported models for book enrichment summaries.
+	AllowedSummaryModels = []string{
+		ModelGemini35FlashLite,
+		ModelGemini4Helium,
+		ModelGemini4Hydrogen,
+		ModelGemini4Neon,
+		ModelGemini38Flash,
+	}
+
+	// AllowedLiveModels enumerates the supported models for Gemini Live voice sessions.
+	AllowedLiveModels = []string{
+		ModelGeminiLive1,
+	}
+
+	// AllowedThinkingLevels enumerates valid Gemini thinking level settings.
+	AllowedThinkingLevels = []string{
+		"minimal",
+		"low",
+		"medium",
+		"high",
+	}
+)
+
+// IsAllowedVisionModel reports whether model is in AllowedVisionModels.
+func IsAllowedVisionModel(model string) bool {
+	return slices.Contains(AllowedVisionModels, strings.TrimSpace(model))
+}
+
+// NormalizeVisionModel returns a validated vision model or DefaultVisionModel.
+func NormalizeVisionModel(model string) string {
+	m := strings.TrimSpace(model)
+	if IsAllowedVisionModel(m) {
+		return m
+	}
+	return DefaultVisionModel
+}
+
+// IsAllowedSummaryModel reports whether model is in AllowedSummaryModels.
+func IsAllowedSummaryModel(model string) bool {
+	return slices.Contains(AllowedSummaryModels, strings.TrimSpace(model))
+}
+
+// NormalizeSummaryModel returns a validated summary model or DefaultSummaryModel.
+func NormalizeSummaryModel(model string) string {
+	m := strings.TrimSpace(model)
+	if IsAllowedSummaryModel(m) {
+		return m
+	}
+	return DefaultSummaryModel
+}
+
+// IsAllowedLiveModel reports whether model is in AllowedLiveModels.
+func IsAllowedLiveModel(model string) bool {
+	return slices.Contains(AllowedLiveModels, strings.TrimSpace(model))
+}
+
+// NormalizeLiveModel returns a validated live voice model or DefaultLiveModel.
+func NormalizeLiveModel(model string) string {
+	m := strings.TrimSpace(model)
+	if IsAllowedLiveModel(m) {
+		return m
+	}
+	return DefaultLiveModel
+}
+
+// NormalizeThinkingLevel returns a validated Gemini thinking level or DefaultGeminiSummaryThinkingLevel.
+func NormalizeThinkingLevel(level string) string {
+	l := strings.ToLower(strings.TrimSpace(level))
+	if slices.Contains(AllowedThinkingLevels, l) {
+		return l
+	}
+	return DefaultGeminiSummaryThinkingLevel
+}
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	Port                 string
-	Host                 string
-	DataDir              string
-	CoversDir            string
-	ScansDir             string
-	DBPath               string
-	StorageBackend       string // "sqlite" or "firestore"
-	FirestoreProjectID   string
-	FirestoreDatabaseID  string
-	GCSBucket            string
-	AuthMode             string // "none" or "firebase"
-	FirebaseProjectID    string
-	FirebaseAPIKey       string
-	FirebaseAuthDomain   string
-	FirebaseAppID        string
-	SessionSecret        string
-	KeyEncryptionSecret  string
-	PublicBaseURL        string
-	AllowedOrigins       []string
-	GeminiAPIKey         string
-	AllowServerGeminiKey bool
-	StarterScanLimit     int
-	StarterVoiceLimit    int
-	ServerDailyScanCap   int
-	ServerDailyVoiceCap  int
-	UnlimitedEmails      []string
-	VisionModel          string
-	SummaryModel         string
-	LiveModel            string
-	LiveVoice            string
-	MaxUploadMB          int
+	Port                         string
+	Host                         string
+	DataDir                      string
+	CoversDir                    string
+	ScansDir                     string
+	DBPath                       string
+	StorageBackend               string // "sqlite" or "firestore"
+	FirestoreProjectID           string
+	FirestoreDatabaseID          string
+	GCSBucket                    string
+	AuthMode                     string // "none" or "firebase"
+	FirebaseProjectID            string
+	FirebaseAPIKey               string
+	FirebaseAuthDomain           string
+	FirebaseAppID                string
+	SessionSecret                string
+	KeyEncryptionSecret          string
+	PublicBaseURL                string
+	AllowedOrigins               []string
+	AIBackend                    string // "auto", "aistudio", or "vertex"
+	VertexProjectID              string
+	VertexLocation               string
+	GeminiAPIKey                 string
+	AllowServerGeminiKey         bool
+	StarterScanLimit             int
+	StarterVoiceLimit            int
+	ServerDailyScanCap           int
+	ServerDailyVoiceCap          int
+	ServerDailyEnrichCap         int
+	ServerDailyGroundingCap      int
+	EnrichMissingBatchLimit      int
+	EnableGeminiSearchGrounding  bool
+	GeminiSummaryThinkingLevel   string
+	GeminiSummaryMaxOutputTokens int
+	UnlimitedEmails              []string
+	VisionModel                  string
+	SummaryModel                 string
+	LiveModel                    string
+	LiveVoice                    string
+	MaxUploadMB                  int
 }
 
 // Load reads configuration from environment variables with safe defaults.
 func Load() Config {
 	dataDir := getEnv("DATA_DIR", DefaultDataDir)
-	maxUpload := DefaultMaxUploadMB
-	if raw := strings.TrimSpace(os.Getenv("MAX_UPLOAD_MB")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 100 {
-			maxUpload = v
-		}
-	}
+	maxUpload := getEnvInt("MAX_UPLOAD_MB", DefaultMaxUploadMB, 1, 100)
 
 	storageBackend := strings.ToLower(getEnv("STORAGE_BACKEND", "sqlite"))
 	if storageBackend != "firestore" {
@@ -75,11 +191,15 @@ func Load() Config {
 
 	firestoreProj := getEnv("FIRESTORE_PROJECT_ID", getEnv("GOOGLE_CLOUD_PROJECT", ""))
 	firebaseProj := getEnv("FIREBASE_PROJECT_ID", firestoreProj)
+	vertexProj := getEnv("VERTEX_AI_PROJECT", getEnv("GOOGLE_CLOUD_PROJECT", firestoreProj))
+	vertexLoc := getEnv("VERTEX_AI_LOCATION", getEnv("GOOGLE_CLOUD_LOCATION", getEnv("GOOGLE_CLOUD_REGION", DefaultVertexLocation)))
 
-	allowServerKey := true
-	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("ALLOW_SERVER_GEMINI_KEY"))); raw == "false" || raw == "0" || raw == "no" {
-		allowServerKey = false
+	aiBackend := normalizeAIBackend(os.Getenv("AI_BACKEND"))
+	if strings.TrimSpace(os.Getenv("AI_BACKEND")) == "" && getEnvBool("GOOGLE_GENAI_USE_VERTEXAI", false) {
+		aiBackend = "vertex"
 	}
+
+	allowServerKey := getEnvBool("ALLOW_SERVER_GEMINI_KEY", true)
 
 	var allowedOrigins []string
 	if raw := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS")); raw != "" {
@@ -103,37 +223,69 @@ func Load() Config {
 	}
 
 	return Config{
-		Port:                 getEnv("PORT", DefaultPort),
-		Host:                 getEnv("HOST", DefaultHost),
-		DataDir:              dataDir,
-		CoversDir:            filepath.Join(dataDir, "covers"),
-		ScansDir:             filepath.Join(dataDir, "scans"),
-		DBPath:               filepath.Join(dataDir, "shelfbox.db"),
-		StorageBackend:       storageBackend,
-		FirestoreProjectID:   firestoreProj,
-		FirestoreDatabaseID:  getEnv("FIRESTORE_DATABASE_ID", "(default)"),
-		GCSBucket:            strings.TrimSpace(os.Getenv("GCS_BUCKET")),
-		AuthMode:             authMode,
-		FirebaseProjectID:    firebaseProj,
-		FirebaseAPIKey:       strings.TrimSpace(os.Getenv("FIREBASE_API_KEY")),
-		FirebaseAuthDomain:   strings.TrimSpace(os.Getenv("FIREBASE_AUTH_DOMAIN")),
-		FirebaseAppID:        strings.TrimSpace(os.Getenv("FIREBASE_APP_ID")),
-		SessionSecret:        strings.TrimSpace(os.Getenv("SESSION_SECRET")),
-		KeyEncryptionSecret:  strings.TrimSpace(os.Getenv("KEY_ENCRYPTION_SECRET")),
-		PublicBaseURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
-		AllowedOrigins:       allowedOrigins,
-		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		AllowServerGeminiKey: allowServerKey,
-		StarterScanLimit:     getEnvInt("STARTER_SCAN_LIMIT", 5, 0, 1000),
-		StarterVoiceLimit:    getEnvInt("STARTER_VOICE_LIMIT", 5, 0, 1000),
-		ServerDailyScanCap:   getEnvInt("SERVER_DAILY_SCAN_CAP", 25, 0, 100000),
-		ServerDailyVoiceCap:  getEnvInt("SERVER_DAILY_VOICE_CAP", 25, 0, 100000),
-		UnlimitedEmails:      unlimitedEmails,
-		VisionModel:          getEnv("GEMINI_VISION_MODEL", DefaultVisionModel),
-		SummaryModel:         getEnv("GEMINI_SUMMARY_MODEL", DefaultSummaryModel),
-		LiveModel:            getEnv("GEMINI_LIVE_MODEL", DefaultLiveModel),
-		LiveVoice:            getEnv("GEMINI_LIVE_VOICE", DefaultLiveVoice),
-		MaxUploadMB:          maxUpload,
+		Port:                         getEnv("PORT", DefaultPort),
+		Host:                         getEnv("HOST", DefaultHost),
+		DataDir:                      dataDir,
+		CoversDir:                    filepath.Join(dataDir, "covers"),
+		ScansDir:                     filepath.Join(dataDir, "scans"),
+		DBPath:                       filepath.Join(dataDir, "shelfbox.db"),
+		StorageBackend:               storageBackend,
+		FirestoreProjectID:           firestoreProj,
+		FirestoreDatabaseID:          getEnv("FIRESTORE_DATABASE_ID", "(default)"),
+		GCSBucket:                    strings.TrimSpace(os.Getenv("GCS_BUCKET")),
+		AuthMode:                     authMode,
+		FirebaseProjectID:            firebaseProj,
+		FirebaseAPIKey:               strings.TrimSpace(os.Getenv("FIREBASE_API_KEY")),
+		FirebaseAuthDomain:           strings.TrimSpace(os.Getenv("FIREBASE_AUTH_DOMAIN")),
+		FirebaseAppID:                strings.TrimSpace(os.Getenv("FIREBASE_APP_ID")),
+		SessionSecret:                strings.TrimSpace(os.Getenv("SESSION_SECRET")),
+		KeyEncryptionSecret:          strings.TrimSpace(os.Getenv("KEY_ENCRYPTION_SECRET")),
+		PublicBaseURL:                strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
+		AllowedOrigins:               allowedOrigins,
+		AIBackend:                    aiBackend,
+		VertexProjectID:              vertexProj,
+		VertexLocation:               vertexLoc,
+		GeminiAPIKey:                 strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		AllowServerGeminiKey:         allowServerKey,
+		StarterScanLimit:             getEnvInt("STARTER_SCAN_LIMIT", 5, 0, 1000),
+		StarterVoiceLimit:            getEnvInt("STARTER_VOICE_LIMIT", 5, 0, 1000),
+		ServerDailyScanCap:           getEnvInt("SERVER_DAILY_SCAN_CAP", 25, 0, 100000),
+		ServerDailyVoiceCap:          getEnvInt("SERVER_DAILY_VOICE_CAP", 25, 0, 100000),
+		ServerDailyEnrichCap:         getEnvInt("SERVER_DAILY_ENRICH_CAP", DefaultServerDailyEnrichCap, 0, 100000),
+		ServerDailyGroundingCap:      getEnvInt("SERVER_DAILY_GROUNDING_CAP", DefaultServerDailyGroundingCap, 0, 100000),
+		EnrichMissingBatchLimit:      getEnvInt("ENRICH_MISSING_BATCH_LIMIT", DefaultEnrichMissingBatchLimit, 1, 5000),
+		EnableGeminiSearchGrounding:  getEnvBool("ENABLE_GEMINI_SEARCH_GROUNDING", DefaultEnableGeminiSearchGrounding),
+		GeminiSummaryThinkingLevel:   NormalizeThinkingLevel(os.Getenv("GEMINI_SUMMARY_THINKING_LEVEL")),
+		GeminiSummaryMaxOutputTokens: getEnvInt("GEMINI_SUMMARY_MAX_OUTPUT_TOKENS", DefaultGeminiSummaryMaxOutputTokens, 32, 4096),
+		UnlimitedEmails:              unlimitedEmails,
+		VisionModel:                  NormalizeVisionModel(os.Getenv("GEMINI_VISION_MODEL")),
+		SummaryModel:                 NormalizeSummaryModel(os.Getenv("GEMINI_SUMMARY_MODEL")),
+		LiveModel:                    NormalizeLiveModel(os.Getenv("GEMINI_LIVE_MODEL")),
+		LiveVoice:                    getEnv("GEMINI_LIVE_VOICE", DefaultLiveVoice),
+		MaxUploadMB:                  maxUpload,
+	}
+}
+
+func normalizeAIBackend(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "vertex", "vertexai":
+		return "vertex"
+	case "aistudio", "gemini", "api_key":
+		return "aistudio"
+	default:
+		return DefaultAIBackend
+	}
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch raw {
+	case "true", "1", "yes", "on":
+		return true
+	case "false", "0", "no", "off":
+		return false
+	default:
+		return fallback
 	}
 }
 
