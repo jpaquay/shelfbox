@@ -269,3 +269,174 @@ func TestFTSSearchLabelsLoansAndScans(t *testing.T) {
 		t.Fatalf("expected idempotent migrateV2, got %v", err)
 	}
 }
+
+func TestUpdateItemISBN10And13SwapParity(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	it, err := st.CreateItem(ctx, ItemInput{
+		Title:    "Dune",
+		ItemType: "book",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Passing a 13-digit ISBN in ISBN10 swaps to ISBN13.
+	u1, err := st.UpdateItem(ctx, it.ID, ItemInput{
+		Title:    "Dune",
+		ItemType: "book",
+		ISBN10:   "978-0-441-17271-9",
+	})
+	if err != nil {
+		t.Fatalf("UpdateItem 13-in-10: %v", err)
+	}
+	if u1.ISBN13 != "9780441172719" || u1.ISBN10 != "" {
+		t.Fatalf("expected ISBN13=9780441172719 ISBN10='', got isbn10=%q isbn13=%q", u1.ISBN10, u1.ISBN13)
+	}
+
+	// Passing a 10-digit ISBN in ISBN13 swaps to ISBN10.
+	u2, err := st.UpdateItem(ctx, it.ID, ItemInput{
+		Title:    "Dune",
+		ItemType: "book",
+		ISBN13:   "0-441-17271-7",
+	})
+	if err != nil {
+		t.Fatalf("UpdateItem 10-in-13: %v", err)
+	}
+	if u2.ISBN10 != "0441172717" || u2.ISBN13 != "" {
+		t.Fatalf("expected ISBN10=0441172717 ISBN13='', got isbn10=%q isbn13=%q", u2.ISBN10, u2.ISBN13)
+	}
+}
+
+func TestParseVolumeSortRangeAndIntegraleNoCollision(t *testing.T) {
+	for _, tc := range []struct {
+		vol  string
+		want *float64
+	}{
+		{"1", floatPtr(1)},
+		{"01", floatPtr(1)},
+		{"Tome 2", floatPtr(2)},
+		{"Vol. 3.5", floatPtr(3.5)},
+		{"#12", floatPtr(12)},
+		{"Intégrale 1-2", nil},
+		{"Integrale 1", nil},
+		{"1-2", nil},
+		{"1–3", nil},
+		{"1/2", nil},
+		{"Tomes 1 à 3", nil},
+		{"Omnibus 1-4", nil},
+		{"Coffret 1-2", nil},
+		{"HS1", nil},
+		{"Hors-série 2", nil},
+		{"Spécial 1", nil},
+		{"", nil},
+	} {
+		got := parseVolumeSort(tc.vol)
+		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+			t.Errorf("parseVolumeSort(%q) = %v, want %v", tc.vol, got, tc.want)
+		}
+	}
+
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, err := st.CreateItem(ctx, ItemInput{
+		Title:        "Thorgal Intégrale 1-2",
+		SeriesName:   "Thorgal",
+		VolumeNumber: "Intégrale 1-2",
+		ItemType:     "comic",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem integrale: %v", err)
+	}
+	_, err = st.CreateItem(ctx, ItemInput{
+		Title:        "L'Île des mers gelées",
+		SeriesName:   "Thorgal",
+		VolumeNumber: "2",
+		ItemType:     "comic",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem vol 2: %v", err)
+	}
+
+	list, err := st.ListSeries(ctx)
+	if err != nil {
+		t.Fatalf("ListSeries: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 series, got %d", len(list))
+	}
+	if !reflect.DeepEqual(list[0].OwnedVolumes, []int{2}) {
+		t.Fatalf("expected owned=[2] without integrale colliding on vol 1, got %v", list[0].OwnedVolumes)
+	}
+	if !reflect.DeepEqual(list[0].MissingVolumes, []int{1}) {
+		t.Fatalf("expected missing=[1], got %v", list[0].MissingVolumes)
+	}
+}
+
+func TestListItemsNeedingEnrichmentSkipsFailed(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	pending, err := st.CreateItem(ctx, ItemInput{Title: "Pending Book", ItemType: "book"})
+	if err != nil {
+		t.Fatalf("CreateItem pending: %v", err)
+	}
+	failed, err := st.CreateItem(ctx, ItemInput{Title: "Failed Book", ItemType: "book"})
+	if err != nil {
+		t.Fatalf("CreateItem failed: %v", err)
+	}
+	if err := st.SetItemEnrichment(ctx, failed.ID, "", "", "", "", "", "", nil, nil, "failed", "no catalog match"); err != nil {
+		t.Fatalf("SetItemEnrichment: %v", err)
+	}
+	_, err = st.CreateItem(ctx, ItemInput{Title: "Wishlist Book", ItemType: "book", ReadingStatus: "wishlist"})
+	if err != nil {
+		t.Fatalf("CreateItem wishlist: %v", err)
+	}
+
+	ids, err := st.ListItemsNeedingEnrichment(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListItemsNeedingEnrichment: %v", err)
+	}
+	if !reflect.DeepEqual(ids, []string{pending.ID}) {
+		t.Fatalf("expected only pending ID %q, got %v", pending.ID, ids)
+	}
+}
+
+func TestConfirmScanCandidatePreservesISBN10(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	sess, err := st.CreateScanSession(ctx, "scan.jpg", "image/jpeg", 800, 600, "", "gemini-4-helium")
+	if err != nil {
+		t.Fatalf("CreateScanSession: %v", err)
+	}
+	sess, err = st.SaveScanResults(ctx, sess.ID, "reviewing", "", []ScanCandidateInput{
+		{Position: 1, Title: "Old Paperback", ISBN: "2-205-00096-9", Confidence: "high"},
+	})
+	if err != nil {
+		t.Fatalf("SaveScanResults: %v", err)
+	}
+	cand := sess.Candidates[0]
+	in := ItemInput{
+		Title:    "Old Paperback",
+		ItemType: "book",
+		ISBN10:   "2-205-00096-9",
+	}
+	item, err := st.CreateItem(ctx, in)
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	if err := st.ConfirmScanCandidate(ctx, sess.ID, cand.ID, item.ID, in); err != nil {
+		t.Fatalf("ConfirmScanCandidate: %v", err)
+	}
+	got, err := st.GetScanCandidate(ctx, sess.ID, cand.ID)
+	if err != nil {
+		t.Fatalf("GetScanCandidate: %v", err)
+	}
+	if got.ISBN != "2205000969" {
+		t.Fatalf("expected preserved ISBN10 2205000969, got %q", got.ISBN)
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }

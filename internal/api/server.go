@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -34,15 +34,17 @@ type Server struct {
 	Cfg               config.Config
 	Store             db.Store
 	Blobs             blob.Store
-	Vault             *crypto.KeyVault
-	Vision            vision.Analyzer
-	Enrich            *enrich.Service
-	Auth              *auth.SessionManager
-	Voice             *voice.Service
+	Vault               *crypto.KeyVault
+	VaultErr            error
+	Vision              vision.Analyzer
+	Enrich              *enrich.Service
+	Auth                *auth.SessionManager
+	Voice               *voice.Service
 	ScanLimiter         *userRateLimiter
 	VoiceLimiter        *userRateLimiter
 	KeyTestLimiter      *userRateLimiter
 	SummaryLimiter      *userRateLimiter
+	EnrichLimiter       *userRateLimiter
 	DailyScanLimiter    *userRateLimiter
 	DailyVoiceLimiter   *userRateLimiter
 	DailySummaryLimiter *userRateLimiter
@@ -60,6 +62,12 @@ type Server struct {
 
 // NewServer registers all REST API routes and the embedded SPA handler.
 func NewServer(cfg config.Config, store db.Store, analyzer vision.Analyzer, enricher *enrich.Service, webFS fs.FS, blobs ...blob.Store) *Server {
+	srv, _ := NewServerWithError(cfg, store, analyzer, enricher, webFS, blobs...)
+	return srv
+}
+
+// NewServerWithError constructs a Server and returns any KeyVault initialization error.
+func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analyzer, enricher *enrich.Service, webFS fs.FS, blobs ...blob.Store) (*Server, error) {
 	var blobStore blob.Store
 	if len(blobs) > 0 && blobs[0] != nil {
 		blobStore = blobs[0]
@@ -75,7 +83,7 @@ func NewServer(cfg config.Config, store db.Store, analyzer vision.Analyzer, enri
 	authMgr := auth.NewSessionManager(cfg.AuthMode, cfg.SessionSecret, verifier)
 
 	vaultReq := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
-	vault, _ := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultReq)
+	vault, vaultErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultReq)
 	if cfg.StarterScanLimit == 0 {
 		if _, set := os.LookupEnv("STARTER_SCAN_LIMIT"); !set {
 			cfg.StarterScanLimit = 5
@@ -107,6 +115,7 @@ func NewServer(cfg config.Config, store db.Store, analyzer vision.Analyzer, enri
 		Store:               store,
 		Blobs:               blobStore,
 		Vault:               vault,
+		VaultErr:            vaultErr,
 		Vision:              analyzer,
 		Enrich:              enricher,
 		Auth:                authMgr,
@@ -114,6 +123,7 @@ func NewServer(cfg config.Config, store db.Store, analyzer vision.Analyzer, enri
 		VoiceLimiter:        newUserRateLimiter(30, time.Hour),
 		KeyTestLimiter:      newUserRateLimiter(15, time.Hour),
 		SummaryLimiter:      newUserRateLimiter(20, time.Hour),
+		EnrichLimiter:       newUserRateLimiter(6, time.Hour),
 		DailyScanLimiter:    newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
 		DailyVoiceLimiter:   newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
 		DailySummaryLimiter: newUserRateLimiter(dailySummaryCap, 24*time.Hour),
@@ -170,7 +180,7 @@ func NewServer(cfg config.Config, store db.Store, analyzer vision.Analyzer, enri
 		},
 	}, store)
 	s.registerRoutes()
-	return s
+	return s, vaultErr
 }
 
 func (s *Server) Handler() http.Handler {
@@ -282,7 +292,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	cleanPath := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
+	cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if cleanPath == "" || cleanPath == "." {
 		cleanPath = "index.html"
 	}
@@ -290,10 +300,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	// Serve exact embedded file if present; never fall back to index.html for missing static assets.
 	if f, err := s.WebFS.Open(cleanPath); err == nil {
 		_ = f.Close()
+		if cleanPath == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+		}
 		http.FileServerFS(s.WebFS).ServeHTTP(w, r)
 		return
 	}
-	switch strings.ToLower(filepath.Ext(cleanPath)) {
+	switch strings.ToLower(path.Ext(cleanPath)) {
 	case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".map", ".json":
 		http.NotFound(w, r)
 		return
@@ -305,11 +320,35 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(indexBytes)
 }
 
-func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visionModel, summaryModel, prefLang string) {
+var allowedGeminiModels = map[string]bool{
+	"gemini-4-helium":       true,
+	"gemini-4-neon":         true,
+	"gemini-4-hydrogen":     true,
+	"gemini-4-carbon":       true,
+	"gemini-3.8-flash":      true,
+	"gemini-3.5-flash-lite": true,
+}
+
+func (s *Server) isAllowedModel(model string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	if allowedGeminiModels[model] {
+		return true
+	}
+	if model == strings.TrimSpace(s.Cfg.VisionModel) || model == strings.TrimSpace(s.Cfg.SummaryModel) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) resolveGeminiConfigStatus(ctx context.Context) (apiKey, source, visionModel, summaryModel, prefLang string, keyUnreadable bool) {
 	if s.Cfg.AllowServerGeminiKey {
 		if envKey := strings.TrimSpace(s.Cfg.GeminiAPIKey); envKey != "" {
 			apiKey = envKey
@@ -321,19 +360,26 @@ func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visio
 		apiKey = ""
 		if plain, dErr := s.decryptUserAPIKey(ctx, dbKey); dErr == nil && strings.TrimSpace(plain) != "" {
 			apiKey = strings.TrimSpace(plain)
+		} else {
+			keyUnreadable = true
 		}
 	}
 	visionModel = s.Cfg.VisionModel
-	if m, err := s.Store.GetSetting(ctx, "vision_model"); err == nil && strings.TrimSpace(m) != "" {
+	if m, err := s.Store.GetSetting(ctx, "vision_model"); err == nil && s.isAllowedModel(m) {
 		visionModel = strings.TrimSpace(m)
 	}
 	summaryModel = s.Cfg.SummaryModel
-	if m, err := s.Store.GetSetting(ctx, "summary_model"); err == nil && strings.TrimSpace(m) != "" {
+	if m, err := s.Store.GetSetting(ctx, "summary_model"); err == nil && s.isAllowedModel(m) {
 		summaryModel = strings.TrimSpace(m)
 	}
 	if lang, err := s.Store.GetSetting(ctx, "preferred_language"); err == nil {
 		prefLang = strings.TrimSpace(lang)
 	}
+	return
+}
+
+func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visionModel, summaryModel, prefLang string) {
+	apiKey, source, visionModel, summaryModel, prefLang, _ = s.resolveGeminiConfigStatus(ctx)
 	return
 }
 

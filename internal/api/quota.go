@@ -37,6 +37,7 @@ type QuotaStatus struct {
 	UserKeyStatus      string `json:"user_key_status,omitempty"`
 	ServerKeyAvailable bool   `json:"server_key_available"`
 	Unlimited          bool   `json:"unlimited,omitempty"`
+	QuotaEnforced      bool   `json:"quota_enforced"`
 }
 
 type quotaBlockError struct {
@@ -78,13 +79,15 @@ func (s *Server) isUnlimitedUser(ctx context.Context) bool {
 }
 
 func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
-	_, source, _, _, _ := s.resolveGeminiConfig(ctx)
+	_, source, _, _, _, keyUnreadable := s.resolveGeminiConfigStatus(ctx)
 	fp, _ := s.Store.GetSetting(ctx, settingGeminiFingerprint)
 	tier, _ := s.Store.GetSetting(ctx, settingGeminiTier)
 	status, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus)
 
 	hasUserKey := source == "settings"
-	if hasUserKey && status == "" {
+	if keyUnreadable {
+		status = "unreadable"
+	} else if hasUserKey && status == "" {
 		status = "valid"
 	}
 
@@ -99,12 +102,21 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 		UserKeyStatus:      status,
 		ServerKeyAvailable: s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "",
 		Unlimited:          s.isUnlimitedUser(ctx),
+		QuotaEnforced:      s.Cfg.AuthMode == "firebase",
 	}
 }
 
 func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kind string) (apiKey string, keySource string, commit func(), release func(), block *quotaBlockError) {
 	noop := func() {}
-	apiKey, keySource, _, _, _ = s.resolveGeminiConfig(ctx)
+	var keyUnreadable bool
+	apiKey, keySource, _, _, _, keyUnreadable = s.resolveGeminiConfigStatus(ctx)
+	if keyUnreadable {
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusPreconditionRequired,
+			Code:       "USER_KEY_UNREADABLE",
+			Message:    "Your saved Gemini API key could not be decrypted. Please re-enter or remove it in Settings.",
+		}
+	}
 	if strings.TrimSpace(apiKey) == "" {
 		return "", "", noop, noop, &quotaBlockError{
 			HTTPStatus: http.StatusPreconditionRequired,
@@ -249,6 +261,9 @@ func (s *Server) encryptUserAPIKey(ctx context.Context, plaintext string) (strin
 	if uid == "" {
 		uid = db.DefaultUserID
 	}
+	if s.VaultErr != nil {
+		return "", s.VaultErr
+	}
 	if s.Vault == nil {
 		if s.Cfg.AuthMode == "firebase" || s.Cfg.StorageBackend == "firestore" {
 			return "", errors.New("BYOK encryption vault unavailable: KEY_ENCRYPTION_SECRET is required")
@@ -266,6 +281,9 @@ func (s *Server) decryptUserAPIKey(ctx context.Context, stored string) (string, 
 	uid := db.UserIDFromContext(ctx)
 	if uid == "" {
 		uid = db.DefaultUserID
+	}
+	if s.VaultErr != nil {
+		return "", s.VaultErr
 	}
 	if s.Vault == nil {
 		if s.Cfg.AuthMode == "firebase" || s.Cfg.StorageBackend == "firestore" {

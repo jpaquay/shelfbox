@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -50,17 +49,19 @@ func parseVolumeSort(vol string) *float64 {
 	if vol == "" {
 		return nil
 	}
-	// Special issues like "HS1" shouldn't collide with main series #1 in integer gap detection,
-	// so only parse pure numbers or standard Tome/Vol/# prefixes for volume_num_sort.
+	// Special issues (HS, Hors-série, Spécial) and multi-volume editions (Intégrale, Omnibus, Coffret,
+	// or ranges like "1-2", "1–3", "1/2") shouldn't collide with individual main-series volumes in gap detection.
 	lower := strings.ToLower(vol)
-	if strings.Contains(lower, "hs") || strings.Contains(lower, "hors") || strings.Contains(lower, "special") {
+	for _, kw := range []string{"hs", "hors", "special", "spécial", "intégrale", "integrale", "omnibus", "coffret"} {
+		if strings.Contains(lower, kw) {
+			return nil
+		}
+	}
+	nums := numRe.FindAllString(vol, -1)
+	if len(nums) != 1 {
 		return nil
 	}
-	m := numRe.FindStringSubmatch(vol)
-	if len(m) < 2 {
-		return nil
-	}
-	f, err := strconv.ParseFloat(m[1], 64)
+	f, err := strconv.ParseFloat(nums[0], 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return nil
 	}
@@ -75,6 +76,28 @@ func cleanISBN(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func normalizeISBNPair(raw10, raw13 string) (string, string) {
+	isbn10 := cleanISBN(raw10)
+	isbn13 := cleanISBN(raw13)
+	if len(isbn10) == 13 && isbn13 == "" {
+		isbn13 = isbn10
+		isbn10 = ""
+	}
+	if len(isbn13) == 10 && isbn10 == "" {
+		isbn10 = isbn13
+		isbn13 = ""
+	}
+	return isbn10, isbn13
+}
+
+func pickCandidateISBN(edited ItemInput) string {
+	isbn10, isbn13 := normalizeISBNPair(edited.ISBN10, edited.ISBN13)
+	if isbn13 != "" {
+		return isbn13
+	}
+	return isbn10
 }
 
 func sanitizeFTSQuery(q string) string {
@@ -160,16 +183,7 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 		rating = 5
 	}
 
-	isbn10 := cleanISBN(in.ISBN10)
-	isbn13 := cleanISBN(in.ISBN13)
-	if len(isbn10) == 13 && isbn13 == "" {
-		isbn13 = isbn10
-		isbn10 = ""
-	}
-	if len(isbn13) == 10 && isbn10 == "" {
-		isbn10 = isbn13
-		isbn13 = ""
-	}
+	isbn10, isbn13 := normalizeISBNPair(in.ISBN10, in.ISBN13)
 
 	enrichStatus := strings.TrimSpace(in.EnrichStatus)
 	if enrichStatus == "" {
@@ -265,8 +279,7 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 		rating = 5
 	}
 
-	isbn10 := cleanISBN(in.ISBN10)
-	isbn13 := cleanISBN(in.ISBN13)
+	isbn10, isbn13 := normalizeISBNPair(in.ISBN10, in.ISBN13)
 	volSort := parseVolumeSort(in.VolumeNumber)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -575,7 +588,7 @@ func (s *SQLiteStore) ListItemsNeedingEnrichment(ctx context.Context, limit int)
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id FROM items
-		WHERE reading_status != 'wishlist' AND (cover_path = '' OR summary = '')
+		WHERE reading_status != 'wishlist' AND enrich_status != 'failed' AND (cover_path = '' OR summary = '')
 		ORDER BY CASE WHEN isbn13 != '' OR isbn10 != '' THEN 0 ELSE 1 END, updated_at DESC
 		LIMIT ?
 	`, limit)
@@ -760,10 +773,43 @@ func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
 		return nil, err
 	}
 
-	for i := range list {
-		if err := s.populateSeriesMetrics(ctx, &list[i], false); err != nil {
+	if len(list) == 0 {
+		return []Series{}, nil
+	}
+
+	itemRows, err := s.db.QueryContext(ctx, `
+		SELECT id, series_id, series_name, title, volume_num_sort, reading_status, cover_path
+		FROM items
+		WHERE series_id IS NOT NULL AND series_id != ''
+		ORDER BY series_id ASC, COALESCE(volume_num_sort, 999999) ASC, title COLLATE NOCASE ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer itemRows.Close()
+
+	bySeries := make(map[string][]Item, len(list))
+	for itemRows.Next() {
+		var it Item
+		var volSort sql.NullFloat64
+		if err := itemRows.Scan(&it.ID, &it.SeriesID, &it.SeriesName, &it.Title, &volSort, &it.ReadingStatus, &it.CoverPath); err != nil {
 			return nil, err
 		}
+		if volSort.Valid {
+			v := volSort.Float64
+			it.VolumeNumSort = &v
+		}
+		if it.CoverPath != "" {
+			it.CoverURL = "/api/items/" + it.ID + "/cover"
+		}
+		bySeries[it.SeriesID] = append(bySeries[it.SeriesID], it)
+	}
+	if err := itemRows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range list {
+		computeSeriesMetrics(&list[i], bySeries[list[i].ID], false)
 	}
 	return list, nil
 }
@@ -829,66 +875,6 @@ func (s *SQLiteStore) populateSeriesMetrics(ctx context.Context, sr *Series, inc
 	if err != nil {
 		return err
 	}
-
-	ownedSet := make(map[int]bool)
-	wishlistSet := make(map[int]bool)
-	maxVol := 0
-
-	for _, it := range items {
-		if sr.CoverItemID == "" && it.CoverPath != "" {
-			sr.CoverItemID = it.ID
-			sr.CoverURL = it.CoverURL
-		}
-		isWhole := false
-		volInt := 0
-		if it.VolumeNumSort != nil && *it.VolumeNumSort >= 1 && *it.VolumeNumSort == math.Floor(*it.VolumeNumSort) {
-			isWhole = true
-			volInt = int(*it.VolumeNumSort)
-		}
-		if it.ReadingStatus == "wishlist" {
-			sr.WishlistCount++
-			if isWhole {
-				wishlistSet[volInt] = true
-				if volInt > maxVol {
-					maxVol = volInt
-				}
-			}
-		} else {
-			sr.OwnedCount++
-			if isWhole {
-				ownedSet[volInt] = true
-				if volInt > maxVol {
-					maxVol = volInt
-				}
-			}
-		}
-	}
-
-	for v := range ownedSet {
-		sr.OwnedVolumes = append(sr.OwnedVolumes, v)
-	}
-	sort.Ints(sr.OwnedVolumes)
-
-	for v := range wishlistSet {
-		sr.WishlistVolumes = append(sr.WishlistVolumes, v)
-	}
-	sort.Ints(sr.WishlistVolumes)
-
-	sr.MaxVolume = maxVol
-	upper := maxVol
-	if sr.ExpectedTotal != nil && *sr.ExpectedTotal > upper {
-		upper = *sr.ExpectedTotal
-	}
-	if upper > 0 && upper <= 500 {
-		for v := 1; v <= upper; v++ {
-			if !ownedSet[v] {
-				sr.MissingVolumes = append(sr.MissingVolumes, v)
-			}
-		}
-	}
-
-	if includeItems {
-		sr.Items = items
-	}
+	computeSeriesMetrics(sr, items, includeItems)
 	return nil
 }
