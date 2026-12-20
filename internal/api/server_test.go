@@ -588,7 +588,7 @@ func TestBYOKProbeEncryptedSaveNoFallbackAndDelete(t *testing.T) {
 		t.Fatalf("unexpected test-key output: %+v", probeOut)
 	}
 
-	// 2. PUT /api/settings stores encrypted key ("enc:v1:...") and auto-switches to gemini-4-helium
+	// 2. PUT /api/settings stores encrypted key ("enc:v2:...") and auto-switches to gemini-4-helium
 	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(`{"gemini_api_key":"`+userKey+`","verify_key":true}`))
 	putReq.Header.Set("Content-Type", "application/json")
 	putRes, err := http.DefaultClient.Do(putReq)
@@ -598,8 +598,8 @@ func TestBYOKProbeEncryptedSaveNoFallbackAndDelete(t *testing.T) {
 	putRes.Body.Close()
 
 	rawStored, err := store.GetSetting(context.Background(), settingGeminiKey)
-	if err != nil || !strings.HasPrefix(rawStored, "enc:v1:") || strings.Contains(rawStored, userKey) {
-		t.Fatalf("expected enc:v1 ciphertext in DB, got %q (err=%v)", rawStored, err)
+	if err != nil || !strings.HasPrefix(rawStored, "enc:v2:") || strings.Contains(rawStored, userKey) {
+		t.Fatalf("expected enc:v2 ciphertext in DB, got %q (err=%v)", rawStored, err)
 	}
 
 	getSetRes, _ := http.Get(ts.URL + "/api/settings")
