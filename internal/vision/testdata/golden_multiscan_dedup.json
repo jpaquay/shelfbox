@@ -1,0 +1,82 @@
+{
+  "name": "golden_multiscan_dedup",
+  "scans": [
+    {
+      "title": "Astérix le Gaulois",
+      "series_name": "Astérix",
+      "volume_number": "Tome 01",
+      "authors": "René Goscinny",
+      "isbn": "978-2-203-00101-5"
+    },
+    {
+      "title": "Asterix le Gaulois",
+      "series_name": "Asterix",
+      "volume_number": "I",
+      "authors": "Rene Goscinny",
+      "isbn": "9782203001015"
+    },
+    {
+      "title": "La Serpe d'or",
+      "series_name": "Astérix",
+      "volume_number": "Tome 04",
+      "authors": "René Goscinny"
+    },
+    {
+      "title": "La Serpe d'or",
+      "series_name": "Asterix",
+      "volume_number": "IV",
+      "authors": "René Goscinny"
+    },
+    {
+      "title": "Yoko Tsuno Intégrale 1-2",
+      "series_name": "Yoko Tsuno",
+      "volume_number": "Intégrale 1-2",
+      "authors": "Roger Leloup"
+    },
+    {
+      "title": "Le Trio de l'étrange",
+      "series_name": "Yoko Tsuno",
+      "volume_number": "1",
+      "authors": "Roger Leloup"
+    },
+    {
+      "title": "Yoko Tsuno Hors-Série 1",
+      "series_name": "Yoko Tsuno",
+      "volume_number": "HS 1",
+      "authors": "Roger Leloup"
+    }
+  ],
+  "expected": [
+    {
+      "title": "Astérix le Gaulois",
+      "series_name": "Astérix",
+      "volume_number": "1",
+      "isbn": "9782203001015"
+    },
+    {
+      "title": "La Serpe d'or",
+      "series_name": "Astérix",
+      "volume_number": "4"
+    },
+    {
+      "title": "Yoko Tsuno Intégrale 1-2",
+      "series_name": "Yoko Tsuno",
+      "volume_number": "Intégrale 1-2"
+    },
+    {
+      "title": "Le Trio de l'étrange",
+      "series_name": "Yoko Tsuno",
+      "volume_number": "1"
+    },
+    {
+      "title": "Yoko Tsuno Hors-Série 1",
+      "series_name": "Yoko Tsuno",
+      "volume_number": "HS 1"
+    }
+  ],
+  "forbidden_gaps": [
+    "asterix|2",
+    "asterix|3",
+    "yoko tsuno|2"
+  ]
+}

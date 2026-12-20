@@ -1,0 +1,113 @@
+{
+  "name": "golden_tiles_overlap",
+  "tiles": [
+    {
+      "index": 0,
+      "box_2d": [100, 0, 900, 620],
+      "cut_left": false,
+      "cut_right": true,
+      "cut_top": true,
+      "cut_bottom": true,
+      "detections": [
+        {
+          "box_2d": [50, 100, 950, 220],
+          "title": "Les Cigares du pharaon",
+          "series_name": "Tintin",
+          "volume_number": "4",
+          "authors": "Hergé",
+          "item_type": "comic",
+          "language": "fr",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [50, 720, 950, 840],
+          "title": "Le Lotus bleu",
+          "series_name": "Tintin",
+          "volume_number": "5",
+          "authors": "Hergé",
+          "item_type": "comic",
+          "language": "fr",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [50, 992, 950, 1000],
+          "title": "Spine edge",
+          "item_type": "comic",
+          "confidence": "low"
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "box_2d": [100, 400, 900, 1000],
+      "cut_left": true,
+      "cut_right": false,
+      "cut_top": true,
+      "cut_bottom": true,
+      "detections": [
+        {
+          "box_2d": [55, 80, 945, 200],
+          "title": "Le Lotus bleu",
+          "series_name": "Tintin",
+          "volume_number": "5",
+          "publisher": "Casterman",
+          "item_type": "comic",
+          "language": "fr",
+          "isbn": "978-2-203-00103-9",
+          "confidence": "medium"
+        },
+        {
+          "box_2d": [50, 355, 950, 460],
+          "title": "L'Île Noire",
+          "series_name": "Tintin",
+          "volume_number": "7",
+          "authors": "Hergé",
+          "item_type": "comic",
+          "language": "fr",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [50, 700, 950, 820],
+          "title": "Le Sceptre d'Ottokar",
+          "series_name": "Tintin",
+          "volume_number": "8",
+          "authors": "Hergé",
+          "item_type": "comic",
+          "language": "fr",
+          "confidence": "high"
+        }
+      ]
+    }
+  ],
+  "expected": [
+    {
+      "title": "Les Cigares du pharaon",
+      "series_name": "Tintin",
+      "volume_number": "4",
+      "authors": "Hergé"
+    },
+    {
+      "title": "Le Lotus bleu",
+      "series_name": "Tintin",
+      "volume_number": "5",
+      "authors": "Hergé",
+      "publisher": "Casterman",
+      "isbn": "9782203001039"
+    },
+    {
+      "title": "L'Île Noire",
+      "series_name": "Tintin",
+      "volume_number": "7",
+      "authors": "Hergé"
+    },
+    {
+      "title": "Le Sceptre d'Ottokar",
+      "series_name": "Tintin",
+      "volume_number": "8",
+      "authors": "Hergé"
+    }
+  ],
+  "forbidden_gaps": [
+    "tintin|6"
+  ]
+}

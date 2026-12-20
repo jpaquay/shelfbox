@@ -1,0 +1,106 @@
+{
+  "name": "golden_shelf_bd",
+  "raw_json": "```json\n{\n  \"items\": [\n    {\n      \"box_2d\": [120, 20, 880, 85],\n      \"raw_spine_text\": \"ASTÉRIX T1\",\n      \"title\": \"Astérix le Gaulois\",\n      \"series_name\": \"Astérix\",\n      \"volume_number\": \"1\",\n      \"authors\": \"René Goscinny\",\n      \"illustrators\": \"Albert Uderzo\",\n      \"publisher\": \"Dargaud\",\n      \"item_type\": \"comic\",\n      \"language\": \"fr\",\n      \"isbn\": \"978-2-203-00101-5\",\n      \"confidence\": \"high\"\n    },\n    {\n      \"box_2d\": [120, 90, 880, 155],\n      \"raw_spine_text\": \"ASTÉRIX T3\",\n      \"title\": \"Astérix et les Goths\",\n      \"series_name\": \"Astérix\",\n      \"volume_number\": \"3\",\n      \"authors\": \"René Goscinny\",\n      \"publisher\": \"Dargaud\",\n      \"item_type\": \"comic\",\n      \"language\": \"fr\",\n      \"isbn\": \"978-2-203-00101-9\",\n      \"confidence\": \"high\"\n    },\n    {\n      \"box_2d\": [120, 160, 880, 225],\n      \"raw_spine_text\": \"ASTÉRIX IV\",\n      \"title\": \"Astérix gladiateur\",\n      \"series_name\": \"Astérix\",\n      \"volume_number\": \"IV\",\n      \"authors\": \"René Goscinny\",\n      \"publisher\": \"Dargaud\",\n      \"item_type\": \"comic\",\n      \"language\": \"fr\",\n      \"isbn\": \"0-439-42089-X\",\n      \"confidence\": \"high\"\n    },\n    {\n      \"box_2d\": [120, 230, 880, 310],\n      \"raw_spine_text\": \"INTÉGRALE 1-2\",\n      \"title\": \"Thorgal Intégrale 1-2\",\n      \"series_name\": \"Thorgal\",\n      \"volume_number\": \"Intégrale 1-2\",\n      \"authors\": \"Jean Van Hamme\",\n      \"publisher\": \"Le Lombard\",\n      \"item_type\": \"comic\",\n      \"language\": \"fr\",\n      \"isbn\": \"979-10-327-0123-2\",\n      \"confidence\": \"high\"\n    },\n    {\n      \"box_2d\": [120, 315, 880, 385],\n      \"raw_spine_text\": \"HS1\",\n      \"title\": \"Thorgal Hors-Série 1\",\n      \"series_name\": \"Thorgal\",\n      \"volume_number\": \"HS1\",\n      \"authors\": \"Jean Van Hamme\",\n      \"publisher\": \"Le Lombard\",\n      \"item_type\": \"comic\",\n      \"language\": \"fr\",\n      \"isbn\": \"0439420891\",\n      \"confidence\": \"medium\"\n    },\n    {\n      \"box_2d\": [120, 390, 880, 455],\n      \"raw_spine_text\": \"ASTÉRIX T6\",\n      \"title\": \"Astérix et Cléopâtre\",\n      \"series_name\": \"Astérix\",\n      \"volume_number\": \"6\",\n      \"authors\": \"René Goscinny\",\n      \"publisher\": \"Dargaud\",\n      \"item_type\": \"comic\",\n      \"language\": \"fr\",\n      \"isbn\": \"9772203001018\",\n      \"confidence\": \"high\"\n    },\n    {\n      \"box_2d\": [120, 460, 880, 505],\n      \"raw_spine_text\": \"\",\n      \"title\": \"Unknown\",\n      \"item_type\": \"comic\",\n      \"confidence\": \"low\"\n    },\n    {\n      \"box_2d\": [120, 510, 880, 550],\n      \"raw_spine_text\": \"\",\n      \"title\": \"[Illegible]\",\n      \"item_type\": \"book\",\n      \"confidence\": \"low\"\n    },\n    {\n      \"box_2d\": [120, 555, 880, 595],\n      \"raw_spine_text\": \"\",\n      \"title\": \"Album BD\",\n      \"item_type\": \"comic\",\n      \"confidence\": \"low\"\n    },\n    {\n      \"box_2d\": [120, 600, 880, 640],\n      \"raw_spine_text\": \"\",\n      \"title\": \"Untitled\",\n      \"item_type\": \"book\",\n      \"confidence\": \"low\"\n    }\n  ]\n}\n```",
+  "raw_isbn_count": 6,
+  "expected": [
+    {
+      "box_2d": [120, 20, 880, 85],
+      "title": "Astérix le Gaulois",
+      "series_name": "Astérix",
+      "volume_number": "1",
+      "authors": "René Goscinny",
+      "publisher": "Dargaud",
+      "item_type": "comic",
+      "language": "fr",
+      "isbn": "9782203001015",
+      "confidence": "high"
+    },
+    {
+      "box_2d": [120, 90, 880, 155],
+      "title": "Astérix et les Goths",
+      "series_name": "Astérix",
+      "volume_number": "3",
+      "authors": "René Goscinny",
+      "publisher": "Dargaud",
+      "item_type": "comic",
+      "language": "fr",
+      "isbn": "",
+      "confidence": "high"
+    },
+    {
+      "box_2d": [120, 160, 880, 225],
+      "title": "Astérix gladiateur",
+      "series_name": "Astérix",
+      "volume_number": "IV",
+      "authors": "René Goscinny",
+      "publisher": "Dargaud",
+      "item_type": "comic",
+      "language": "fr",
+      "isbn": "043942089X",
+      "confidence": "high"
+    },
+    {
+      "box_2d": [120, 230, 880, 310],
+      "title": "Thorgal Intégrale 1-2",
+      "series_name": "Thorgal",
+      "volume_number": "Intégrale 1-2",
+      "authors": "Jean Van Hamme",
+      "publisher": "Le Lombard",
+      "item_type": "comic",
+      "language": "fr",
+      "isbn": "9791032701232",
+      "confidence": "high"
+    },
+    {
+      "box_2d": [120, 315, 880, 385],
+      "title": "Thorgal Hors-Série 1",
+      "series_name": "Thorgal",
+      "volume_number": "HS1",
+      "authors": "Jean Van Hamme",
+      "publisher": "Le Lombard",
+      "item_type": "comic",
+      "language": "fr",
+      "isbn": "",
+      "confidence": "medium"
+    },
+    {
+      "box_2d": [120, 390, 880, 455],
+      "title": "Astérix et Cléopâtre",
+      "series_name": "Astérix",
+      "volume_number": "6",
+      "authors": "René Goscinny",
+      "publisher": "Dargaud",
+      "item_type": "comic",
+      "language": "fr",
+      "isbn": "",
+      "confidence": "high"
+    }
+  ],
+  "forbidden_gaps": [
+    "asterix|2",
+    "asterix|5"
+  ],
+  "truncated_raw_json": "{\"items\":[{\"box_2d\":[100,20,850,90],\"title\":\"Blacksad 1\",\"series_name\":\"Blacksad\",\"volume_number\":\"1\",\"item_type\":\"comic\",\"isbn\":\"9782203001015\",\"confidence\":\"high\"},{\"box_2d\":[100,100,850,170],\"title\":\"Blacksad 3\",\"series_name\":\"Blacksad\",\"volume_number\":\"3\",\"item_type\":\"comic\",\"confidence\":\"high\"},{\"box_2d\":[100,180,850,250],\"title\":\"Truncated",
+  "truncated_expected": [
+    {
+      "box_2d": [100, 20, 850, 90],
+      "title": "Blacksad 1",
+      "series_name": "Blacksad",
+      "volume_number": "1",
+      "item_type": "comic",
+      "isbn": "9782203001015",
+      "confidence": "high"
+    },
+    {
+      "box_2d": [100, 100, 850, 170],
+      "title": "Blacksad 3",
+      "series_name": "Blacksad",
+      "volume_number": "3",
+      "item_type": "comic",
+      "confidence": "high"
+    }
+  ],
+  "truncated_forbidden_gaps": [
+    "blacksad|2"
+  ]
+}

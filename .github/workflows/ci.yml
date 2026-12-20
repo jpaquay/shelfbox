@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -24,14 +29,56 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Verify go.mod
+        run: go mod verify
+
+      - name: Check gofmt (changed Go files)
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES="$(git diff --name-only --diff-filter=ACM origin/${{ github.base_ref }}...HEAD -- '*.go')"
+            if [ -n "$FILES" ]; then
+              UNFORMATTED="$(echo "$FILES" | xargs gofmt -l)"
+              if [ -n "$UNFORMATTED" ]; then
+                echo "Unformatted Go files:"
+                echo "$UNFORMATTED"
+                exit 1
+              fi
+            fi
+          else
+            echo "Advisory gofmt check:"
+            gofmt -l . || true
+          fi
+
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run unit tests
-        run: go test -count=1 -race -v ./...
+      - name: Run unit tests with coverage
+        run: |
+          go test -count=1 -race -coverprofile=coverage.out -v ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+      - name: Run offline golden vision eval flywheel
+        run: go test -count=1 -race -v -run TestGoldenEval ./internal/vision
 
       - name: Check web JS syntax
-        run: for f in web/*.js web/views/*.js; do node --check "$f"; done
+        run: for f in web/*.js web/views/*.js web/locales/*.js; do [ -f "$f" ] && node --check "$f"; done
 
-      - name: Build container image
-        run: docker build -t shelfbox:ci .
+      - name: Run govulncheck (advisory)
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Build container image and smoke test /healthz
+        run: |
+          docker build -t shelfbox:ci .
+          trap 'docker rm -f shelfbox-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name shelfbox-smoke -p 18080:8080 -e AUTH_MODE=none shelfbox:ci
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:18080/healthz; then
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: shelfbox container failed /healthz smoke test"
+          docker logs shelfbox-smoke || true
+          exit 1
