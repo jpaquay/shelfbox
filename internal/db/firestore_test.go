@@ -98,3 +98,61 @@ func TestSharedHelpersLocationSeriesSearchSort(t *testing.T) {
 		t.Fatal("unexpected search match")
 	}
 }
+
+func TestFirestoreCacheBoundedEvictionAndEnrichSkipFailed(t *testing.T) {
+	now := time.Now()
+	fsStore := &FirestoreStore{
+		cache:           make(map[string]*fsUserSnapshot),
+		maxCacheEntries: 3,
+	}
+
+	fsStore.setCachedSnapshot("u-oldest", &fsUserSnapshot{fetchedAt: now.Add(-10 * time.Second)})
+	fsStore.setCachedSnapshot("u-mid", &fsUserSnapshot{fetchedAt: now.Add(-5 * time.Second)})
+	fsStore.setCachedSnapshot("u-new", &fsUserSnapshot{fetchedAt: now.Add(-1 * time.Second)})
+	fsStore.setCachedSnapshot("u-fourth", &fsUserSnapshot{fetchedAt: now})
+
+	if len(fsStore.cache) != 3 {
+		t.Fatalf("expected bounded cache size 3, got %d", len(fsStore.cache))
+	}
+	if _, ok := fsStore.cache["u-oldest"]; ok {
+		t.Fatal("expected oldest snapshot u-oldest to be evicted")
+	}
+	if _, ok := fsStore.cache["u-fourth"]; !ok {
+		t.Fatal("expected newest snapshot u-fourth to be present")
+	}
+
+	// Verify ListItemsNeedingEnrichment skips permanently failed and wishlist items
+	fsStore.setCachedSnapshot("u-enrich", &fsUserSnapshot{
+		items: []fsItemDoc{
+			{ID: "i-pending", Title: "A", ReadingStatus: "unread", EnrichStatus: "pending"},
+			{ID: "i-failed", Title: "B", ReadingStatus: "unread", EnrichStatus: "failed"},
+			{ID: "i-wish", Title: "C", ReadingStatus: "wishlist", EnrichStatus: "pending"},
+			{ID: "i-done", Title: "D", ReadingStatus: "read", EnrichStatus: "done", CoverPath: "d.jpg", Summary: "ok"},
+		},
+		fetchedAt: time.Now(),
+	})
+	ids, err := fsStore.ListItemsNeedingEnrichment(WithUserID(context.Background(), "u-enrich"), 50)
+	if err != nil {
+		t.Fatalf("ListItemsNeedingEnrichment: %v", err)
+	}
+	if !reflect.DeepEqual(ids, []string{"i-pending"}) {
+		t.Fatalf("expected only [i-pending], got %v", ids)
+	}
+}
+
+func TestFirestoreDenormalizedScanSessionCounts(t *testing.T) {
+	ss := fsSessionDocToScanSession(fsScanSessionDoc{
+		ID:              "sess-1",
+		Status:          "reviewing",
+		TriageJSON:      `{"route":"fast"}`,
+		TotalCandidates: 5,
+		PendingCount:    2,
+		ConfirmedCount:  2,
+		SkippedCount:    1,
+	})
+	if ss.ImageURL != "/api/scans/sess-1/image" ||
+		ss.TotalCandidates != 5 || ss.PendingCount != 2 || ss.ConfirmedCount != 2 || ss.SkippedCount != 1 ||
+		string(ss.Triage) != `{"route":"fast"}` {
+		t.Fatalf("unexpected denormalized ScanSession: %+v", ss)
+	}
+}

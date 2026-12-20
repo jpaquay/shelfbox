@@ -344,7 +344,7 @@ func (s *SQLiteStore) ConfirmScanCandidate(ctx context.Context, sessionID, candi
 		strings.TrimSpace(edited.Publisher),
 		normalizeItemType(edited.ItemType),
 		strings.ToLower(strings.TrimSpace(edited.Language)),
-		cleanISBN(edited.ISBN13),
+		pickCandidateISBN(edited),
 		nowRFC3339(),
 		sessionID,
 		candidateID,

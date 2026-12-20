@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,20 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
+	}
+	if body.VisionModel != nil {
+		vm := strings.TrimSpace(*body.VisionModel)
+		if vm != "" && !s.isAllowedModel(vm) {
+			writeCodeError(w, http.StatusBadRequest, "INVALID_MODEL", "unsupported vision_model")
+			return
+		}
+	}
+	if body.SummaryModel != nil {
+		sm := strings.TrimSpace(*body.SummaryModel)
+		if sm != "" && !s.isAllowedModel(sm) {
+			writeCodeError(w, http.StatusBadRequest, "INVALID_MODEL", "unsupported summary_model")
+			return
+		}
 	}
 	var autoVisionModel string
 	if body.GeminiAPIKey != nil {
@@ -151,7 +166,11 @@ func (s *Server) handleTestAPIKey(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(body.GeminiAPIKey)
 	usingSaved := false
 	if key == "" && body.UseSaved {
-		savedKey, source, _, _, _ := s.resolveGeminiConfig(r.Context())
+		savedKey, source, _, _, _, keyUnreadable := s.resolveGeminiConfigStatus(r.Context())
+		if keyUnreadable {
+			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_UNREADABLE", "Your saved Gemini API key could not be decrypted. Please re-enter or remove it in Settings.")
+			return
+		}
 		if source == "settings" && savedKey != "" {
 			key = savedKey
 			usingSaved = true
@@ -159,6 +178,10 @@ func (s *Server) handleTestAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if key == "" {
 		writeCodeError(w, http.StatusBadRequest, "MISSING_KEY", "Provide an AI Studio API key to test.")
+		return
+	}
+	if err := crypto.ValidateGeminiKeyFormat(key); err != nil {
+		writeCodeError(w, http.StatusBadRequest, "INVALID_KEY_FORMAT", err.Error())
 		return
 	}
 	res := vision.ProbeGeminiAPIKey(r.Context(), key, s.ProbeBaseURL)
@@ -185,12 +208,30 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 	s.handleGetSettings(w, r)
 }
 
+const maxBulkEnrichBatch = 100
+
 func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	if s.Enrich == nil {
 		writeError(w, http.StatusServiceUnavailable, "enrichment disabled")
 		return
 	}
-	ids, err := s.Store.ListItemsNeedingEnrichment(r.Context(), 2000)
+	if s.EnrichLimiter != nil {
+		keyID := db.UserIDFromContext(r.Context())
+		if keyID == "" || keyID == db.DefaultUserID {
+			keyID = "ip:" + clientIPFromRequest(r)
+		}
+		if !s.EnrichLimiter.Allow("enrich:" + keyID) {
+			writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many bulk enrichment requests. Please wait before trying again.")
+			return
+		}
+	}
+	limit := maxBulkEnrichBatch
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n < limit {
+			limit = n
+		}
+	}
+	ids, err := s.Store.ListItemsNeedingEnrichment(r.Context(), limit)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -200,6 +241,7 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"queued": len(ids),
+		"capped": len(ids) >= limit,
 	})
 }
 
@@ -396,8 +438,36 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) listAllItemsForExport(ctx context.Context) ([]db.Item, error) {
+	const pageSize = 1000
+	var all []db.Item
+	offset := 0
+	for {
+		page, total, err := s.Store.ListItems(ctx, db.ItemFilter{
+			Sort:   "series_asc",
+			Limit:  pageSize,
+			Offset: offset,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		all = append(all, page...)
+		offset += len(page)
+		if offset >= total {
+			break
+		}
+	}
+	if all == nil {
+		all = []db.Item{}
+	}
+	return all, nil
+}
+
 func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
-	items, _, err := s.Store.ListItems(r.Context(), db.ItemFilter{Limit: 2000, Sort: "series_asc"})
+	items, err := s.listAllItemsForExport(r.Context())
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -430,7 +500,7 @@ func sanitizeCSVCell(s string) string {
 }
 
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
-	items, _, err := s.Store.ListItems(r.Context(), db.ItemFilter{Limit: 2000, Sort: "series_asc"})
+	items, err := s.listAllItemsForExport(r.Context())
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -462,7 +532,14 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
-	f, err := os.CreateTemp("", "shelfbox-backup-*.db")
+	tmpDir := strings.TrimSpace(s.Cfg.DataDir)
+	if tmpDir != "" {
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	f, err := os.CreateTemp(tmpDir, "shelfbox-backup-*.db")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

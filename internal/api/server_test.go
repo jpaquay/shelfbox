@@ -7,6 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -73,6 +77,17 @@ var testPNG = []byte{
 
 func fakeTestKey(suffix string) string {
 	return "AI" + "za" + suffix
+}
+
+func makeDistinctPNG(t *testing.T, w, h int, seed byte) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	img.SetRGBA(0, 0, color.RGBA{R: seed, G: seed ^ 0x55, B: 0xAA, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
 }
 
 func TestEndToEndWorkflow(t *testing.T) {
@@ -708,12 +723,12 @@ func TestStarterPackQuotaAndEmailVerifiedGuard(t *testing.T) {
 	ts := httptest.NewServer(wrapped)
 	defer ts.Close()
 
-	postScan := func(mode string) *http.Response {
+	postScan := func(mode string, imgBytes []byte) *http.Response {
 		var bodyBuf bytes.Buffer
 		mw := multipart.NewWriter(&bodyBuf)
 		_ = mw.WriteField("scan_mode", mode)
 		fw, _ := mw.CreateFormFile("image", mode+".png")
-		_, _ = fw.Write(testPNG)
+		_, _ = fw.Write(imgBytes)
 		_ = mw.Close()
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/scans", &bodyBuf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -726,7 +741,7 @@ func TestStarterPackQuotaAndEmailVerifiedGuard(t *testing.T) {
 	}
 
 	// Unverified account is blocked with 403 EMAIL_NOT_VERIFIED
-	rUnv := postScan("full_shelf")
+	rUnv := postScan("full_shelf", makeDistinctPNG(t, 2, 2, 1))
 	rUnv.Body.Close()
 	if rUnv.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 EMAIL_NOT_VERIFIED, got %d", rUnv.StatusCode)
@@ -735,13 +750,13 @@ func TestStarterPackQuotaAndEmailVerifiedGuard(t *testing.T) {
 	// Verified account gets StarterScanLimit=2 scans, 3rd returns 402 STARTER_QUOTA_EXCEEDED
 	verified = true
 	for i, mode := range []string{"full_shelf", "single_shelf"} {
-		r := postScan(mode)
+		r := postScan(mode, makeDistinctPNG(t, 2, 2, byte(i+2)))
 		r.Body.Close()
 		if r.StatusCode != http.StatusCreated {
 			t.Fatalf("starter scan %d expected 201, got %d", i+1, r.StatusCode)
 		}
 	}
-	r3 := postScan("third_mode")
+	r3 := postScan("full_shelf", makeDistinctPNG(t, 2, 2, 99))
 	var quotaOut map[string]string
 	_ = json.NewDecoder(r3.Body).Decode(&quotaOut)
 	r3.Body.Close()
@@ -1187,12 +1202,12 @@ func TestUnlimitedEmailBypassesStarterAndDailyCaps(t *testing.T) {
 	ts := httptest.NewServer(wrapped)
 	defer ts.Close()
 
-	postScan := func(mode string) *http.Response {
+	postScan := func(seed byte) *http.Response {
 		var bodyBuf bytes.Buffer
 		mw := multipart.NewWriter(&bodyBuf)
-		_ = mw.WriteField("scan_mode", mode)
-		fw, _ := mw.CreateFormFile("image", mode+".png")
-		_, _ = fw.Write(testPNG)
+		_ = mw.WriteField("scan_mode", "full_shelf")
+		fw, _ := mw.CreateFormFile("image", "shelf.png")
+		_, _ = fw.Write(makeDistinctPNG(t, 2, 2, seed))
 		_ = mw.Close()
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/scans", &bodyBuf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -1206,7 +1221,7 @@ func TestUnlimitedEmailBypassesStarterAndDailyCaps(t *testing.T) {
 
 	// 1. Unverified allowlisted email is still blocked
 	curUser = &auth.User{UID: "uid-owner-unv", Email: "Owner@Example.com", EmailVerified: false}
-	rUnv := postScan("unv")
+	rUnv := postScan(1)
 	rUnv.Body.Close()
 	if rUnv.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for unverified allowlisted email, got %d", rUnv.StatusCode)
@@ -1226,12 +1241,12 @@ func TestUnlimitedEmailBypassesStarterAndDailyCaps(t *testing.T) {
 		t.Fatalf("decode settings: %v", err)
 	}
 	setRes.Body.Close()
-	if !setOut.Quota.Unlimited {
-		t.Fatalf("expected quota.unlimited=true for allowlisted verified email, got %+v", setOut.Quota)
+	if !setOut.Quota.Unlimited || !setOut.Quota.QuotaEnforced {
+		t.Fatalf("expected quota.unlimited=true and quota_enforced=true, got %+v", setOut.Quota)
 	}
 
-	for i, mode := range []string{"m1", "m2", "m3"} {
-		r := postScan(mode)
+	for i := 0; i < 3; i++ {
+		r := postScan(byte(10 + i))
 		r.Body.Close()
 		if r.StatusCode != http.StatusCreated {
 			t.Fatalf("unlimited scan %d expected 201, got %d", i+1, r.StatusCode)
@@ -1243,12 +1258,12 @@ func TestUnlimitedEmailBypassesStarterAndDailyCaps(t *testing.T) {
 
 	// 3. Non-allowlisted verified email still hits 402 STARTER_QUOTA_EXCEEDED after StarterScanLimit=1
 	curUser = &auth.User{UID: "uid-other", Email: "other@example.com", EmailVerified: true}
-	r1 := postScan("o1")
+	r1 := postScan(20)
 	r1.Body.Close()
 	if r1.StatusCode != http.StatusCreated {
 		t.Fatalf("other user scan 1 expected 201, got %d", r1.StatusCode)
 	}
-	r2 := postScan("o2")
+	r2 := postScan(21)
 	var quotaOut map[string]string
 	_ = json.NewDecoder(r2.Body).Decode(&quotaOut)
 	r2.Body.Close()
@@ -1347,5 +1362,399 @@ func TestUploadItemCoverReplacesOldAndUsesETag(t *testing.T) {
 	get2.Body.Close()
 	if etag2 == "" || etag2 == etag1 {
 		t.Fatalf("expected new ETag != %q, got %q", etag1, etag2)
+	}
+}
+
+type pagedMockStore struct {
+	*db.SQLiteStore
+	totalItems int
+}
+
+func (p *pagedMockStore) ListItems(_ context.Context, f db.ItemFilter) ([]db.Item, int, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 2000 {
+		limit = 200
+	}
+	if f.Offset >= p.totalItems {
+		return []db.Item{}, p.totalItems, nil
+	}
+	end := f.Offset + limit
+	if end > p.totalItems {
+		end = p.totalItems
+	}
+	out := make([]db.Item, 0, end-f.Offset)
+	for i := f.Offset; i < end; i++ {
+		out = append(out, db.Item{
+			ID:       "item-" + string(rune('a'+i%26)),
+			Title:    "Book",
+			ItemType: "book",
+		})
+	}
+	return out, p.totalItems, nil
+}
+
+func TestBackupDBUsesDataDirAndExportPaginatesPast2000(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:   tmp,
+		CoversDir: filepath.Join(tmp, "covers"),
+		ScansDir:  filepath.Join(tmp, "scans"),
+		DBPath:    filepath.Join(tmp, "shelfbox.db"),
+	}
+	baseStore, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer baseStore.Close()
+
+	// 1. Backup succeeds even if system TMPDIR is unusable (simulating FROM scratch without /tmp)
+	t.Setenv("TMPDIR", filepath.Join(tmp, "nonexistent-tmp-dir"))
+	srv := NewServer(cfg, baseStore, nil, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	res, err := http.Get(ts.URL + "/api/backup/db")
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/backup/db failed with invalid TMPDIR: err=%v res=%v", err, res)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if len(b) == 0 {
+		t.Fatal("expected non-empty sqlite backup body")
+	}
+
+	// 2. JSON and CSV exports paginate past 2000 items
+	pagedSrv := NewServer(cfg, &pagedMockStore{SQLiteStore: baseStore, totalItems: 2350}, nil, nil, nil)
+	pagedTS := httptest.NewServer(pagedSrv.Handler())
+	defer pagedTS.Close()
+
+	jsonRes, err := http.Get(pagedTS.URL + "/api/export/json")
+	if err != nil || jsonRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/export/json failed: err=%v res=%v", err, jsonRes)
+	}
+	var exported struct {
+		Items []db.Item `json:"items"`
+	}
+	if err := json.NewDecoder(jsonRes.Body).Decode(&exported); err != nil {
+		jsonRes.Body.Close()
+		t.Fatalf("decode export json: %v", err)
+	}
+	jsonRes.Body.Close()
+	if len(exported.Items) != 2350 {
+		t.Fatalf("expected 2350 exported JSON items, got %d", len(exported.Items))
+	}
+
+	csvRes, err := http.Get(pagedTS.URL + "/api/export/csv")
+	if err != nil || csvRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/export/csv failed: err=%v res=%v", err, csvRes)
+	}
+	csvBytes, _ := io.ReadAll(csvRes.Body)
+	csvRes.Body.Close()
+	lines := strings.Split(strings.TrimSpace(string(csvBytes)), "\n")
+	if len(lines) != 2351 { // 1 header + 2350 rows
+		t.Fatalf("expected 2351 CSV lines, got %d", len(lines))
+	}
+}
+
+func TestAllowlistsRateLimitsVaultErrorAndUnreadableKey(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:             "none",
+		KeyEncryptionSecret:  "test-secret-key-for-vault-1234567890",
+		VisionModel:          "gemini-4-helium",
+		SummaryModel:         "gemini-3.5-flash-lite",
+		MaxUploadMB:          10,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 1. NewServerWithError propagates NewKeyVault errors in firebase mode without secret
+	fbCfg := cfg
+	fbCfg.AuthMode = "firebase"
+	fbCfg.KeyEncryptionSecret = ""
+	if _, vErr := NewServerWithError(fbCfg, store, nil, nil, nil); vErr == nil {
+		t.Fatal("expected NewServerWithError to return KeyVault error when secret missing in firebase mode")
+	}
+
+	probeCalls := 0
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeCalls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer probeSrv.Close()
+
+	enr := enrich.NewService(store, cfg.CoversDir, "", "")
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{-50, 20, 1200, 900}, Title: "Clamped", ItemType: "book", Confidence: "high"},
+		},
+	}
+	srv, err := NewServerWithError(cfg, store, analyzer, enr, web.Assets)
+	if err != nil {
+		t.Fatalf("NewServerWithError: %v", err)
+	}
+	srv.ProbeBaseURL = probeSrv.URL
+	srv.EnrichLimiter = newUserRateLimiter(1, time.Hour)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 2. QuotaStatus.QuotaEnforced is false in auth_mode=none
+	setRes, err := http.Get(ts.URL + "/api/settings")
+	if err != nil || setRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/settings: %v %v", err, setRes)
+	}
+	var setBody struct {
+		Quota QuotaStatus `json:"quota"`
+	}
+	_ = json.NewDecoder(setRes.Body).Decode(&setBody)
+	setRes.Body.Close()
+	if setBody.Quota.QuotaEnforced {
+		t.Fatalf("expected quota_enforced=false in auth_mode=none, got %+v", setBody.Quota)
+	}
+
+	// 3. Model allowlist rejects unsupported models in PUT /api/settings
+	badPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(`{"vision_model":"evil-model-9000"}`))
+	badPut.Header.Set("Content-Type", "application/json")
+	badPutRes, err := http.DefaultClient.Do(badPut)
+	if err != nil || badPutRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid vision_model, got %v %v", err, badPutRes)
+	}
+	badPutRes.Body.Close()
+
+	badSum, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(`{"summary_model":"../etc/passwd"}`))
+	badSum.Header.Set("Content-Type", "application/json")
+	badSumRes, err := http.DefaultClient.Do(badSum)
+	if err != nil || badSumRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid summary_model, got %v %v", err, badSumRes)
+	}
+	badSumRes.Body.Close()
+
+	// 4. handleTestAPIKey validates key format BEFORE outbound probe
+	badKeyRes, err := http.Post(ts.URL+"/api/settings/test-key", "application/json", strings.NewReader(`{"gemini_api_key":"not-an-aiza-key"}`))
+	if err != nil || badKeyRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 INVALID_KEY_FORMAT, got %v %v", err, badKeyRes)
+	}
+	badKeyRes.Body.Close()
+	if probeCalls != 0 {
+		t.Fatalf("expected 0 outbound probe calls for invalid key format, got %d", probeCalls)
+	}
+
+	// 5. Corrupt/unreadable encrypted key surfaces USER_KEY_UNREADABLE (not GEMINI_KEY_REQUIRED)
+	if err := store.SetSetting(context.Background(), settingGeminiKey, "enc:v1:corrupt_ciphertext_cannot_decrypt"); err != nil {
+		t.Fatalf("SetSetting corrupt key: %v", err)
+	}
+	testSavedRes, err := http.Post(ts.URL+"/api/settings/test-key", "application/json", strings.NewReader(`{"use_saved":true}`))
+	if err != nil || testSavedRes.StatusCode != http.StatusPreconditionRequired {
+		t.Fatalf("expected 428 USER_KEY_UNREADABLE on test-key, got %v %v", err, testSavedRes)
+	}
+	var unreadableOut map[string]string
+	_ = json.NewDecoder(testSavedRes.Body).Decode(&unreadableOut)
+	testSavedRes.Body.Close()
+	if unreadableOut["code"] != "USER_KEY_UNREADABLE" {
+		t.Fatalf("expected code USER_KEY_UNREADABLE, got %+v", unreadableOut)
+	}
+
+	// Clear corrupt key and check scan_mode allowlist
+	_ = store.SetSetting(context.Background(), settingGeminiKey, "")
+	var badScanBuf bytes.Buffer
+	mw := multipart.NewWriter(&badScanBuf)
+	_ = mw.WriteField("scan_mode", "invalid_mode")
+	fw, _ := mw.CreateFormFile("image", "shelf.png")
+	_, _ = fw.Write(testPNG)
+	_ = mw.Close()
+	badScanRes, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &badScanBuf)
+	if err != nil || badScanRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid scan_mode, got %v %v", err, badScanRes)
+	}
+	badScanRes.Body.Close()
+
+	// 6. POST /api/enrich/missing is capped and rate-limited
+	for i := 0; i < 3; i++ {
+		_, _ = store.CreateItem(context.Background(), db.ItemInput{Title: "Need Enrich", ItemType: "book"})
+	}
+	enr1, err := http.Post(ts.URL+"/api/enrich/missing?limit=2", "application/json", nil)
+	if err != nil || enr1.StatusCode != http.StatusAccepted {
+		t.Fatalf("first enrich/missing expected 202, got %v %v", err, enr1)
+	}
+	var enrOut struct {
+		Queued int  `json:"queued"`
+		Capped bool `json:"capped"`
+	}
+	_ = json.NewDecoder(enr1.Body).Decode(&enrOut)
+	enr1.Body.Close()
+	if enrOut.Queued != 2 || !enrOut.Capped {
+		t.Fatalf("expected queued=2 capped=true, got %+v", enrOut)
+	}
+	enr2, err := http.Post(ts.URL+"/api/enrich/missing", "application/json", nil)
+	if err != nil || enr2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second enrich/missing expected 429, got %v %v", err, enr2)
+	}
+	enr2.Body.Close()
+
+	// 7. Static Cache-Control headers
+	jsRes, err := http.Get(ts.URL + "/app.js")
+	if err != nil || jsRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /app.js: %v %v", err, jsRes)
+	}
+	if cc := jsRes.Header.Get("Cache-Control"); !strings.Contains(cc, "max-age=") {
+		t.Fatalf("expected static Cache-Control with max-age on /app.js, got %q", cc)
+	}
+	jsRes.Body.Close()
+
+	spaRes, err := http.Get(ts.URL + "/collection")
+	if err != nil || spaRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /collection: %v %v", err, spaRes)
+	}
+	if cc := spaRes.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("expected no-cache on SPA HTML, got %q", cc)
+	}
+	spaRes.Body.Close()
+}
+
+func TestRFCIfNoneMatchConfirmBatchISBN10Box2DAndCoverEXIFResize(t *testing.T) {
+	// 1. RFC-compliant If-None-Match unit checks
+	etag := `"abcdef123456"`
+	if !ifNoneMatchMatches("*", etag) {
+		t.Fatal("expected * to match")
+	}
+	if !ifNoneMatchMatches(`"other", W/"abcdef123456", "third"`, etag) {
+		t.Fatal("expected comma-separated weak ETag list to match")
+	}
+	if ifNoneMatchMatches(`"other", "nope"`, etag) {
+		t.Fatal("expected non-matching list not to match")
+	}
+
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		MaxUploadMB:          10,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blobs := blob.NewLocalStore(tmp)
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{-10, 20, 1200, 900}, Title: "ISBN10 Book", ISBN: "2-205-00096-9", ItemType: "book", Confidence: "high"},
+			{Box2D: [4]int{10, 100, 500, 200}, Title: "ISBN13 Book", ISBN: "978-2-205-00096-2", ItemType: "book", Confidence: "high"},
+		},
+	}
+	srv := NewServer(cfg, store, analyzer, nil, nil, blobs)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 2. Scan clamps out-of-bounds Box2D and confirm-batch splits ISBN-10 vs ISBN-13
+	var scanBuf bytes.Buffer
+	mw := multipart.NewWriter(&scanBuf)
+	_ = mw.WriteField("scan_mode", "full_shelf")
+	fw, _ := mw.CreateFormFile("image", "shelf.png")
+	_, _ = fw.Write(testPNG)
+	_ = mw.Close()
+	scanRes, err := http.Post(ts.URL+"/api/scans", mw.FormDataContentType(), &scanBuf)
+	if err != nil || scanRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/scans: %v %v", err, scanRes)
+	}
+	var sess db.ScanSession
+	_ = json.NewDecoder(scanRes.Body).Decode(&sess)
+	scanRes.Body.Close()
+	if sess.Candidates[0].BoxYMin != 0 || sess.Candidates[0].BoxYMax != 1000 {
+		t.Fatalf("expected clamped Box2D [0,20,1000,900], got [%d,%d,%d,%d]",
+			sess.Candidates[0].BoxYMin, sess.Candidates[0].BoxXMin, sess.Candidates[0].BoxYMax, sess.Candidates[0].BoxXMax)
+	}
+
+	// Out-of-bounds manual candidate box_2d is rejected with 400
+	badBoxRes, err := http.Post(ts.URL+"/api/scans/"+sess.ID+"/candidates", "application/json",
+		strings.NewReader(`{"title":"Bad Box","box_2d":[900,10,100,200]}`))
+	if err != nil || badBoxRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for inverted box_2d, got %v %v", err, badBoxRes)
+	}
+	badBoxRes.Body.Close()
+
+	// Confirm batch splits ISBN-10 and ISBN-13 cleanly
+	cbRes, err := http.Post(ts.URL+"/api/scans/"+sess.ID+"/confirm-batch", "application/json", strings.NewReader(`{}`))
+	if err != nil || cbRes.StatusCode != http.StatusOK {
+		t.Fatalf("confirm-batch: %v %v", err, cbRes)
+	}
+	var cbOut struct {
+		Items []db.Item `json:"items"`
+	}
+	_ = json.NewDecoder(cbRes.Body).Decode(&cbOut)
+	cbRes.Body.Close()
+	if len(cbOut.Items) != 2 {
+		t.Fatalf("expected 2 confirmed items, got %d", len(cbOut.Items))
+	}
+	if cbOut.Items[0].ISBN10 != "2205000969" || cbOut.Items[0].ISBN13 != "" {
+		t.Fatalf("expected ISBN-10 in ISBN10 field, got isbn10=%q isbn13=%q", cbOut.Items[0].ISBN10, cbOut.Items[0].ISBN13)
+	}
+	if cbOut.Items[1].ISBN13 != "9782205000962" || cbOut.Items[1].ISBN10 != "" {
+		t.Fatalf("expected ISBN-13 in ISBN13 field, got isbn10=%q isbn13=%q", cbOut.Items[1].ISBN10, cbOut.Items[1].ISBN13)
+	}
+
+	// 3. Custom cover upload strips EXIF metadata and resizes to <= 480x720
+	bigImg := image.NewRGBA(image.Rect(0, 0, 960, 1440))
+	for y := 0; y < 1440; y += 16 {
+		for x := 0; x < 960; x += 16 {
+			bigImg.SetRGBA(x, y, color.RGBA{R: 180, G: 80, B: 40, A: 255})
+		}
+	}
+	var rawJPEG bytes.Buffer
+	if err := jpeg.Encode(&rawJPEG, bigImg, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	// Inject a fake APP1 EXIF segment right after SOI (FF D8)
+	exifPayload := []byte("Exif\x00\x00GPS-SECRET-LOCATION")
+	segLen := len(exifPayload) + 2
+	var jpegWithExif bytes.Buffer
+	jpegWithExif.Write(rawJPEG.Bytes()[:2]) // FF D8
+	jpegWithExif.Write([]byte{0xFF, 0xE1, byte(segLen >> 8), byte(segLen & 0xFF)})
+	jpegWithExif.Write(exifPayload)
+	jpegWithExif.Write(rawJPEG.Bytes()[2:])
+
+	var covBuf bytes.Buffer
+	cmw := multipart.NewWriter(&covBuf)
+	cfw, _ := cmw.CreateFormFile("cover", "big.jpg")
+	_, _ = cfw.Write(jpegWithExif.Bytes())
+	_ = cmw.Close()
+
+	upRes, err := http.Post(ts.URL+"/api/items/"+cbOut.Items[0].ID+"/cover", cmw.FormDataContentType(), &covBuf)
+	if err != nil || upRes.StatusCode != http.StatusOK {
+		t.Fatalf("upload big cover failed: %v %v", err, upRes)
+	}
+	upRes.Body.Close()
+
+	getCov, err := http.Get(ts.URL + "/api/items/" + cbOut.Items[0].ID + "/cover")
+	if err != nil || getCov.StatusCode != http.StatusOK {
+		t.Fatalf("GET resized cover failed: %v %v", err, getCov)
+	}
+	gotBytes, _ := io.ReadAll(getCov.Body)
+	getCov.Body.Close()
+
+	if bytes.Contains(gotBytes, []byte("GPS-SECRET-LOCATION")) || bytes.Contains(gotBytes, []byte("Exif\x00\x00")) {
+		t.Fatal("expected EXIF metadata to be stripped from uploaded cover")
+	}
+	cfgOut, _, err := image.DecodeConfig(bytes.NewReader(gotBytes))
+	if err != nil {
+		t.Fatalf("DecodeConfig resized cover: %v", err)
+	}
+	if cfgOut.Width > maxCoverWidth || cfgOut.Height > maxCoverHeight {
+		t.Fatalf("expected resized cover <= %dx%d, got %dx%d", maxCoverWidth, maxCoverHeight, cfgOut.Width, cfgOut.Height)
+	}
+	if cfgOut.Width != 480 || cfgOut.Height != 720 {
+		t.Fatalf("expected proportional 480x720 cover, got %dx%d", cfgOut.Width, cfgOut.Height)
 	}
 }

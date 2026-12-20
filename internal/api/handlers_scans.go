@@ -67,6 +67,10 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	if scanMode == "" {
 		scanMode = vision.ScanModeFullShelf
 	}
+	if scanMode != vision.ScanModeFullShelf && scanMode != vision.ScanModeSingleShelf {
+		writeError(w, http.StatusBadRequest, "invalid scan_mode")
+		return
+	}
 	width, _ := strconv.Atoi(r.FormValue("width"))
 	height, _ := strconv.Atoi(r.FormValue("height"))
 	if width <= 0 || height <= 0 {
@@ -164,12 +168,13 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	cands := make([]db.ScanCandidateInput, 0, len(detected))
 	for i, d := range detected {
+		box := clampBox2D(d.Box2D)
 		cands = append(cands, db.ScanCandidateInput{
 			Position:     i + 1,
-			BoxYMin:      d.Box2D[0],
-			BoxXMin:      d.Box2D[1],
-			BoxYMax:      d.Box2D[2],
-			BoxXMax:      d.Box2D[3],
+			BoxYMin:      box[0],
+			BoxXMin:      box[1],
+			BoxYMax:      box[2],
+			BoxXMax:      box[3],
 			RawSpineText: d.RawSpineText,
 			Title:        d.Title,
 			Subtitle:     d.Subtitle,
@@ -454,6 +459,13 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		var candISBN10, candISBN13 string
+		switch len(cleanCandISBN) {
+		case 10:
+			candISBN10 = cleanCandISBN
+		case 13:
+			candISBN13 = cleanCandISBN
+		}
 		in := db.ItemInput{
 			Title:           title,
 			Subtitle:        cand.Subtitle,
@@ -463,7 +475,8 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 			Authors:         cand.Authors,
 			Illustrators:    cand.Illustrators,
 			Publisher:       cand.Publisher,
-			ISBN13:          cleanCandISBN,
+			ISBN10:          candISBN10,
+			ISBN13:          candISBN13,
 			Language:        cand.Language,
 			LocationID:      locID,
 			ReadingStatus:   "unread",
@@ -577,6 +590,10 @@ func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "title is required")
 		return
 	}
+	if !isValidBox2D(body.Box2D) {
+		writeError(w, http.StatusBadRequest, "invalid box_2d bounds")
+		return
+	}
 	cand, err := s.Store.AddScanCandidate(r.Context(), sid, db.ScanCandidateInput{
 		BoxYMin:      body.Box2D[0],
 		BoxXMin:      body.Box2D[1],
@@ -631,6 +648,37 @@ func (s *Server) recordRecentScan(key, sessionID string) {
 		SessionID: sessionID,
 		ExpiresAt: time.Now().Add(24 * time.Hour),
 	}
+}
+
+func isValidBox2D(box [4]int) bool {
+	ymin, xmin, ymax, xmax := box[0], box[1], box[2], box[3]
+	if ymin < 0 || xmin < 0 || ymax > 1000 || xmax > 1000 {
+		return false
+	}
+	return ymin <= ymax && xmin <= xmax
+}
+
+func clampBox2D(box [4]int) [4]int {
+	clamp := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		if v > 1000 {
+			return 1000
+		}
+		return v
+	}
+	ymin := clamp(box[0])
+	xmin := clamp(box[1])
+	ymax := clamp(box[2])
+	xmax := clamp(box[3])
+	if ymin > ymax {
+		ymin, ymax = ymax, ymin
+	}
+	if xmin > xmax {
+		xmin, xmax = xmax, xmin
+	}
+	return [4]int{ymin, xmin, ymax, xmax}
 }
 
 func imageExtForMime(m string) string {
