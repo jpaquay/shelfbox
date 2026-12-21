@@ -1,4 +1,4 @@
-import { api, coverImgUrl, esc, url, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs } from '../app.js';
+import { api, coverImgUrl, esc, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs, isAbortError } from '../app.js';
 import { t, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
 const COVER_PALETTES = [
@@ -11,6 +11,8 @@ const COVER_PALETTES = [
 ];
 
 let enrichPollTimer = null;
+let collectionFetchController = null;
+let searchDebounceTimer = null;
 
 function hashPalette(seed) {
   let h = 0;
@@ -42,11 +44,48 @@ function renderPlaceholderCover(it) {
   `;
 }
 
-export async function renderCollection(container) {
+export async function renderCollection(container, opts = {}) {
   if (enrichPollTimer) {
     clearTimeout(enrichPollTimer);
     enrichPollTimer = null;
   }
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  if (collectionFetchController) {
+    collectionFetchController.abort();
+  }
+  const controller = new AbortController();
+  collectionFetchController = controller;
+  const parentSignal = opts.signal || null;
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+      return;
+    }
+    parentSignal.addEventListener('abort', () => {
+      controller.abort();
+      if (enrichPollTimer) {
+        clearTimeout(enrichPollTimer);
+        enrichPollTimer = null;
+      }
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+    }, { once: true });
+  }
+  const { signal } = controller;
+
+  const activeEl = document.activeElement;
+  const preserveSearchFocus = Boolean(opts.fromSearch || (activeEl && activeEl.id === 'col-search'));
+  const savedSelStart = preserveSearchFocus && activeEl && typeof activeEl.selectionStart === 'number'
+    ? activeEl.selectionStart
+    : null;
+  const savedSelEnd = preserveSearchFocus && activeEl && typeof activeEl.selectionEnd === 'number'
+    ? activeEl.selectionEnd
+    : null;
 
   const st = state.stats || {};
   const f = state.collectionFilter;
@@ -66,7 +105,15 @@ export async function renderCollection(container) {
   params.set('limit', String(limit));
   params.set('offset', String(offset));
 
-  const data = await api('/api/items?' + params.toString());
+  let data;
+  try {
+    data = await api('/api/items?' + params.toString(), { signal });
+  } catch (err) {
+    if (isAbortError(err) || signal.aborted) return;
+    throw err;
+  }
+  if (signal.aborted) return;
+
   const items = data.items || [];
   const total = data.total || 0;
   state.lastItems = items;
@@ -99,11 +146,11 @@ export async function renderCollection(container) {
         <div class="cover-progress-meta">
           <span>${t(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
           <div class="row-actions">
-            ${st.missing_covers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers">${esc(t('collection.viewMissing', { count: st.missing_covers }))}</button>` : ''}
+            ${st.missing_covers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}">${esc(t('collection.viewMissing', { count: st.missing_covers }))}</button>` : ''}
             ${st.missing_covers ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
           </div>
         </div>
-        <div class="progress-track" style="margin:0.35rem 0 0;height:6px;"><div class="progress-fill" style="width:${coverPct}%"></div></div>
+        <div class="progress-track" role="progressbar" aria-valuenow="${coverPct}" aria-valuemin="0" aria-valuemax="100" style="margin:0.35rem 0 0;height:6px;"><div class="progress-fill" style="width:${coverPct}%"></div></div>
       </div>
     ` : ''}
 
@@ -118,12 +165,12 @@ export async function renderCollection(container) {
             <div class="sidebar-section">
               <h3 class="sidebar-heading">${esc(t('collection.quickFilters'))}</h3>
               <ul class="side-list">
-                <li><button class="side-item ${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'active' : ''}" data-quick="all"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-layers"/></svg><span>${esc(t('collection.filterAll'))}</span></span><span class="side-count">${st.total_items || 0}</span></button></li>
-                <li><button class="side-item ${f.cover_status === 'with_cover' ? 'active' : ''}" data-quick="with_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image"/></svg><span>${esc(t('collection.filterWithCovers'))}</span></span><span class="side-count">${coveredCount}</span></button></li>
-                <li><button class="side-item ${f.cover_status === 'missing_cover' ? 'active' : ''}" data-quick="missing_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image-off"/></svg><span>${esc(t('collection.filterMissingCovers'))}</span></span><span class="side-count">${st.missing_covers || 0}</span></button></li>
-                <li><button class="side-item ${f.loaned === 'true' ? 'active' : ''}" data-quick="loaned"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-share"/></svg><span>${esc(t('collection.filterLoaned'))}</span></span><span class="side-count">${st.loaned_count || 0}</span></button></li>
-                <li><button class="side-item ${f.reading_status === 'wishlist' ? 'active' : ''}" data-quick="wishlist"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-bookmark"/></svg><span>${esc(t('collection.filterWishlist'))}</span></span><span class="side-count">${st.wishlist_count || 0}</span></button></li>
-                <li><button class="side-item ${f.reading_status === 'reading' ? 'active' : ''}" data-quick="reading"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-book-open"/></svg><span>${esc(t('collection.filterReading'))}</span></span></button></li>
+                <li><button type="button" class="side-item ${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'active' : ''}" aria-pressed="${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'true' : 'false'}" data-quick="all"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-layers"/></svg><span>${esc(t('collection.filterAll'))}</span></span><span class="side-count">${st.total_items || 0}</span></button></li>
+                <li><button type="button" class="side-item ${f.cover_status === 'with_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'with_cover' ? 'true' : 'false'}" data-quick="with_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image"/></svg><span>${esc(t('collection.filterWithCovers'))}</span></span><span class="side-count">${coveredCount}</span></button></li>
+                <li><button type="button" class="side-item ${f.cover_status === 'missing_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}" data-quick="missing_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image-off"/></svg><span>${esc(t('collection.filterMissingCovers'))}</span></span><span class="side-count">${st.missing_covers || 0}</span></button></li>
+                <li><button type="button" class="side-item ${f.loaned === 'true' ? 'active' : ''}" aria-pressed="${f.loaned === 'true' ? 'true' : 'false'}" data-quick="loaned"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-share"/></svg><span>${esc(t('collection.filterLoaned'))}</span></span><span class="side-count">${st.loaned_count || 0}</span></button></li>
+                <li><button type="button" class="side-item ${f.reading_status === 'wishlist' ? 'active' : ''}" aria-pressed="${f.reading_status === 'wishlist' ? 'true' : 'false'}" data-quick="wishlist"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-bookmark"/></svg><span>${esc(t('collection.filterWishlist'))}</span></span><span class="side-count">${st.wishlist_count || 0}</span></button></li>
+                <li><button type="button" class="side-item ${f.reading_status === 'reading' ? 'active' : ''}" aria-pressed="${f.reading_status === 'reading' ? 'true' : 'false'}" data-quick="reading"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-book-open"/></svg><span>${esc(t('collection.filterReading'))}</span></span></button></li>
               </ul>
             </div>
 
@@ -136,7 +183,7 @@ export async function renderCollection(container) {
                 ${state.locations.length === 0 ? `<li class="muted" style="font-size:0.8rem;padding:0.25rem 0.5rem;">${esc(t('collection.noLocations'))}</li>` : ''}
                 ${state.locations.map((loc) => `
                   <li>
-                    <button class="side-item ${f.location_id === loc.id ? 'active' : ''}" data-loc="${esc(loc.id)}" title="${esc(loc.path)}">
+                    <button type="button" class="side-item ${f.location_id === loc.id ? 'active' : ''}" aria-pressed="${f.location_id === loc.id ? 'true' : 'false'}" data-loc="${esc(loc.id)}" title="${esc(loc.path)}">
                       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(loc.path)}</span>
                       <span class="side-count">${loc.total_count}</span>
                     </button>
@@ -154,7 +201,7 @@ export async function renderCollection(container) {
                 ${state.labels.length === 0 ? `<li class="muted" style="font-size:0.8rem;padding:0.25rem 0.5rem;">${esc(t('collection.noLabels'))}</li>` : ''}
                 ${state.labels.map((lb) => `
                   <li>
-                    <button class="side-item ${f.label_id === lb.id ? 'active' : ''}" data-lbl="${esc(lb.id)}">
+                    <button type="button" class="side-item ${f.label_id === lb.id ? 'active' : ''}" aria-pressed="${f.label_id === lb.id ? 'true' : 'false'}" data-lbl="${esc(lb.id)}">
                       <span style="display:flex;align-items:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                         <span class="label-dot" style="background:${esc(lb.color)};"></span>${esc(lb.name)}
                       </span>
@@ -182,13 +229,13 @@ export async function renderCollection(container) {
           <select id="col-limit" style="width:auto;" aria-label="${esc(t('collection.itemsPerPageAria'))}">
             ${[60, 120, 240, 500, 1000].map((n) => `<option value="${n}" ${limit === n ? 'selected' : ''}>${esc(t('collection.perPage', { n }))}</option>`).join('')}
           </select>
-          <button type="button" class="btn btn-sm" id="btn-view-toggle">${esc(f.viewMode === 'grid' ? t('collection.tableView') : t('collection.gridView'))}</button>
+          <button type="button" class="btn btn-sm" id="btn-view-toggle" aria-pressed="${f.viewMode === 'table' ? 'true' : 'false'}">${esc(f.viewMode === 'grid' ? t('collection.tableView') : t('collection.gridView'))}</button>
         </div>
 
         <div class="pill-bar" style="margin-bottom:0.65rem;">
           ${['', 'book', 'comic', 'manga', 'graphic_novel', 'magazine'].map((tp) => {
             const label = tp === '' ? t('collection.allTypes') : tItemType(tp);
-            return `<button type="button" class="pill ${f.item_type === tp ? 'active' : ''}" data-type="${tp}">${esc(label)}</button>`;
+            return `<button type="button" class="pill ${f.item_type === tp ? 'active' : ''}" aria-pressed="${f.item_type === tp ? 'true' : 'false'}" data-type="${tp}">${esc(label)}</button>`;
           }).join('')}
           ${hasActiveFilter ? `<button type="button" class="pill" id="btn-clear-filters">${esc(t('collection.clearFilters'))}</button>` : ''}
         </div>
@@ -219,42 +266,43 @@ export async function renderCollection(container) {
     </div>
   `;
 
-  let timer = null;
   const searchEl = document.getElementById('col-search');
   searchEl.addEventListener('input', () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
       f.q = searchEl.value.trim();
       f.offset = 0;
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal, fromSearch: true });
     }, 220);
   });
-  if (f.q) {
+  if (preserveSearchFocus && searchEl) {
     searchEl.focus();
-    searchEl.setSelectionRange(searchEl.value.length, searchEl.value.length);
+    const posStart = savedSelStart !== null ? Math.min(savedSelStart, searchEl.value.length) : searchEl.value.length;
+    const posEnd = savedSelEnd !== null ? Math.min(savedSelEnd, searchEl.value.length) : posStart;
+    searchEl.setSelectionRange(posStart, posEnd);
   }
 
   document.getElementById('col-sort').addEventListener('change', (e) => {
     f.sort = e.target.value;
     f.offset = 0;
-    renderCollection(container);
+    renderCollection(container, { signal: parentSignal });
   });
 
   document.getElementById('col-limit').addEventListener('change', (e) => {
     f.limit = Number(e.target.value) || 120;
     f.offset = 0;
-    renderCollection(container);
+    renderCollection(container, { signal: parentSignal });
   });
 
   document.getElementById('btn-view-toggle').addEventListener('click', () => {
     f.viewMode = f.viewMode === 'grid' ? 'table' : 'grid';
-    renderCollection(container);
+    renderCollection(container, { signal: parentSignal });
   });
 
   document.getElementById('btn-filter-missing-covers')?.addEventListener('click', () => {
     f.cover_status = f.cover_status === 'missing_cover' ? '' : 'missing_cover';
     f.offset = 0;
-    renderCollection(container);
+    renderCollection(container, { signal: parentSignal });
   });
 
   document.getElementById('btn-collect-covers')?.addEventListener('click', async (e) => {
@@ -264,11 +312,15 @@ export async function renderCollection(container) {
       const res = await api('/api/enrich/missing', { method: 'POST' });
       toast(t('collection.queuedCoversToast', { count: res.queued }));
       const poll = async () => {
-        if (state.activeRoute !== 'collection') return;
-        await refreshRefs();
-        await renderCollection(container);
-        if ((state.stats?.missing_covers || 0) > 0) {
-          enrichPollTimer = setTimeout(poll, 5000);
+        if (state.activeRoute !== 'collection' || signal.aborted) return;
+        try {
+          await refreshRefs({ signal: parentSignal });
+          await renderCollection(container, { signal: parentSignal });
+          if ((state.stats?.missing_covers || 0) > 0 && !signal.aborted) {
+            enrichPollTimer = setTimeout(poll, 5000);
+          }
+        } catch (pollErr) {
+          if (!isAbortError(pollErr)) toast(pollErr.message, true);
         }
       };
       enrichPollTimer = setTimeout(poll, 3500);
@@ -280,13 +332,13 @@ export async function renderCollection(container) {
 
   const goPrev = () => {
     f.offset = Math.max(0, offset - limit);
-    renderCollection(container);
+    renderCollection(container, { signal: parentSignal });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
   const goNext = () => {
     if (offset + items.length < total) {
       f.offset = offset + limit;
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal });
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
@@ -299,7 +351,7 @@ export async function renderCollection(container) {
     btn.addEventListener('click', () => {
       f.item_type = btn.dataset.type;
       f.offset = 0;
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal });
     });
   });
 
@@ -307,7 +359,7 @@ export async function renderCollection(container) {
     btn.addEventListener('click', () => {
       f.location_id = f.location_id === btn.dataset.loc ? '' : btn.dataset.loc;
       f.offset = 0;
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal });
     });
   });
 
@@ -315,7 +367,7 @@ export async function renderCollection(container) {
     btn.addEventListener('click', () => {
       f.label_id = f.label_id === btn.dataset.lbl ? '' : btn.dataset.lbl;
       f.offset = 0;
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal });
     });
   });
 
@@ -329,7 +381,7 @@ export async function renderCollection(container) {
       f.reading_status = (qk === 'wishlist' || qk === 'reading') ? qk : '';
       f.cover_status = (qk === 'with_cover' || qk === 'missing_cover') ? qk : '';
       f.offset = 0;
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal });
     });
   });
 
@@ -340,7 +392,7 @@ export async function renderCollection(container) {
         q: '', location_id: '', label_id: '', item_type: '',
         reading_status: '', cover_status: '', loaned: '', series_id: '', offset: 0,
       });
-      renderCollection(container);
+      renderCollection(container, { signal: parentSignal });
     });
   }
 
@@ -349,6 +401,12 @@ export async function renderCollection(container) {
 
   container.querySelectorAll('[data-item-id]').forEach((el) => {
     el.addEventListener('click', () => openItemDetail(el.dataset.itemId));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openItemDetail(el.dataset.itemId);
+      }
+    });
   });
 }
 
@@ -375,7 +433,7 @@ function renderGrid(items) {
         const hasWarnLbl = (it.labels || []).length > 0;
         const stars = it.rating > 0 ? '★'.repeat(it.rating) : '';
         return `
-          <article class="book-card" data-item-id="${esc(it.id)}">
+          <article class="book-card" data-item-id="${esc(it.id)}" role="button" tabindex="0" aria-label="${esc(it.title)}">
             <div class="cover-frame">
               ${it.cover_url
                 ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" loading="lazy" decoding="async">`
@@ -420,7 +478,7 @@ function renderTable(items) {
         </thead>
         <tbody>
           ${items.map((it) => `
-            <tr data-item-id="${esc(it.id)}">
+            <tr class="clickable-row" data-item-id="${esc(it.id)}" role="button" tabindex="0" aria-label="${esc(it.title)}">
               <td style="width:44px;">
                 ${it.cover_url
                   ? `<img src="${esc(coverImgUrl(it))}" alt="" style="width:32px;height:46px;object-fit:cover;border-radius:4px;display:block;">`

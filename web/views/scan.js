@@ -1,10 +1,9 @@
-import { api, esc, safeHttpUrl, url, state, toast, navigate, resizeImageForUpload, handleAIError } from '../app.js';
+import { api, esc, safeHttpUrl, url, state, toast, navigate, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { t, tItemType, tConfidence, tScanStatus } from '../i18n.js';
 
 let activeCandidateId = '';
 let spineRotationDeg = 90;
-let selectedCoverUrl = '';
 let keyHandler = null;
 let reviewMode = ''; // 'guided' | 'batch'
 let lastSessionForMode = '';
@@ -25,7 +24,6 @@ function formatModelShort(model) {
   if (!model) return 'Neon';
   if (model.includes('helium')) return 'Helium';
   if (model.includes('neon')) return 'Neon';
-  if (model.includes('helium')) return 'Helium';
   if (model.includes('hydrogen')) return 'Hydrogen';
   if (model.includes('carbon')) return 'Carbon';
   return model;
@@ -126,26 +124,37 @@ function renderCaptureCoaching(sess) {
   `;
 }
 
-export async function renderScan(container, sessionId) {
+export async function renderScan(container, sessionId, signal) {
   if (keyHandler) {
     document.removeEventListener('keydown', keyHandler);
     keyHandler = null;
   }
+  if (signal) {
+    if (signal.aborted) return;
+    signal.addEventListener('abort', () => {
+      if (keyHandler) {
+        document.removeEventListener('keydown', keyHandler);
+        keyHandler = null;
+      }
+    }, { once: true });
+  }
 
   if (!sessionId) {
-    await renderUploadView(container);
+    await renderUploadView(container, signal);
     return;
   }
 
   let sess;
   try {
-    sess = await api('/api/scans/' + encodeURIComponent(sessionId));
+    sess = await api('/api/scans/' + encodeURIComponent(sessionId), signal ? { signal } : {});
   } catch (err) {
+    if (isAbortError(err) || signal?.aborted) return;
     toast(err.message, true);
     state.activeScanId = '';
-    await renderUploadView(container);
+    await renderUploadView(container, signal);
     return;
   }
+  if (signal?.aborted) return;
 
   if (lastSessionForMode !== sess.id) {
     lastSessionForMode = sess.id;
@@ -157,11 +166,20 @@ export async function renderScan(container, sessionId) {
   renderReviewWorkspace(container, sess);
 }
 
-async function renderUploadView(container) {
-  const [scansResp, settings] = await Promise.all([
-    api('/api/scans'),
-    api('/api/settings'),
-  ]);
+async function renderUploadView(container, signal) {
+  const reqOpts = signal ? { signal } : {};
+  let scansResp;
+  let settings;
+  try {
+    [scansResp, settings] = await Promise.all([
+      api('/api/scans', reqOpts),
+      api('/api/settings', reqOpts),
+    ]);
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) return;
+    throw err;
+  }
+  if (signal?.aborted) return;
   const scans = scansResp.scans || [];
   const quota = settings.quota || {};
   state.quota = quota;
@@ -234,16 +252,16 @@ async function renderUploadView(container) {
           <div class="row-actions" style="justify-content:center;">
             <label class="btn btn-primary" style="cursor:pointer;">
               ${esc(t('scan.takePhoto'))}
-              <input type="file" id="scan-camera-input" accept="image/*" capture="environment" style="display:none;">
+              <input type="file" id="scan-camera-input" class="sr-only" accept="image/*" capture="environment">
             </label>
             <label class="btn btn-blue" style="cursor:pointer;">
               ${esc(t('scan.choosePhotos'))}
-              <input type="file" id="scan-batch-input" accept="image/*" multiple style="display:none;">
+              <input type="file" id="scan-batch-input" class="sr-only" accept="image/*" multiple>
             </label>
           </div>
         </div>
 
-        <div id="scan-progress" style="display:none;margin-top:0.9rem;padding:0.85rem;border-radius:10px;background:var(--primary-soft);color:var(--primary);font-weight:600;">
+        <div id="scan-progress" role="status" aria-live="polite" style="display:none;margin-top:0.9rem;padding:0.85rem;border-radius:10px;background:var(--primary-soft);color:var(--primary);font-weight:600;">
           ${esc(t('scan.progressInit'))}
         </div>
       </section>
@@ -365,13 +383,21 @@ async function renderUploadView(container) {
 
   container.querySelectorAll('[data-del-scan]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      try {
-        await api('/api/scans/' + encodeURIComponent(btn.dataset.delScan), { method: 'DELETE' });
-        toast(t('scan.deletedToast'));
-        renderUploadView(container);
-      } catch (err) {
-        toast(err.message, true);
-      }
+      const ok = await confirmDialog({
+        title: t('scan.confirmDeleteTitle'),
+        message: t('scan.confirmDeleteBody'),
+        confirmLabel: t('scan.deleteBtn'),
+      });
+      if (!ok) return;
+      await withSubmitLock(btn, async () => {
+        try {
+          await api('/api/scans/' + encodeURIComponent(btn.dataset.delScan), { method: 'DELETE' });
+          toast(t('scan.deletedToast'));
+          renderUploadView(container, signal);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
     });
   });
 }
@@ -410,7 +436,6 @@ function renderReviewWorkspace(container, sess) {
   }
   const cand = cands[currentIdx];
   activeCandidateId = cand.id;
-  selectedCoverUrl = '';
 
   const doneCount = sess.confirmed_count + sess.skipped_count;
   const pct = sess.total_candidates > 0 ? Math.round((doneCount / sess.total_candidates) * 100) : 0;
@@ -430,8 +455,8 @@ function renderReviewWorkspace(container, sess) {
       </div>
       <div class="row-actions">
         <div class="mode-tabs" role="tablist" aria-label="${esc(t('scan.modeTabsAria'))}">
-          <button type="button" class="mode-tab ${reviewMode === 'guided' ? 'active' : ''}" data-set-mode="guided">${esc(t('scan.modeGuidedTab'))}</button>
-          <button type="button" class="mode-tab ${reviewMode === 'batch' ? 'active' : ''}" data-set-mode="batch">${esc(t('scan.modeBatchTab'))}</button>
+          <button type="button" class="mode-tab ${reviewMode === 'guided' ? 'active' : ''}" role="tab" aria-selected="${reviewMode === 'guided' ? 'true' : 'false'}" data-set-mode="guided">${esc(t('scan.modeGuidedTab'))}</button>
+          <button type="button" class="mode-tab ${reviewMode === 'batch' ? 'active' : ''}" role="tab" aria-selected="${reviewMode === 'batch' ? 'true' : 'false'}" data-set-mode="batch">${esc(t('scan.modeBatchTab'))}</button>
         </div>
         <button type="button" class="btn btn-sm" id="btn-add-missed">${esc(t('scan.addMissedBtn'))}</button>
         <button type="button" class="btn btn-sm" id="btn-new-scan">${esc(t('scan.newScanBtn'))}</button>
@@ -439,7 +464,7 @@ function renderReviewWorkspace(container, sess) {
       </div>
     </div>
 
-    <div class="progress-track" style="margin-bottom:0.65rem;"><div class="progress-fill" style="width:${pct}%"></div></div>
+    <div class="progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" style="margin-bottom:0.65rem;"><div class="progress-fill" style="width:${pct}%"></div></div>
     ${renderTriageStrip(sess.triage, sess)}
     ${renderCaptureCoaching(sess)}
 
@@ -447,7 +472,7 @@ function renderReviewWorkspace(container, sess) {
       <div class="panel" style="padding:0.75rem;">
         <div class="shelf-stage">
           <img id="shelf-photo-img" src="${esc(url(sess.image_url))}" alt="${esc(t('scan.stageAlt'))}">
-          <svg class="shelf-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+          <svg class="shelf-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="${esc(t('scan.stageAlt'))}">
             ${cands.map((c, idx) => {
               const x = c.box_xmin;
               const y = c.box_ymin;
@@ -456,7 +481,7 @@ function renderReviewWorkspace(container, sess) {
               const isActive = reviewMode === 'guided' && c.id === cand.id;
               const cls = `spine-box ${c.status} ${isActive ? 'active' : ''}`;
               return `
-                <g data-pick-cand="${esc(c.id)}" style="cursor:pointer;">
+                <g class="spine-box-group" data-pick-cand="${esc(c.id)}" role="button" tabindex="0" aria-label="${esc(t('scan.spineOverlayAria', { num: idx + 1, title: c.title }))}" aria-pressed="${isActive ? 'true' : 'false'}" style="cursor:pointer;">
                   <rect class="${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="4"></rect>
                   <rect x="${x}" y="${Math.max(0, y - 22)}" width="28" height="22" rx="4" fill="${isActive ? '#2563eb' : (c.status === 'confirmed' ? '#16a34a' : '#18181b')}"></rect>
                   <text x="${x + 14}" y="${Math.max(15, y - 6)}" text-anchor="middle" fill="#fff" font-size="14" font-weight="bold">${idx + 1}</text>
@@ -467,12 +492,15 @@ function renderReviewWorkspace(container, sess) {
         </div>
 
         <div style="display:flex;flex-wrap:wrap;gap:0.3rem;margin-top:0.7rem;">
-          ${cands.map((c, idx) => `
-            <button type="button" class="btn btn-sm ${reviewMode === 'guided' && c.id === cand.id ? 'btn-blue' : ''}" data-pick-cand="${esc(c.id)}"
-              style="${c.status === 'confirmed' ? 'border-color:var(--success);color:var(--success);' : (c.status === 'skipped' ? 'opacity:0.5;' : '')}">
-              #${idx + 1} ${c.status === 'confirmed' ? '✓' : (c.status === 'skipped' ? '—' : '')}
-            </button>
-          `).join('')}
+          ${cands.map((c, idx) => {
+            const isActive = reviewMode === 'guided' && c.id === cand.id;
+            return `
+              <button type="button" class="btn btn-sm ${isActive ? 'btn-blue' : ''}" data-pick-cand="${esc(c.id)}" aria-pressed="${isActive ? 'true' : 'false'}"
+                style="${c.status === 'confirmed' ? 'border-color:var(--success);color:var(--success);' : (c.status === 'skipped' ? 'opacity:0.5;' : '')}">
+                #${idx + 1} ${c.status === 'confirmed' ? '✓' : (c.status === 'skipped' ? '—' : '')}
+              </button>
+            `;
+          }).join('')}
         </div>
       </div>
 
@@ -480,6 +508,38 @@ function renderReviewWorkspace(container, sess) {
         ${reviewMode === 'batch' ? renderBatchPaneHTML(sess, cands) : renderGuidedPaneHTML(sess, cands, cand, currentIdx)}
       </div>
     </div>
+
+    <dialog id="missed-spine-modal" class="sheet-modal confirm-modal" aria-labelledby="missed-spine-title">
+      <div class="modal-header">
+        <h2 id="missed-spine-title">${esc(t('scan.missedModalTitle'))}</h2>
+        <button type="button" class="btn-icon-ghost" id="btn-close-missed-modal" aria-label="${esc(t('byok.closeAria'))}">✕</button>
+      </div>
+      <div class="modal-content">
+        <form id="missed-spine-form" class="form-grid">
+          <label class="field full">${esc(t('scan.fieldTitleReq'))}
+            <input type="text" name="title" placeholder="${esc(t('scan.addMissedPrompt'))}" required>
+          </label>
+          <label class="field">${esc(t('scan.fieldSeries'))}
+            <input type="text" name="series_name" placeholder="${esc(t('scan.seriesPlaceholder'))}">
+          </label>
+          <label class="field">${esc(t('scan.fieldVolume'))}
+            <input type="text" name="volume_number" placeholder="${esc(t('scan.volumePlaceholder'))}">
+          </label>
+          <label class="field">${esc(t('scan.fieldAuthors'))}
+            <input type="text" name="authors">
+          </label>
+          <label class="field">${esc(t('scan.fieldType'))}
+            <select name="item_type">
+              ${['book', 'comic', 'manga', 'graphic_novel', 'magazine'].map((tp) => `<option value="${tp}">${esc(tItemType(tp))}</option>`).join('')}
+            </select>
+          </label>
+          <div class="full row-actions" style="justify-content:flex-end;margin-top:0.35rem;">
+            <button type="button" class="btn" id="btn-cancel-missed-modal">${esc(t('byok.cancel'))}</button>
+            <button type="submit" class="btn btn-primary">${esc(t('scan.missedSubmitBtn'))}</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
   `;
 
   container.querySelectorAll('[data-set-mode]').forEach((btn) => {
@@ -489,11 +549,19 @@ function renderReviewWorkspace(container, sess) {
     });
   });
 
+  const pickCandidate = (candId) => {
+    activeCandidateId = candId;
+    reviewMode = 'guided';
+    renderReviewWorkspace(container, sess);
+  };
+
   container.querySelectorAll('[data-pick-cand]').forEach((el) => {
-    el.addEventListener('click', () => {
-      activeCandidateId = el.dataset.pickCand;
-      reviewMode = 'guided';
-      renderReviewWorkspace(container, sess);
+    el.addEventListener('click', () => pickCandidate(el.dataset.pickCand));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        pickCandidate(el.dataset.pickCand);
+      }
     });
   });
 
@@ -506,21 +574,54 @@ function renderReviewWorkspace(container, sess) {
   document.getElementById('btn-new-scan').addEventListener('click', startNewScan);
   document.getElementById('btn-coach-reshoot')?.addEventListener('click', startNewScan);
 
-  document.getElementById('btn-add-missed').addEventListener('click', async () => {
-    const title = prompt(t('scan.addMissedPrompt'));
-    if (!title || !title.trim()) return;
+  const missedModal = document.getElementById('missed-spine-modal');
+  const missedForm = document.getElementById('missed-spine-form');
+  const closeMissedModal = () => {
     try {
-      const res = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: title.trim(), item_type: 'book' }),
-      });
-      activeCandidateId = res.candidate.id;
-      selectedBatchIds.add(res.candidate.id);
-      renderReviewWorkspace(container, res.session);
-    } catch (err) {
-      toast(err.message, true);
+      if (missedModal?.open) missedModal.close();
+    } catch {
+      // ignore
     }
+  };
+  document.getElementById('btn-close-missed-modal')?.addEventListener('click', closeMissedModal);
+  document.getElementById('btn-cancel-missed-modal')?.addEventListener('click', closeMissedModal);
+  missedModal?.addEventListener('click', (e) => {
+    if (e.target === missedModal) closeMissedModal();
+  });
+
+  document.getElementById('btn-add-missed').addEventListener('click', () => {
+    if (!missedModal || !missedForm) return;
+    missedForm.reset();
+    if (!missedModal.open) missedModal.showModal();
+    missedForm.querySelector('input[name="title"]')?.focus();
+  });
+
+  missedForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    withSubmitLock(missedForm, async () => {
+      const fd = new FormData(missedForm);
+      const title = String(fd.get('title') || '').trim();
+      if (!title) return;
+      try {
+        const res = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title,
+            series_name: String(fd.get('series_name') || '').trim(),
+            volume_number: String(fd.get('volume_number') || '').trim(),
+            authors: String(fd.get('authors') || '').trim(),
+            item_type: String(fd.get('item_type') || 'book'),
+          }),
+        });
+        closeMissedModal();
+        activeCandidateId = res.candidate.id;
+        selectedBatchIds.add(res.candidate.id);
+        renderReviewWorkspace(container, res.session);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   });
 
   if (reviewMode === 'batch') {
@@ -595,28 +696,49 @@ function renderBatchPaneHTML(sess, cands) {
 
 function wireBatchPaneEvents(container, sess, cands) {
   const pendingIds = cands.filter((c) => c.status === 'pending').map((c) => c.id);
+  const confirmSelBtn = document.getElementById('btn-confirm-selected');
+  const skipSelBtn = document.getElementById('btn-skip-selected');
+  const checkboxes = Array.from(container.querySelectorAll('[data-batch-check]'));
 
-  container.querySelectorAll('[data-batch-check]').forEach((cb) => {
+  const updateBatchSelectionUI = (syncCheckboxes = false) => {
+    const selectedCount = pendingIds.filter((id) => selectedBatchIds.has(id)).length;
+    if (confirmSelBtn) {
+      confirmSelBtn.textContent = t('scan.batchConfirmSel', { count: selectedCount });
+      confirmSelBtn.disabled = selectedCount === 0;
+    }
+    if (skipSelBtn) {
+      skipSelBtn.disabled = selectedCount === 0;
+    }
+    if (syncCheckboxes) {
+      checkboxes.forEach((cb) => {
+        if (!cb.disabled) {
+          cb.checked = selectedBatchIds.has(cb.dataset.batchCheck);
+        }
+      });
+    }
+  };
+
+  checkboxes.forEach((cb) => {
     cb.addEventListener('change', () => {
       if (cb.checked) selectedBatchIds.add(cb.dataset.batchCheck);
       else selectedBatchIds.delete(cb.dataset.batchCheck);
-      renderReviewWorkspace(container, sess);
+      updateBatchSelectionUI(false);
     });
   });
 
   document.getElementById('btn-sel-all')?.addEventListener('click', () => {
     selectedBatchIds = new Set(pendingIds);
-    renderReviewWorkspace(container, sess);
+    updateBatchSelectionUI(true);
   });
 
   document.getElementById('btn-sel-high')?.addEventListener('click', () => {
     selectedBatchIds = new Set(cands.filter((c) => c.status === 'pending' && c.confidence === 'high').map((c) => c.id));
-    renderReviewWorkspace(container, sess);
+    updateBatchSelectionUI(true);
   });
 
   document.getElementById('btn-sel-none')?.addEventListener('click', () => {
     selectedBatchIds.clear();
-    renderReviewWorkspace(container, sess);
+    updateBatchSelectionUI(true);
   });
 
   container.querySelectorAll('[data-edit-cand]').forEach((btn) => {
@@ -627,49 +749,53 @@ function wireBatchPaneEvents(container, sess, cands) {
     });
   });
 
-  const runBatchConfirm = async (payload) => {
-    try {
-      const res = await api(`/api/scans/${encodeURIComponent(sess.id)}/confirm-batch`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      toast(t('scan.batchConfirmedToast', { count: res.confirmed_count }));
-      const nextPending = (res.session.candidates || []).filter((c) => c.status === 'pending').map((c) => c.id);
-      selectedBatchIds = new Set(nextPending);
-      renderReviewWorkspace(container, res.session);
-    } catch (err) {
-      toast(err.message, true);
-    }
+  const runBatchConfirm = async (btn, payload) => {
+    await withSubmitLock(btn, async () => {
+      try {
+        const res = await api(`/api/scans/${encodeURIComponent(sess.id)}/confirm-batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(t('scan.batchConfirmedToast', { count: res.confirmed_count }));
+        const nextPending = (res.session.candidates || []).filter((c) => c.status === 'pending').map((c) => c.id);
+        selectedBatchIds = new Set(nextPending);
+        renderReviewWorkspace(container, res.session);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   };
 
-  document.getElementById('btn-confirm-high')?.addEventListener('click', () => {
+  document.getElementById('btn-confirm-high')?.addEventListener('click', (e) => {
     const loc = document.getElementById('batch-loc-select')?.value || '';
-    runBatchConfirm({ min_confidence: 'high', location_id: loc });
+    runBatchConfirm(e.currentTarget, { min_confidence: 'high', location_id: loc });
   });
 
-  document.getElementById('btn-confirm-selected')?.addEventListener('click', () => {
+  confirmSelBtn?.addEventListener('click', (e) => {
     const ids = pendingIds.filter((id) => selectedBatchIds.has(id));
     if (!ids.length) return;
     const loc = document.getElementById('batch-loc-select')?.value || '';
-    runBatchConfirm({ candidate_ids: ids, location_id: loc });
+    runBatchConfirm(e.currentTarget, { candidate_ids: ids, location_id: loc });
   });
 
-  document.getElementById('btn-skip-selected')?.addEventListener('click', async () => {
+  skipSelBtn?.addEventListener('click', (e) => {
     const ids = pendingIds.filter((id) => selectedBatchIds.has(id));
     if (!ids.length) return;
-    try {
-      const updated = await api(`/api/scans/${encodeURIComponent(sess.id)}/skip-batch`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ candidate_ids: ids }),
-      });
-      toast(t('scan.batchSkippedToast', { count: ids.length }));
-      selectedBatchIds = new Set((updated.candidates || []).filter((c) => c.status === 'pending').map((c) => c.id));
-      renderReviewWorkspace(container, updated);
-    } catch (err) {
-      toast(err.message, true);
-    }
+    withSubmitLock(e.currentTarget, async () => {
+      try {
+        const updated = await api(`/api/scans/${encodeURIComponent(sess.id)}/skip-batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ candidate_ids: ids }),
+        });
+        toast(t('scan.batchSkippedToast', { count: ids.length }));
+        selectedBatchIds = new Set((updated.candidates || []).filter((c) => c.status === 'pending').map((c) => c.id));
+        renderReviewWorkspace(container, updated);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   });
 }
 
@@ -834,7 +960,7 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
     }
   };
 
-  document.getElementById('btn-skip-cand')?.addEventListener('click', async () => {
+  document.getElementById('btn-skip-cand')?.addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
     try {
       const updated = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/skip`, {
         method: 'POST',
@@ -843,40 +969,43 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
     } catch (err) {
       toast(err.message, true);
     }
-  });
+  }));
 
-  document.getElementById('cand-confirm-form')?.addEventListener('submit', async (e) => {
+  document.getElementById('cand-confirm-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const yrRaw = fd.get('published_year');
-    const payload = {
-      title: fd.get('title'),
-      series_name: fd.get('series_name'),
-      volume_number: fd.get('volume_number'),
-      item_type: fd.get('item_type'),
-      language: fd.get('language'),
-      authors: fd.get('authors'),
-      illustrators: fd.get('illustrators'),
-      publisher: fd.get('publisher'),
-      isbn13: fd.get('isbn13'),
-      location_id: fd.get('location_id'),
-      label_ids: fd.getAll('label_ids'),
-      summary: fd.get('summary'),
-      cover_source_url: fd.get('cover_source_url'),
-      published_year: yrRaw ? Number(yrRaw) : null,
-      reading_status: 'unread',
-    };
-    try {
-      const res = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/confirm`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      toast(t('scan.savedItemToast', { title: res.item.title }));
-      advanceToNextPending(res.session);
-    } catch (err) {
-      toast(err.message, true);
-    }
+    const form = e.currentTarget;
+    withSubmitLock(form, async () => {
+      const fd = new FormData(form);
+      const yrRaw = fd.get('published_year');
+      const payload = {
+        title: fd.get('title'),
+        series_name: fd.get('series_name'),
+        volume_number: fd.get('volume_number'),
+        item_type: fd.get('item_type'),
+        language: fd.get('language'),
+        authors: fd.get('authors'),
+        illustrators: fd.get('illustrators'),
+        publisher: fd.get('publisher'),
+        isbn13: fd.get('isbn13'),
+        location_id: fd.get('location_id'),
+        label_ids: fd.getAll('label_ids'),
+        summary: fd.get('summary'),
+        cover_source_url: fd.get('cover_source_url'),
+        published_year: yrRaw ? Number(yrRaw) : null,
+        reading_status: 'unread',
+      };
+      try {
+        const res = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(t('scan.savedItemToast', { title: res.item.title }));
+        advanceToNextPending(res.session);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   });
 
   keyHandler = (e) => {
@@ -902,7 +1031,7 @@ function renderMatchCards(box, matches) {
   box.innerHTML = matches.map((m, idx) => {
     const safeCover = safeHttpUrl(m.cover_url);
     return `
-    <button type="button" class="match-card" data-match-idx="${idx}">
+    <button type="button" class="match-card" data-match-idx="${idx}" aria-pressed="false">
       ${safeCover ? `<img src="${esc(safeCover)}" alt="">` : `<div style="width:48px;height:70px;background:var(--surface-alt);border-radius:4px;flex-shrink:0;"></div>`}
       <div class="match-card-info">
         <strong>${esc(m.title)}</strong>
@@ -915,8 +1044,12 @@ function renderMatchCards(box, matches) {
 
   box.querySelectorAll('.match-card').forEach((card) => {
     card.addEventListener('click', () => {
-      box.querySelectorAll('.match-card').forEach((c) => c.classList.remove('selected'));
+      box.querySelectorAll('.match-card').forEach((c) => {
+        c.classList.remove('selected');
+        c.setAttribute('aria-pressed', 'false');
+      });
       card.classList.add('selected');
+      card.setAttribute('aria-pressed', 'true');
       const m = matches[Number(card.dataset.matchIdx)];
       const form = document.getElementById('cand-confirm-form');
       if (!form) return;
@@ -928,7 +1061,6 @@ function renderMatchCards(box, matches) {
       if (m.summary) form.summary.value = m.summary;
       if (m.cover_url) form.cover_source_url.value = m.cover_url;
       if (m.published_year) form.published_year.value = String(m.published_year);
-      selectedCoverUrl = m.cover_url || '';
       toast(t('scan.appliedMatchToast'));
     });
   });

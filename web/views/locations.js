@@ -1,7 +1,34 @@
-import { api, esc, state, toast } from '../app.js';
+import { api, esc, state, toast, refreshRefs, confirmDialog, withSubmitLock } from '../app.js';
 import { t } from '../i18n.js';
 
-export async function renderLocations(container) {
+let editingLocId = '';
+let editingLblId = '';
+
+function getDescendantLocationIds(rootId) {
+  const blocked = new Set([rootId]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const loc of state.locations) {
+      if (loc.parent_id && blocked.has(loc.parent_id) && !blocked.has(loc.id)) {
+        blocked.add(loc.id);
+        added = true;
+      }
+    }
+  }
+  return blocked;
+}
+
+export async function renderLocations(container, signal) {
+  if (signal?.aborted) return;
+
+  if (editingLocId && !state.locations.some((l) => l.id === editingLocId)) {
+    editingLocId = '';
+  }
+  if (editingLblId && !state.labels.some((lb) => lb.id === editingLblId)) {
+    editingLblId = '';
+  }
+
   container.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:1rem;align-items:start;">
       <section class="panel">
@@ -31,18 +58,53 @@ export async function renderLocations(container) {
             <thead><tr><th>${esc(t('locations.thPath'))}</th><th>${esc(t('locations.thItems'))}</th><th></th></tr></thead>
             <tbody>
               ${state.locations.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLocs'))}</td></tr>` : ''}
-              ${state.locations.map((l) => `
-                <tr>
-                  <td>
-                    <strong>${esc(l.path)}</strong>
-                    ${l.description ? `<div class="muted" style="font-size:0.76rem;">${esc(l.description)}</div>` : ''}
-                  </td>
-                  <td>${l.total_count}</td>
-                  <td style="text-align:right;">
-                    <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}">${esc(t('locations.deleteBtn'))}</button>
-                  </td>
-                </tr>
-              `).join('')}
+              ${state.locations.map((l) => {
+                if (editingLocId === l.id) {
+                  const disallowedParents = getDescendantLocationIds(l.id);
+                  return `
+                    <tr class="inline-edit-row">
+                      <td colspan="3">
+                        <form class="form-grid inline-edit-form" data-save-loc-form="${esc(l.id)}">
+                          <label class="field">${esc(t('locations.fieldName'))}
+                            <input type="text" name="name" value="${esc(l.name)}" required>
+                          </label>
+                          <label class="field">${esc(t('locations.fieldParent'))}
+                            <select name="parent_id">
+                              <option value="">${esc(t('locations.topLevel'))}</option>
+                              ${state.locations
+                                .filter((p) => !disallowedParents.has(p.id))
+                                .map((p) => `<option value="${esc(p.id)}" ${l.parent_id === p.id ? 'selected' : ''}>${esc(p.path)}</option>`)
+                                .join('')}
+                            </select>
+                          </label>
+                          <label class="field full">${esc(t('locations.fieldDesc'))}
+                            <input type="text" name="description" value="${esc(l.description || '')}">
+                          </label>
+                          <div class="full row-actions" style="justify-content:flex-end;">
+                            <button type="button" class="btn btn-sm" data-cancel-edit-loc>${esc(t('locations.cancelBtn'))}</button>
+                            <button type="submit" class="btn btn-sm btn-primary">${esc(t('locations.saveBtn'))}</button>
+                          </div>
+                        </form>
+                      </td>
+                    </tr>
+                  `;
+                }
+                return `
+                  <tr>
+                    <td>
+                      <strong>${esc(l.path)}</strong>
+                      ${l.description ? `<div class="muted" style="font-size:0.76rem;">${esc(l.description)}</div>` : ''}
+                    </td>
+                    <td>${l.total_count}</td>
+                    <td style="text-align:right;white-space:nowrap;">
+                      <div class="row-actions" style="justify-content:flex-end;">
+                        <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}">${esc(t('locations.editBtn'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}">${esc(t('locations.deleteBtn'))}</button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -69,15 +131,40 @@ export async function renderLocations(container) {
             <thead><tr><th>${esc(t('locations.thLabel'))}</th><th>${esc(t('locations.thItems'))}</th><th></th></tr></thead>
             <tbody>
               ${state.labels.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLabels'))}</td></tr>` : ''}
-              ${state.labels.map((lb) => `
-                <tr>
-                  <td><span class="label-dot" style="background:${esc(lb.color)};"></span><strong>${esc(lb.name)}</strong></td>
-                  <td>${lb.item_count}</td>
-                  <td style="text-align:right;">
-                    <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}">${esc(t('locations.deleteBtn'))}</button>
-                  </td>
-                </tr>
-              `).join('')}
+              ${state.labels.map((lb) => {
+                if (editingLblId === lb.id) {
+                  return `
+                    <tr class="inline-edit-row">
+                      <td colspan="3">
+                        <form class="form-grid inline-edit-form" data-save-lbl-form="${esc(lb.id)}">
+                          <label class="field">${esc(t('locations.fieldLabelName'))}
+                            <input type="text" name="name" value="${esc(lb.name)}" required>
+                          </label>
+                          <label class="field">${esc(t('locations.fieldColor'))}
+                            <input type="color" name="color" value="${esc(lb.color || '#b45309')}" style="height:36px;padding:2px;">
+                          </label>
+                          <div class="full row-actions" style="justify-content:flex-end;">
+                            <button type="button" class="btn btn-sm" data-cancel-edit-lbl>${esc(t('locations.cancelBtn'))}</button>
+                            <button type="submit" class="btn btn-sm btn-primary">${esc(t('locations.saveBtn'))}</button>
+                          </div>
+                        </form>
+                      </td>
+                    </tr>
+                  `;
+                }
+                return `
+                  <tr>
+                    <td><span class="label-dot" style="background:${esc(lb.color)};"></span><strong>${esc(lb.name)}</strong></td>
+                    <td>${lb.item_count}</td>
+                    <td style="text-align:right;white-space:nowrap;">
+                      <div class="row-actions" style="justify-content:flex-end;">
+                        <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}">${esc(t('locations.editBtn'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}">${esc(t('locations.deleteBtn'))}</button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -85,63 +172,168 @@ export async function renderLocations(container) {
     </div>
   `;
 
-  document.getElementById('loc-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      await api('/api/locations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: fd.get('name'),
-          parent_id: fd.get('parent_id'),
-          description: fd.get('description'),
-        }),
-      });
-      toast(t('locations.addedLocToast'));
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
+  const reloadView = async () => {
+    await refreshRefs({ signal });
+    await renderLocations(container, signal);
+  };
 
-  document.getElementById('lbl-form').addEventListener('submit', async (e) => {
+  document.getElementById('loc-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      await api('/api/labels', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: fd.get('name'), color: fd.get('color') }),
-      });
-      toast(t('locations.addedLabelToast'));
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  container.querySelectorAll('[data-del-loc]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    const form = e.currentTarget;
+    withSubmitLock(form, async () => {
+      const fd = new FormData(form);
       try {
-        await api('/api/locations/' + encodeURIComponent(btn.dataset.delLoc), { method: 'DELETE' });
-        toast(t('locations.deletedLocToast'));
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        await api('/api/locations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: fd.get('name'),
+            parent_id: fd.get('parent_id'),
+            description: fd.get('description'),
+          }),
+        });
+        toast(t('locations.addedLocToast'));
+        await reloadView();
       } catch (err) {
         toast(err.message, true);
       }
     });
   });
 
-  container.querySelectorAll('[data-del-lbl]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+  document.getElementById('lbl-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    withSubmitLock(form, async () => {
+      const fd = new FormData(form);
       try {
-        await api('/api/labels/' + encodeURIComponent(btn.dataset.delLbl), { method: 'DELETE' });
-        toast(t('locations.deletedLabelToast'));
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        await api('/api/labels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: fd.get('name'), color: fd.get('color') }),
+        });
+        toast(t('locations.addedLabelToast'));
+        await reloadView();
       } catch (err) {
         toast(err.message, true);
       }
+    });
+  });
+
+  container.querySelectorAll('[data-edit-loc]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingLocId = btn.dataset.editLoc;
+      renderLocations(container, signal);
+      container.querySelector(`[data-save-loc-form="${CSS.escape(editingLocId)}"] input[name="name"]`)?.focus();
+    });
+  });
+
+  container.querySelectorAll('[data-cancel-edit-loc]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingLocId = '';
+      renderLocations(container, signal);
+    });
+  });
+
+  container.querySelectorAll('[data-save-loc-form]').forEach((form) => {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      withSubmitLock(form, async () => {
+        const id = form.dataset.saveLocForm;
+        const fd = new FormData(form);
+        try {
+          await api('/api/locations/' + encodeURIComponent(id), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: fd.get('name'),
+              parent_id: fd.get('parent_id'),
+              description: fd.get('description'),
+            }),
+          });
+          editingLocId = '';
+          toast(t('locations.updatedLocToast'));
+          await reloadView();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  });
+
+  container.querySelectorAll('[data-edit-lbl]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingLblId = btn.dataset.editLbl;
+      renderLocations(container, signal);
+      container.querySelector(`[data-save-lbl-form="${CSS.escape(editingLblId)}"] input[name="name"]`)?.focus();
+    });
+  });
+
+  container.querySelectorAll('[data-cancel-edit-lbl]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingLblId = '';
+      renderLocations(container, signal);
+    });
+  });
+
+  container.querySelectorAll('[data-save-lbl-form]').forEach((form) => {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      withSubmitLock(form, async () => {
+        const id = form.dataset.saveLblForm;
+        const fd = new FormData(form);
+        try {
+          await api('/api/labels/' + encodeURIComponent(id), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: fd.get('name'), color: fd.get('color') }),
+          });
+          editingLblId = '';
+          toast(t('locations.updatedLabelToast'));
+          await reloadView();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  });
+
+  container.querySelectorAll('[data-del-loc]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: t('locations.confirmDeleteLocTitle'),
+        message: t('locations.confirmDeleteLocBody', { name: btn.dataset.delLocName || '' }),
+        confirmLabel: t('locations.deleteBtn'),
+      });
+      if (!ok) return;
+      await withSubmitLock(btn, async () => {
+        try {
+          await api('/api/locations/' + encodeURIComponent(btn.dataset.delLoc), { method: 'DELETE' });
+          toast(t('locations.deletedLocToast'));
+          await reloadView();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  });
+
+  container.querySelectorAll('[data-del-lbl]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: t('locations.confirmDeleteLblTitle'),
+        message: t('locations.confirmDeleteLblBody', { name: btn.dataset.delLblName || '' }),
+        confirmLabel: t('locations.deleteBtn'),
+      });
+      if (!ok) return;
+      await withSubmitLock(btn, async () => {
+        try {
+          await api('/api/labels/' + encodeURIComponent(btn.dataset.delLbl), { method: 'DELETE' });
+          toast(t('locations.deletedLabelToast'));
+          await reloadView();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
     });
   });
 }

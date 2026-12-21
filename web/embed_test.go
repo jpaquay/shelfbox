@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"io/fs"
 	"path"
 	"regexp"
@@ -9,13 +10,15 @@ import (
 	"testing"
 )
 
-var relAssetRe = regexp.MustCompile(`(?:from\s+['"]|src=['"]|href=['"])(\./[^'"?#]+?\.(?:js|css|svg))['"]`)
+var relAssetRe = regexp.MustCompile(`(?:from\s+['"]|src=['"]|href=['"])(\./[^'"?#]+?\.(?:js|css|svg|webmanifest))['"]`)
 
 func TestEmbeddedWebAssetsComplete(t *testing.T) {
 	required := []string{
 		"index.html",
 		"styles.css",
 		"favicon.svg",
+		"manifest.webmanifest",
+		"sw.js",
 		"app.js",
 		"auth.js",
 		"byok_wizard.js",
@@ -24,7 +27,10 @@ func TestEmbeddedWebAssetsComplete(t *testing.T) {
 		"locales/en.js",
 		"locales/fr.js",
 		"views/collection.js",
+		"views/item_detail.js",
+		"views/locations.js",
 		"views/scan.js",
+		"views/series.js",
 		"views/settings.js",
 	}
 	for _, name := range required {
@@ -164,5 +170,114 @@ func TestWebI18nCatalogsComplete(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk JS assets: %v", err)
+	}
+}
+
+func TestPWAManifestAndServiceWorker(t *testing.T) {
+	manifestBytes, err := fs.ReadFile(Assets, "manifest.webmanifest")
+	if err != nil {
+		t.Fatalf("read manifest.webmanifest: %v", err)
+	}
+	var manifest struct {
+		Name      string `json:"name"`
+		ShortName string `json:"short_name"`
+		StartURL  string `json:"start_url"`
+		Display   string `json:"display"`
+		Icons     []struct {
+			Src string `json:"src"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("invalid manifest.webmanifest JSON: %v", err)
+	}
+	if manifest.Name == "" || manifest.ShortName == "" || manifest.StartURL == "" || manifest.Display == "" {
+		t.Fatalf("manifest missing required PWA fields: %+v", manifest)
+	}
+	if len(manifest.Icons) == 0 {
+		t.Fatalf("manifest must declare at least one icon")
+	}
+	for _, ic := range manifest.Icons {
+		target := path.Clean(strings.TrimPrefix(ic.Src, "./"))
+		if _, err := fs.Stat(Assets, target); err != nil {
+			t.Errorf("manifest icon %q missing from web.Assets: %v", ic.Src, err)
+		}
+	}
+
+	swBytes, err := fs.ReadFile(Assets, "sw.js")
+	if err != nil {
+		t.Fatalf("read sw.js: %v", err)
+	}
+	sw := string(swBytes)
+	if !strings.Contains(sw, "request.method !== 'GET'") {
+		t.Errorf("sw.js must ignore non-GET requests for read-only offline mode")
+	}
+	if !strings.Contains(sw, "CLEAR_USER_CACHE") {
+		t.Errorf("sw.js must handle CLEAR_USER_CACHE on sign-out")
+	}
+	for _, sensitive := range []string{"/api/auth", "/api/settings", "/api/export", "/api/backup"} {
+		if strings.Contains(sw, sensitive) {
+			t.Errorf("sw.js must not reference sensitive endpoint %q in cache allowlist", sensitive)
+		}
+	}
+}
+
+func TestFrontendUXAndA11yInvariants(t *testing.T) {
+	readAsset := func(p string) string {
+		t.Helper()
+		b, err := fs.ReadFile(Assets, p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		return string(b)
+	}
+
+	itemDetail := readAsset("views/item_detail.js")
+	if !strings.Contains(itemDetail, "coverImgUrl(it)") {
+		t.Errorf("views/item_detail.js must use coverImgUrl(it) for ETag caching")
+	}
+	if strings.Contains(itemDetail, "Date.now()") {
+		t.Errorf("views/item_detail.js must not cache-bust cover URLs with Date.now()")
+	}
+	if !strings.Contains(itemDetail, "handleAIError") {
+		t.Errorf("views/item_detail.js must wire handleAIError on /api/quick-identify")
+	}
+
+	byok := readAsset("byok_wizard.js")
+	if !strings.Contains(byok, "/^AIza[A-Za-z0-9_-]{26,60}$/") {
+		t.Errorf("byok_wizard.js API key regex must align with server vault (^AIza[A-Za-z0-9_-]{26,60}$)")
+	}
+
+	scan := readAsset("views/scan.js")
+	if strings.Contains(scan, "prompt(") {
+		t.Errorf("views/scan.js must not use window.prompt()")
+	}
+	if strings.Count(scan, "model.includes('helium')") != 1 {
+		t.Errorf("views/scan.js must have exactly one helium branch in formatModelShort, got %d", strings.Count(scan, "model.includes('helium')"))
+	}
+	if strings.Contains(scan, "selectedCoverUrl") {
+		t.Errorf("views/scan.js should not contain dead selectedCoverUrl variable")
+	}
+	if !strings.Contains(scan, `role="button"`) || !strings.Contains(scan, "missed-spine-modal") {
+		t.Errorf("views/scan.js must include SVG role=button and inline missed-spine modal")
+	}
+
+	locs := readAsset("views/locations.js")
+	if !strings.Contains(locs, "method: 'PUT'") || !strings.Contains(locs, "data-edit-loc") || !strings.Contains(locs, "data-edit-lbl") {
+		t.Errorf("views/locations.js must support inline editing for locations and labels via PUT")
+	}
+
+	series := readAsset("views/series.js")
+	if !strings.Contains(series, "volMoreLabel") || !strings.Contains(series, "MAX_VOLUME_PILLS") {
+		t.Errorf("views/series.js must show a truncation indicator when volume pills exceed 80")
+	}
+
+	appJS := readAsset("app.js")
+	if !strings.Contains(appJS, "new AbortController()") || !strings.Contains(appJS, "confirmDialog") {
+		t.Errorf("app.js must provide AbortController route cancellation and confirmDialog")
+	}
+
+	styles := readAsset("styles.css")
+	if !strings.Contains(styles, "@media (forced-colors: active)") {
+		t.Errorf("styles.css must include @media (forced-colors: active) accessibility rules")
 	}
 }
