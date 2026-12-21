@@ -400,7 +400,7 @@ func computeRetryDelay(err error, attempt int, baseDelay time.Duration) time.Dur
 		delay = maxTileRetryDelay
 	}
 	// Deterministic small jitter based on attempt + current nanosecond low bits without math/rand lock contention.
-	jitter := time.Duration(time.Now().UnixNano()%int64(max(1, int(baseDelay/4))))
+	jitter := time.Duration(time.Now().UnixNano() % int64(max(1, int(baseDelay/4))))
 	if delay+jitter > maxTileRetryDelay {
 		return maxTileRetryDelay
 	}

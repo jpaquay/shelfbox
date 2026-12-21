@@ -33,15 +33,15 @@ type olSearchResponse struct {
 }
 
 type olEdition struct {
-	Title         string `json:"title"`
-	Subtitle      string `json:"subtitle"`
+	Title         string   `json:"title"`
+	Subtitle      string   `json:"subtitle"`
 	Publishers    []string `json:"publishers"`
-	PublishDate   string `json:"publish_date"`
-	NumberOfPages int    `json:"number_of_pages"`
-	Covers        []int  `json:"covers"`
+	PublishDate   string   `json:"publish_date"`
+	NumberOfPages int      `json:"number_of_pages"`
+	Covers        []int    `json:"covers"`
 	ISBN10        []string `json:"isbn_10"`
 	ISBN13        []string `json:"isbn_13"`
-	Description   any    `json:"description"`
+	Description   any      `json:"description"`
 	Works         []struct {
 		Key string `json:"key"`
 	} `json:"works"`

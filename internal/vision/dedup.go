@@ -6,12 +6,12 @@ import (
 )
 
 var (
-	nonAlnumRe     = regexp.MustCompile(`[^a-z0-9]+`)
-	volPrefixRe    = regexp.MustCompile(`\b(?:tome|vol|volume|t|n|no|num|numero|episode|cycle)\b`)
-	compactHSRe    = regexp.MustCompile(`\bhs(\d+)\b`)
-	compactQualRe  = regexp.MustCompile(`(\d+)(bis|ter|quater)\b`)
-	digitsRe       = regexp.MustCompile(`\d+`)
-	romanToNum = map[string]string{
+	nonAlnumRe    = regexp.MustCompile(`[^a-z0-9]+`)
+	volPrefixRe   = regexp.MustCompile(`\b(?:tome|vol|volume|t|n|no|num|numero|episode|cycle)\b`)
+	compactHSRe   = regexp.MustCompile(`\bhs(\d+)\b`)
+	compactQualRe = regexp.MustCompile(`(\d+)(bis|ter|quater)\b`)
+	digitsRe      = regexp.MustCompile(`\d+`)
+	romanToNum    = map[string]string{
 		"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5",
 		"vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10",
 		"xi": "11", "xii": "12", "xiii": "13", "xiv": "14", "xv": "15",
