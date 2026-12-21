@@ -6,10 +6,12 @@ import (
 )
 
 var (
-	nonAlnumRe = regexp.MustCompile(`[^a-z0-9]+`)
-	volPrefixRe = regexp.MustCompile(`\b(?:tome|vol|volume|t|n|no|num|numero|episode|cycle)\b`)
-	digitsRe   = regexp.MustCompile(`\d+`)
-	romanToNum = map[string]string{
+	nonAlnumRe    = regexp.MustCompile(`[^a-z0-9]+`)
+	volPrefixRe   = regexp.MustCompile(`\b(?:tome|vol|volume|t|n|no|num|numero|episode|cycle)\b`)
+	compactHSRe   = regexp.MustCompile(`\bhs(\d+)\b`)
+	compactQualRe = regexp.MustCompile(`(\d+)(bis|ter|quater)\b`)
+	digitsRe      = regexp.MustCompile(`\d+`)
+	romanToNum    = map[string]string{
 		"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5",
 		"vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10",
 		"xi": "11", "xii": "12", "xiii": "13", "xiv": "14", "xv": "15",
@@ -68,39 +70,68 @@ func NormalizeText(s string) string {
 	return strings.TrimSpace(f)
 }
 
-// NormalizeVolume canonicalizes volume designations (e.g. "Tome 04", "IV", "Intégrale 1-2").
+// NormalizeVolume canonicalizes volume designations (e.g. "Tome 04", "IV", "Intégrale 1-2", "1-2", "1 bis", "HS1").
 func NormalizeVolume(v string) string {
 	vn := NormalizeText(v)
 	if vn == "" {
 		return ""
 	}
 	if strings.Contains(vn, "integrale") || hasWord(vn, "int") {
-		nums := digitsRe.FindAllString(vn, -1)
+		nums := extractNormalizedNumbers(vn)
 		if len(nums) == 0 {
 			return "integrale"
 		}
-		for i := range nums {
-			nums[i] = stripLeadingZeros(nums[i])
-		}
 		return "integrale-" + strings.Join(nums, "-")
 	}
-	if hasWord(vn, "hs") || strings.Contains(vn, "hors serie") {
-		nums := digitsRe.FindAllString(vn, -1)
+	if hasWord(vn, "hs") || strings.Contains(vn, "hors serie") || compactHSRe.MatchString(vn) {
+		nums := extractNormalizedNumbers(vn)
 		if len(nums) > 0 {
-			return "hs-" + stripLeadingZeros(nums[0])
+			return "hs-" + strings.Join(nums, "-")
 		}
 		return "hs"
 	}
+	vn = compactQualRe.ReplaceAllString(vn, "$1 $2")
 	vn = strings.TrimSpace(volPrefixRe.ReplaceAllString(vn, " "))
-	for _, tok := range strings.Fields(vn) {
-		if num, ok := romanToNum[tok]; ok {
-			return num
+
+	qual := ""
+	for _, q := range []string{"bis", "ter", "quater"} {
+		if hasWord(vn, q) {
+			qual = q
+			break
 		}
 	}
-	if m := digitsRe.FindString(vn); m != "" {
-		return stripLeadingZeros(m)
+
+	var nums []string
+	for _, tok := range strings.Fields(vn) {
+		if tok == "bis" || tok == "ter" || tok == "quater" {
+			continue
+		}
+		if num, ok := romanToNum[tok]; ok {
+			nums = append(nums, num)
+			continue
+		}
+		if ds := digitsRe.FindAllString(tok, -1); len(ds) > 0 {
+			for _, d := range ds {
+				nums = append(nums, stripLeadingZeros(d))
+			}
+		}
+	}
+	if len(nums) > 0 {
+		res := strings.Join(nums, "-")
+		if qual != "" {
+			res += "-" + qual
+		}
+		return res
 	}
 	return vn
+}
+
+func extractNormalizedNumbers(vn string) []string {
+	nums := digitsRe.FindAllString(vn, -1)
+	for i := range nums {
+		nums[i] = stripLeadingZeros(nums[i])
+	}
+	return nums
 }
 
 func hasWord(text, word string) bool {
@@ -164,12 +195,36 @@ func BookMatchKeys(seriesName, volumeNumber, title, authors, isbn string) []stri
 func significantTokens(normStr string) []string {
 	var out []string
 	for _, tok := range strings.Fields(normStr) {
-		if len(tok) <= 1 || stopWords[tok] {
+		if stopWords[tok] {
+			continue
+		}
+		// Keep single-digit numbers (e.g. "1", "3") so titles like "Blacksad 1" vs "Blacksad 3" never collide.
+		if len(tok) == 1 && (tok[0] < '0' || tok[0] > '9') {
 			continue
 		}
 		out = append(out, tok)
 	}
 	return out
+}
+
+func stripSeriesFromTitle(normTitle, normSeries string) string {
+	if normTitle == "" || normSeries == "" {
+		return normTitle
+	}
+	seriesSet := make(map[string]bool)
+	for _, tok := range significantTokens(normSeries) {
+		seriesSet[tok] = true
+	}
+	if len(seriesSet) == 0 {
+		return normTitle
+	}
+	var kept []string
+	for _, tok := range significantTokens(normTitle) {
+		if !seriesSet[tok] {
+			kept = append(kept, tok)
+		}
+	}
+	return strings.Join(kept, " ")
 }
 
 // SameBookMetadata reports whether two detections likely refer to the same bibliographic work.
@@ -181,19 +236,46 @@ func SameBookMetadata(a, b DetectedBook) bool {
 	va, vb := NormalizeVolume(a.VolumeNumber), NormalizeVolume(b.VolumeNumber)
 	ta, tb := NormalizeText(a.Title), NormalizeText(b.Title)
 
+	// Explicitly different normalized volumes (e.g. "1" vs "2", "1" vs "1-2", "1" vs "1-bis") are never the same book.
+	if va != "" && vb != "" && va != vb {
+		return false
+	}
+
+	sameSeries := false
 	if sa != "" && sb != "" {
-		if sa == sb || tokenOverlapRatio(sa, sb) >= 0.66 {
-			if va != "" && vb != "" {
-				return va == vb
-			}
+		sameSeries = sa == sb || tokenOverlapRatio(sa, sb) >= 0.66
+		if !sameSeries {
+			return false
+		}
+		if va != "" && vb != "" {
+			return va == vb
 		}
 	}
+
 	if ta != "" && tb != "" {
-		if ta == tb && va == vb {
-			return true
+		seriesRef := sa
+		if seriesRef == "" {
+			seriesRef = sb
 		}
-		if (sa == sb || sa == "" || sb == "") && va == vb && tokenOverlapRatio(ta, tb) >= 0.80 {
-			return true
+		sta := stripSeriesFromTitle(ta, seriesRef)
+		stb := stripSeriesFromTitle(tb, seriesRef)
+
+		if va == vb {
+			if ta == tb {
+				return true
+			}
+			if tokenOverlapRatio(ta, tb) >= 0.80 {
+				return true
+			}
+			if sta != "" && stb != "" && (sta == stb || tokenOverlapRatio(sta, stb) >= 0.80) {
+				return true
+			}
+		} else {
+			// One side is missing volume_number: allow match only when the album title itself
+			// is distinctive beyond the series name and matches strongly.
+			if sta != "" && stb != "" && (sta == stb || tokenOverlapRatio(sta, stb) >= 0.80) {
+				return true
+			}
 		}
 	}
 	return false

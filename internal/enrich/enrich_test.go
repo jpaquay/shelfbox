@@ -1,17 +1,28 @@
 package enrich
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
+	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/db"
+	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
 )
 
@@ -270,5 +281,410 @@ func TestSSRFBlocksCGNATNAT64AndInternalHosts(t *testing.T) {
 		if _, err := svc.DownloadAndCacheCover(context.Background(), "item1", badURL); err == nil {
 			t.Fatalf("expected DownloadAndCacheCover(%q) to fail", badURL)
 		}
+	}
+}
+
+func TestGeminiSummaryTargetGroundingGuardrailsAndCountSearchQueries(t *testing.T) {
+	// Default: EnableSearchGrounding is false, MaxOutputTokens defaults to config.DefaultGeminiSummaryMaxOutputTokens (256).
+	fb := &GeminiSummaryFallback{
+		ServerTarget: aiclient.ForVertex("proj-1", "us-central1"),
+	}
+	q := SearchQuery{Title: "Astérix le Gaulois", SeriesName: "Astérix", VolumeNumber: "1", Language: "fr"}
+
+	reqDefault := fb.buildSummaryRequest(q, config.DefaultSummaryModel)
+	if len(reqDefault.Tools) != 0 {
+		t.Fatalf("expected search grounding disabled by default, got %d tools", len(reqDefault.Tools))
+	}
+	if reqDefault.GenerationConfig == nil || reqDefault.GenerationConfig.MaxOutputTokens == nil || *reqDefault.GenerationConfig.MaxOutputTokens != config.DefaultGeminiSummaryMaxOutputTokens {
+		t.Fatalf("expected default max output tokens %d, got %+v", config.DefaultGeminiSummaryMaxOutputTokens, reqDefault.GenerationConfig)
+	}
+	if reqDefault.GenerationConfig.ThinkingLevel == nil || *reqDefault.GenerationConfig.ThinkingLevel != interactions.ThinkingLevelMinimal {
+		t.Fatalf("expected minimal thinking level by default, got %+v", reqDefault.GenerationConfig.ThinkingLevel)
+	}
+
+	// Opt-in search grounding + custom thinking level & max output tokens.
+	fb.EnableSearchGrounding = true
+	fb.SummaryThinkingLevel = "medium"
+	fb.SummaryMaxOutputTokens = 512
+	reqOptIn := fb.buildSummaryRequest(q, config.DefaultSummaryModel)
+	if len(reqOptIn.Tools) != 1 {
+		t.Fatalf("expected 1 GoogleSearch tool when EnableSearchGrounding=true, got %d", len(reqOptIn.Tools))
+	}
+	if *reqOptIn.GenerationConfig.MaxOutputTokens != 512 {
+		t.Fatalf("expected custom max output tokens 512, got %d", *reqOptIn.GenerationConfig.MaxOutputTokens)
+	}
+	if *reqOptIn.GenerationConfig.ThinkingLevel != interactions.ThinkingLevelMedium {
+		t.Fatalf("expected medium thinking level override, got %q", *reqOptIn.GenerationConfig.ThinkingLevel)
+	}
+
+	// Target resolution (Vertex server fallback + BYOK AI Studio override) & client reuse.
+	tgtServer, ok := fb.resolveTarget("")
+	if !ok || !tgtServer.IsVertex() || tgtServer.Project != "proj-1" {
+		t.Fatalf("expected Vertex server target, got %+v ok=%v", tgtServer, ok)
+	}
+	tgtBYOK, ok := fb.resolveTarget("AIzaSyBYOKKey123456789012345678901234")
+	if !ok || !tgtBYOK.IsAIStudio() {
+		t.Fatalf("expected BYOK AI Studio target, got %+v ok=%v", tgtBYOK, ok)
+	}
+	var calls atomic.Int32
+	fb.clientFactory = func(_ context.Context, _ aiclient.Target) (*genai.Client, error) {
+		calls.Add(1)
+		return &genai.Client{}, nil
+	}
+	c1, err := fb.getClient(tgtBYOK)
+	if err != nil {
+		t.Fatalf("getClient 1: %v", err)
+	}
+	c2, err := fb.getClient(tgtBYOK)
+	if err != nil || c1 != c2 || calls.Load() != 1 {
+		t.Fatalf("expected cached client reuse, calls=%d err=%v", calls.Load(), err)
+	}
+
+	// CountSearchQueries tests.
+	if got := CountSearchQueries(nil); got != 0 {
+		t.Fatalf("expected 0 for nil interaction, got %d", got)
+	}
+	gtSearch := interactions.GroundingToolCountTypeGoogleSearch
+	gtMaps := interactions.GroundingToolCountTypeGoogleMaps
+	cnt2 := 2
+	cnt5 := 5
+	interUsageOnly := &interactions.Interaction{
+		Usage: &interactions.Usage{
+			GroundingToolCount: []interactions.GroundingToolCount{
+				{Type: &gtSearch, Count: &cnt2},
+				{Type: &gtMaps, Count: &cnt5},
+			},
+		},
+	}
+	if got := CountSearchQueries(interUsageOnly); got != 2 {
+		t.Fatalf("expected 2 google_search queries from Usage, got %d", got)
+	}
+
+	interStepsOnly := &interactions.Interaction{
+		Steps: []interactions.Step{
+			interactions.NewStep(interactions.GoogleSearchCallStep{
+				ID:        "s1",
+				Arguments: interactions.GoogleSearchCallArguments{Queries: []string{"asterix tome 1", "asterix le gaulois"}},
+			}),
+			interactions.NewStep(interactions.GoogleSearchCallStep{
+				ID: "s2",
+			}),
+		},
+	}
+	if got := CountSearchQueries(interStepsOnly); got != 3 {
+		t.Fatalf("expected 3 queries from Steps (2 explicit + 1 implicit), got %d", got)
+	}
+
+	// Both Usage and Steps present -> must NOT double-count.
+	interBoth := &interactions.Interaction{
+		Usage: interUsageOnly.Usage,
+		Steps: []interactions.Step{
+			interactions.NewStep(interactions.GoogleSearchCallStep{
+				ID:        "s1",
+				Arguments: interactions.GoogleSearchCallArguments{Queries: []string{"q1", "q2"}},
+			}),
+		},
+	}
+	if got := CountSearchQueries(interBoth); got != 2 {
+		t.Fatalf("expected 2 without double-counting, got %d", got)
+	}
+}
+
+func TestCleanSummaryRuneSafeUTF8(t *testing.T) {
+	// Multi-byte French + Japanese characters exceeding 1600 runes.
+	raw := strings.Repeat("Édition spéciale — 漫画 œuvre ", 120)
+	if utf8.RuneCountInString(raw) <= 1600 {
+		t.Fatalf("test fixture too short: %d runes", utf8.RuneCountInString(raw))
+	}
+	got := cleanSummary(raw)
+	if !utf8.ValidString(got) {
+		t.Fatal("cleanSummary produced invalid UTF-8 bytes after truncation")
+	}
+	if rc := utf8.RuneCountInString(got); rc > 1600 {
+		t.Fatalf("expected <= 1600 runes, got %d", rc)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("expected ellipsis suffix, got tail %q", got[len(got)-10:])
+	}
+}
+
+func TestCompressCoverIfLargeBilinearAlphaSafe(t *testing.T) {
+	// 800x1000 PNG with fully transparent background and an opaque red center rectangle.
+	src := image.NewNRGBA(image.Rect(0, 0, 800, 1000))
+	for y := 300; y < 700; y++ {
+		for x := 250; x < 550; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 230, G: 20, B: 20, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, src); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+
+	outBytes, ext, mime := compressCoverIfLarge(pngBuf.Bytes(), ".png", "image/png")
+	if ext != ".jpg" || mime != "image/jpeg" {
+		t.Fatalf("expected resized JPEG output, got ext=%q mime=%q", ext, mime)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(outBytes))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	b := decoded.Bounds()
+	if b.Dx() != 480 || b.Dy() != 600 {
+		t.Fatalf("expected 480x600 resized dimensions, got %dx%d", b.Dx(), b.Dy())
+	}
+	// Transparent corner must be composited onto white, NOT black.
+	cr, cg, cb, _ := decoded.At(5, 5).RGBA()
+	if cr>>8 < 245 || cg>>8 < 245 || cb>>8 < 245 {
+		t.Fatalf("expected white background where PNG was transparent, got RGB(%d,%d,%d)", cr>>8, cg>>8, cb>>8)
+	}
+	// Center must remain red.
+	mr, mg, mb, _ := decoded.At(240, 300).RGBA()
+	if mr>>8 < 200 || mg>>8 > 50 || mb>>8 > 50 {
+		t.Fatalf("expected red center preserved, got RGB(%d,%d,%d)", mr>>8, mg>>8, mb>>8)
+	}
+}
+
+type memoryCatalogCacheStore struct {
+	db.Store
+	cache map[string]db.CatalogCacheEntry
+}
+
+func (m *memoryCatalogCacheStore) GetCatalogCache(_ context.Context, isbn13, lang string) (*db.CatalogCacheEntry, error) {
+	if ent, ok := m.cache[isbn13+"|"+strings.ToLower(strings.TrimSpace(lang))]; ok {
+		cp := ent
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (m *memoryCatalogCacheStore) PutCatalogCache(_ context.Context, entry db.CatalogCacheEntry) error {
+	m.cache[entry.ISBN13+"|"+strings.ToLower(strings.TrimSpace(entry.Language))] = entry
+	return nil
+}
+
+func TestCatalogCacheBlocksPrivateCoverOverwrite(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/books/v1/volumes") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []any{
+					map[string]any{
+						"volumeInfo": map[string]any{
+							"title":       "Astérix le Gaulois",
+							"authors":     []string{"René Goscinny"},
+							"description": "Un petit village résiste encore et toujours à l'envahisseur.",
+							"language":    "fr",
+							"industryIdentifiers": []any{
+								map[string]any{"type": "ISBN_13", "identifier": "9782203001015"},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	baseStore, err := db.Open(context.Background(), filepath.Join(tmp, "cache_guard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer baseStore.Close()
+	st := &memoryCatalogCacheStore{Store: baseStore, cache: make(map[string]db.CatalogCacheEntry)}
+
+	ctx := context.Background()
+	// Pre-seed shared catalog_cache entry with a shared cover.
+	if err := st.PutCatalogCache(ctx, db.CatalogCacheEntry{
+		ISBN13:         "9782203001015",
+		Language:       "fr",
+		CoverPath:      "shared:deadbeef.jpg",
+		CoverSourceURL: "https://example.com/shared.jpg",
+	}); err != nil {
+		t.Fatalf("PutCatalogCache seed: %v", err)
+	}
+
+	// Create item with a private per-item cover file (non-shared) and empty summary.
+	svc := NewService(st, filepath.Join(tmp, "covers"), "", "")
+	svc.GoogleBooks.BaseURL = srv.URL
+	svc.OpenLibrary.BaseURL = srv.URL
+	svc.AppleBooks.BaseURL = srv.URL
+	svc.Wikipedia = &WikipediaClient{BaseURLTemplate: srv.URL + "/%s", HTTPClient: srv.Client()}
+
+	item, err := st.CreateItem(ctx, db.ItemInput{
+		Title:    "Astérix le Gaulois",
+		ISBN13:   "9782203001015",
+		ItemType: "comic",
+		Language: "fr",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	privateName := item.ID + ".jpg"
+	if err := svc.Blobs.Put(ctx, "covers", privateName, bytes.Repeat([]byte("x"), 128), "image/jpeg"); err != nil {
+		t.Fatalf("put private cover: %v", err)
+	}
+	if err := st.SetItemEnrichment(ctx, item.ID, privateName, "", "", "", "9782203001015", "", nil, nil, "pending", ""); err != nil {
+		t.Fatalf("seed private cover on item: %v", err)
+	}
+
+	if err := svc.EnrichItem(ctx, item.ID); err != nil {
+		t.Fatalf("EnrichItem: %v", err)
+	}
+
+	cached, err := st.GetCatalogCache(ctx, "9782203001015", "fr")
+	if err != nil || cached == nil {
+		t.Fatalf("GetCatalogCache: err=%v cached=%v", err, cached)
+	}
+	if cached.CoverPath != "shared:deadbeef.jpg" {
+		t.Fatalf("private cover overwrote shared catalog_cache cover! got %q, want %q", cached.CoverPath, "shared:deadbeef.jpg")
+	}
+	if !strings.Contains(cached.Summary, "petit village") {
+		t.Fatalf("expected catalog_cache summary updated, got %q", cached.Summary)
+	}
+
+	// Brand-new ISBN with only a private cover must NEVER write the private filename into catalog_cache.
+	item2, err := st.CreateItem(ctx, db.ItemInput{
+		Title:    "Astérix le Gaulois",
+		ISBN13:   "9782203001022",
+		ItemType: "comic",
+		Language: "fr",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem 2: %v", err)
+	}
+	priv2 := item2.ID + ".jpg"
+	_ = svc.Blobs.Put(ctx, "covers", priv2, bytes.Repeat([]byte("y"), 128), "image/jpeg")
+	_ = st.SetItemEnrichment(ctx, item2.ID, priv2, "", "", "", "9782203001022", "", nil, nil, "pending", "")
+	if err := svc.EnrichItem(ctx, item2.ID); err != nil {
+		t.Fatalf("EnrichItem 2: %v", err)
+	}
+	cached2, err := st.GetCatalogCache(ctx, "9782203001022", "fr")
+	if err != nil || cached2 == nil {
+		t.Fatalf("GetCatalogCache 2: err=%v cached=%v", err, cached2)
+	}
+	if cached2.CoverPath != "" {
+		t.Fatalf("expected private cover NOT stored in catalog_cache, got %q", cached2.CoverPath)
+	}
+}
+
+func TestRankAndDedupVolumeSubstringCollision(t *testing.T) {
+	// Direct helper checks.
+	shouldMatch := []string{
+		"astérix - tome 1",
+		"astérix t01",
+		"astérix t1 : le gaulois",
+		"astérix #1",
+		"astérix (1)",
+		"astérix vol. 01",
+	}
+	for _, title := range shouldMatch {
+		if !titleMatchesVolume(title, "1") {
+			t.Errorf("expected titleMatchesVolume(%q, \"1\") == true", title)
+		}
+	}
+
+	shouldNotMatch := []string{
+		"astérix - tome 10",
+		"astérix t12",
+		"astérix #14",
+		"astérix 1959",
+		"astérix intégrale 1-2",
+		"astérix tome 1 bis",
+		"astérix 100",
+	}
+	for _, title := range shouldNotMatch {
+		if titleMatchesVolume(title, "1") {
+			t.Errorf("expected titleMatchesVolume(%q, \"1\") == false (substring collision!)", title)
+		}
+	}
+
+	// Ranking check: exact Tome 1 must outrank Tome 10 / T12 / #14 / Intégrale 1-2.
+	q := SearchQuery{
+		Title:        "Astérix",
+		SeriesName:   "Astérix",
+		VolumeNumber: "1",
+		Author:       "René Goscinny",
+		Language:     "fr",
+	}
+	cands := []MetadataCandidate{
+		{Source: "google_books", Title: "Astérix - Tome 10", Authors: "René Goscinny", Language: "fr"},
+		{Source: "google_books", Title: "Astérix T12", Authors: "René Goscinny", Language: "fr"},
+		{Source: "google_books", Title: "Astérix #14", Authors: "René Goscinny", Language: "fr"},
+		{Source: "google_books", Title: "Astérix Intégrale 1-2", Authors: "René Goscinny", Language: "fr"},
+		{Source: "google_books", Title: "Astérix - Tome 1", Authors: "René Goscinny", Language: "fr"},
+	}
+	ranked := rankAndDedup(q, cands)
+	if len(ranked) == 0 || ranked[0].Title != "Astérix - Tome 1" {
+		t.Fatalf("expected Tome 1 ranked first, got %+v", ranked)
+	}
+	if len(ranked) >= 2 && ranked[0].Score <= ranked[1].Score {
+		t.Fatalf("expected Tome 1 score (%d) strictly greater than non-matching volumes (%d)", ranked[0].Score, ranked[1].Score)
+	}
+}
+
+func TestEnqueueDroppedJobsCounter(t *testing.T) {
+	svc := &Service{
+		queue:  make(chan enrichJob, 2),
+		stopCh: make(chan struct{}),
+	}
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		svc.Enqueue(ctx, "item-id")
+	}
+	if got := svc.DroppedJobs(); got != 3 {
+		t.Fatalf("expected 3 dropped jobs when queue cap=2 received 5 items, got %d", got)
+	}
+}
+
+func TestOpenLibraryParallelWorkFetches(t *testing.T) {
+	// Synchronization barrier that ONLY completes if BOTH /works/ requests are in-flight concurrently!
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var bothConcurrent atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"docs": []any{
+					map[string]any{"title": "Book One", "key": "/works/OL1W"},
+					map[string]any{"title": "Book Two", "key": "/works/OL2W"},
+				},
+			})
+		case "/works/OL1W.json", "/works/OL2W.json":
+			arrived <- struct{}{}
+			if len(arrived) == 2 {
+				bothConcurrent.Store(true)
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}
+			select {
+			case <-release:
+			case <-time.After(1500 * time.Millisecond):
+			}
+			desc := "Summary for " + strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/works/"), ".json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"description": desc})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ol := &OpenLibraryClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	cands, err := ol.Search(context.Background(), SearchQuery{Title: "Book"})
+	if err != nil {
+		t.Fatalf("OpenLibrary Search failed: %v", err)
+	}
+	if !bothConcurrent.Load() {
+		t.Fatal("expected OpenLibrary work description fetches to execute concurrently")
+	}
+	if len(cands) != 2 || cands[0].Summary != "Summary for OL1W" || cands[1].Summary != "Summary for OL2W" {
+		t.Fatalf("unexpected candidates/summaries: %+v", cands)
 	}
 }

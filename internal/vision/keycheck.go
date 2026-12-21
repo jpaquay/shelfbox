@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/crypto"
 )
 
@@ -44,7 +45,7 @@ func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) Ke
 	client := &http.Client{Timeout: 10 * time.Second}
 	fp := crypto.Fingerprint(apiKey)
 
-	statusH, bodyH, errH := probeModel(ctx, client, host, apiKey, "gemini-4-helium")
+	statusH, bodyH, errH := probeModel(ctx, client, host, apiKey, config.DefaultVisionModel)
 	if errH != nil {
 		return KeyProbeResult{
 			Valid:       false,
@@ -63,15 +64,25 @@ func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) Ke
 		}
 	}
 
-	statusN, _, errN := probeModel(ctx, client, host, apiKey, "gemini-4-neon")
+	statusN, _, errN := probeModel(ctx, client, host, apiKey, config.DefaultPaidVisionModel)
 	if errN == nil && statusN == http.StatusOK {
 		return KeyProbeResult{
 			Valid:                  true,
 			Code:                   "OK",
 			Tier:                   "paid",
-			RecommendedVisionModel: "gemini-4-neon",
+			RecommendedVisionModel: config.DefaultPaidVisionModel,
 			Fingerprint:            fp,
 			Message:                "Paid tier key verified — Gemini 4 Neon & Gemini Live 1 enabled.",
+		}
+	}
+	// Do not downgrade a valid key to Free tier on transient 5xx or network errors during the Paid probe.
+	if errN != nil || statusN >= http.StatusInternalServerError {
+		return KeyProbeResult{
+			Valid:       true,
+			Code:        "OK",
+			Tier:        "",
+			Fingerprint: fp,
+			Message:     "Key verified on Gemini 4 Helium — paid-tier check temporarily unavailable (preserving existing tier).",
 		}
 	}
 
@@ -79,7 +90,7 @@ func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) Ke
 		Valid:                  true,
 		Code:                   "OK",
 		Tier:                   "free",
-		RecommendedVisionModel: "gemini-4-helium",
+		RecommendedVisionModel: config.DefaultVisionModel,
 		Fingerprint:            fp,
 		Message:                "Free tier key verified — auto-selected Gemini 4 Helium + Gemini Live 1.",
 	}

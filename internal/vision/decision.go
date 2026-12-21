@@ -9,13 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jpaquay/shelfbox/internal/config"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/decisions"
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
 )
 
-const DefaultDecisionModel = "gemini-decision-2"
+const DefaultDecisionModel = config.DefaultDecisionModel
 
 var ErrNoBooksDetected = errors.New("no books or comics detected in image")
 
@@ -49,12 +50,19 @@ type ScanTriage struct {
 	SkippedPass1       bool    `json:"skipped_pass1"`
 	ReaderModel        string  `json:"reader_model"`
 	TileCount          int     `json:"tile_count"`
+	FailedTiles        int     `json:"failed_tiles,omitempty"`
+	TileRetries        int     `json:"tile_retries,omitempty"`
+	PartialFailure     bool    `json:"partial_failure,omitempty"`
 }
 
-// ScanResult pairs detected books with optional Pass 0 Decision telemetry.
+// ScanResult pairs detected books with optional Pass 0 Decision and tiling telemetry.
 type ScanResult struct {
-	Books  []DetectedBook `json:"books"`
-	Triage *ScanTriage    `json:"triage,omitempty"`
+	Books          []DetectedBook `json:"books"`
+	Triage         *ScanTriage    `json:"triage,omitempty"`
+	TileCount      int            `json:"tile_count,omitempty"`
+	FailedTiles    int            `json:"failed_tiles,omitempty"`
+	TileRetries    int            `json:"tile_retries,omitempty"`
+	PartialFailure bool           `json:"partial_failure,omitempty"`
 }
 
 // DetailedAnalyzer is an optional extension of Analyzer that also returns Pass 0 triage telemetry.
@@ -66,23 +74,15 @@ type DetailedAnalyzer interface {
 // TriageImage runs Pass 0 using Gemini Decision 2 (low-res image, zero output tokens)
 // to measure scene framing, density, visual hazards, and coarse shelf boundaries.
 func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*ScanTriage, error) {
-	key := strings.TrimSpace(apiKey)
-	if key == "" {
-		key = g.DefaultAPIKey
-	}
-	if key == "" {
-		return nil, ErrMissingAPIKey
+	target, err := g.resolveTarget(apiKey)
+	if err != nil {
+		return nil, err
 	}
 
 	triageCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	client, err := genai.NewClient(triageCtx, &genai.ClientConfig{
-		APIKey: key,
-		HTTPOptions: genai.HTTPOptions{
-			APIVersion: "v1beta",
-		},
-	})
+	client, err := g.getClient(target, "v1beta")
 	if err != nil {
 		return nil, fmt.Errorf("create genai client for decision triage: %w", err)
 	}
@@ -296,7 +296,7 @@ func parseDecisionResponse(res *decisions.CreateDecisionResponse, latencyMs int6
 func planFromTriage(triage *ScanTriage, _ int, scanMode, requestedModel string) (bands []shelfBand, route string, readerModel string, skipPass1 bool, directSingle bool) {
 	readerModel = strings.TrimSpace(requestedModel)
 	if readerModel == "" {
-		readerModel = "gemini-4-neon"
+		readerModel = config.DefaultVisionModel
 	}
 	if triage == nil {
 		return nil, "layout_fallback", readerModel, false, false
@@ -344,9 +344,9 @@ func planFromTriage(triage *ScanTriage, _ int, scanMode, requestedModel string) 
 			}
 
 			// Wide clear shelves with low density & no glare/tiny-spine hazards route to fast Helium.
-			if (strings.TrimSpace(requestedModel) == "" || readerModel == "gemini-4-neon") &&
+			if (strings.TrimSpace(requestedModel) == "" || readerModel == config.DefaultPaidVisionModel) &&
 				triage.DensityScore < 2.0 && triage.HasNarrowSpines < 0.55 && triage.HasGlare < 0.45 {
-				readerModel = "gemini-4-helium"
+				readerModel = config.DefaultVisionModel
 				return bands, "decision_fast_shelf", readerModel, true, false
 			}
 			return bands, "decision_single_shelf", readerModel, true, false

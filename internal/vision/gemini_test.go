@@ -1,9 +1,25 @@
 package vision
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
+	"github.com/jpaquay/shelfbox/internal/config"
+	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/apierrors"
 	"google.golang.org/genai/interactions/models/interactions"
 )
 
@@ -84,9 +100,9 @@ func TestSanitizeISBN(t *testing.T) {
 	}{
 		{"978-2-205-05491-0", "9782205054910"},
 		{"9782877642576", "9782877642576"},
-		{"9782205054911", ""},             // invalid ISBN-13 check digit
-		{"2-205-05491-0", "2205054910"},   // valid ISBN-10
-		{"2-205-05491-1", ""},             // invalid ISBN-10 check digit
+		{"9782205054911", ""},           // invalid ISBN-13 check digit
+		{"2-205-05491-0", "2205054910"}, // valid ISBN-10
+		{"2-205-05491-1", ""},           // invalid ISBN-10 check digit
 		{"0306406152", "0306406152"},
 		{"043942089X", "043942089X"},
 		{"1234567890123", ""}, // non-978/979 prefix
@@ -330,4 +346,471 @@ func TestEvalHarnessHelpers(t *testing.T) {
 	if summary[1].ID != "shelf_b" || summary[1].MinCount != 36 || summary[1].MaxCount != 50 || summary[1].CountDelta != 14 || summary[1].MeanDurationSec != 9.0 || summary[1].InvalidISBNs != 1 || summary[1].Errors != 1 {
 		t.Fatalf("unexpected summary[1]: %+v", summary[1])
 	}
+}
+
+func TestGeminiAnalyzerTargetAndClientReuse(t *testing.T) {
+	// Default model aligns with config.DefaultVisionModel.
+	a := NewGeminiAnalyzer("", "")
+	if a.DefaultModel != config.DefaultVisionModel {
+		t.Fatalf("expected default model %q, got %q", config.DefaultVisionModel, a.DefaultModel)
+	}
+	if _, err := a.resolveTarget(""); !errors.Is(err, ErrMissingAPIKey) {
+		t.Fatalf("expected ErrMissingAPIKey when unconfigured, got %v", err)
+	}
+
+	// Vertex server target with BYOK AI Studio override.
+	vTarget := aiclient.ForVertex("my-gcp-project", "europe-west4")
+	va := NewGeminiAnalyzerWithTarget(vTarget, "")
+	resolvedServer, err := va.resolveTarget("")
+	if err != nil || !resolvedServer.IsVertex() || resolvedServer.Project != "my-gcp-project" || resolvedServer.Location != "europe-west4" {
+		t.Fatalf("expected Vertex server target, got %+v err=%v", resolvedServer, err)
+	}
+	resolvedBYOK, err := va.resolveTarget("AIzaSyTestKey123456789012345678901234")
+	if err != nil || !resolvedBYOK.IsAIStudio() || resolvedBYOK.APIKey != "AIzaSyTestKey123456789012345678901234" {
+		t.Fatalf("expected BYOK AI Studio target override, got %+v err=%v", resolvedBYOK, err)
+	}
+
+	// Client reuse per (target, apiVersion).
+	var factoryCalls atomic.Int32
+	va.clientFactory = func(_ context.Context, target aiclient.Target, opts ...genai.HTTPOptions) (*genai.Client, error) {
+		factoryCalls.Add(1)
+		return &genai.Client{}, nil
+	}
+	k1 := aiclient.ForAPIKey("AIzaSyKeyOne00000000000000000000000000")
+	k2 := aiclient.ForAPIKey("AIzaSyKeyTwo00000000000000000000000000")
+
+	c1, err := va.getClient(k1, "")
+	if err != nil {
+		t.Fatalf("getClient k1: %v", err)
+	}
+	c2, err := va.getClient(k1, "")
+	if err != nil {
+		t.Fatalf("getClient k1 repeat: %v", err)
+	}
+	if c1 != c2 {
+		t.Fatal("expected cached client pointer to be reused for identical key and API version")
+	}
+	c3, err := va.getClient(k2, "")
+	if err != nil || c3 == c1 {
+		t.Fatalf("expected distinct client for different API key, err=%v", err)
+	}
+	c4, err := va.getClient(k1, "v1beta")
+	if err != nil || c4 == c1 {
+		t.Fatalf("expected distinct client for different API version, err=%v", err)
+	}
+	if got := factoryCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 factory calls (1 cached hit), got %d", got)
+	}
+}
+
+func makeJPEGWithEXIFOrientation(t *testing.T, img image.Image, orient uint16, littleEndian bool) []byte {
+	t.Helper()
+	var rawBuf bytes.Buffer
+	if err := jpeg.Encode(&rawBuf, img, &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	raw := rawBuf.Bytes()
+	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		t.Fatal("invalid jpeg SOI")
+	}
+
+	var bo binary.ByteOrder = binary.BigEndian
+	hdr := []byte{'M', 'M'}
+	if littleEndian {
+		bo = binary.LittleEndian
+		hdr = []byte{'I', 'I'}
+	}
+	tiff := make([]byte, 8+2+12+4)
+	copy(tiff[0:2], hdr)
+	bo.PutUint16(tiff[2:4], 42)
+	bo.PutUint32(tiff[4:8], 8) // IFD0 offset
+	bo.PutUint16(tiff[8:10], 1)
+	bo.PutUint16(tiff[10:12], 0x0112) // Orientation tag
+	bo.PutUint16(tiff[12:14], 3)      // SHORT
+	bo.PutUint32(tiff[14:18], 1)      // count
+	bo.PutUint16(tiff[18:20], orient)
+	bo.PutUint32(tiff[22:26], 0) // next IFD
+
+	payload := append([]byte("Exif\x00\x00"), tiff...)
+	segLen := uint16(len(payload) + 2)
+	var out bytes.Buffer
+	out.Write(raw[:2])
+	out.Write([]byte{0xFF, 0xE1, byte(segLen >> 8), byte(segLen)})
+	out.Write(payload)
+	out.Write(raw[2:])
+	return out.Bytes()
+}
+
+func TestEXIFOrientationAndWebPDecode(t *testing.T) {
+	// 32x16 asymmetric image (large enough to avoid JPEG 4:2:0 8x8 chroma subsampling bleed):
+	// top-left 16x8 quadrant is red, rest is blue.
+	src := image.NewRGBA(image.Rect(0, 0, 32, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 32; x++ {
+			if x < 16 && y < 8 {
+				src.SetRGBA(x, y, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+			} else {
+				src.SetRGBA(x, y, color.RGBA{R: 0, G: 0, B: 255, A: 255})
+			}
+		}
+	}
+
+	for _, le := range []bool{true, false} {
+		jpg6 := makeJPEGWithEXIFOrientation(t, src, 6, le) // Rotate 90 CW: 32x16 -> 16x32, top-left quadrant -> top-right (x=8..15, y=0..15)
+		if got := readJPEGEXIFOrientation(jpg6); got != 6 {
+			t.Fatalf("littleEndian=%v: expected EXIF orientation 6, got %d", le, got)
+		}
+		img, format, oriented, err := decodeAndOrientImage(jpg6)
+		if err != nil || format != "jpeg" || !oriented {
+			t.Fatalf("decodeAndOrientImage(6) failed: format=%q oriented=%v err=%v", format, oriented, err)
+		}
+		if img.Bounds().Dx() != 16 || img.Bounds().Dy() != 32 {
+			t.Fatalf("expected rotated 16x32 bounds, got %v", img.Bounds())
+		}
+		r, _, b, _ := img.At(12, 4).RGBA()
+		if r>>8 < 200 || b>>8 > 50 {
+			t.Fatalf("expected red quadrant rotated to (12,4), got r=%d b=%d", r>>8, b>>8)
+		}
+	}
+
+	// Orientation 8 (Rotate 270 CW / 90 CCW): 32x16 -> 16x32, top-left quadrant -> bottom-left (x=0..7, y=16..31)
+	jpg8 := makeJPEGWithEXIFOrientation(t, src, 8, true)
+	img8, _, oriented8, err := decodeAndOrientImage(jpg8)
+	if err != nil || !oriented8 || img8.Bounds().Dx() != 16 || img8.Bounds().Dy() != 32 {
+		t.Fatalf("orientation 8 failed: bounds=%v oriented=%v err=%v", img8.Bounds(), oriented8, err)
+	}
+	r8, _, b8, _ := img8.At(4, 24).RGBA()
+	if r8>>8 < 200 || b8>>8 > 50 {
+		t.Fatalf("expected red quadrant rotated to (4,24), got r=%d b=%d", r8>>8, b8>>8)
+	}
+
+	// Malformed EXIF safely falls back to orientation 1.
+	if got := readJPEGEXIFOrientation([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x08, 'E', 'x', 'i', 'f'}); got != 1 {
+		t.Fatalf("expected malformed EXIF to return 1, got %d", got)
+	}
+
+	// Valid 1x1 lossless WebP decoded via golang.org/x/image/webp.
+	webpB64 := "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+	webpBytes, err := base64.StdEncoding.DecodeString(webpB64)
+	if err != nil {
+		t.Fatalf("decode webp fixture: %v", err)
+	}
+	wImg, wFmt, wOrient, wErr := decodeAndOrientImage(webpBytes)
+	if wErr != nil || wFmt != "webp" || wOrient || wImg.Bounds().Dx() != 1 || wImg.Bounds().Dy() != 1 {
+		t.Fatalf("expected 1x1 webp decode, got fmt=%q orient=%v bounds=%v err=%v", wFmt, wOrient, wImg.Bounds(), wErr)
+	}
+}
+
+func TestTileRetryBackoffTimeoutAndPartialFailureTelemetry(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 1000, 400))
+	tiles := []tilePlan{
+		{Index: 0, Box2D: [4]int{0, 0, 1000, 600}, CutRight: true},
+		{Index: 1, Box2D: [4]int{0, 400, 1000, 1000}, CutLeft: true},
+	}
+
+	var tile0Calls atomic.Int32
+	var tile1Calls atomic.Int32
+
+	analyzer := NewGeminiAnalyzer("AIzaSyTestKey123456789012345678901234", config.DefaultVisionModel)
+	analyzer.TileTimeout = 40 * time.Millisecond
+	analyzer.TileMaxRetries = 2
+	analyzer.TileRetryBaseDelay = 5 * time.Millisecond
+
+	// Distinguish tile 0 vs tile 1 using unique pixel color in each half of img.
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 400; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 250, G: 10, B: 10, A: 255})
+		}
+		for x := 600; x < 1000; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 10, G: 10, B: 250, A: 255})
+		}
+	}
+
+	analyzer.runTileFunc = func(ctx context.Context, _ string, cropBytes []byte, _, _ string) (string, error) {
+		decoded, err := jpeg.Decode(bytes.NewReader(cropBytes))
+		if err != nil {
+			return "", err
+		}
+		r, _, b, _ := decoded.At(5, 5).RGBA()
+		isTile0 := r > b
+		if isTile0 {
+			n := tile0Calls.Add(1)
+			if n == 1 {
+				return "", &apierrors.APIError{StatusCode: http.StatusTooManyRequests, Message: "rate limited"}
+			}
+			if n == 2 {
+				return "", &apierrors.APIError{StatusCode: http.StatusServiceUnavailable, Message: "unavailable"}
+			}
+			return `{"items":[{"box_2d":[50,100,950,220],"title":"Astérix le Gaulois","series_name":"Astérix","volume_number":"1","item_type":"comic","confidence":"high"}]}`, nil
+		}
+		// Tile 1 simulates hanging past per-tile timeout on every attempt.
+		tile1Calls.Add(1)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+
+	triage := &ScanTriage{Route: "decision_single_shelf"}
+	res, err := analyzer.runTiledAnalysis(context.Background(), img, tiles, triage, nil, "image/jpeg", "", config.DefaultVisionModel, ScanModeFullShelf)
+	if err != nil {
+		t.Fatalf("expected partial success instead of fatal error, got: %v", err)
+	}
+	if len(res.Books) != 1 || res.Books[0].Title != "Astérix le Gaulois" {
+		t.Fatalf("expected 1 book from retried tile 0, got %+v", res.Books)
+	}
+	if tile0Calls.Load() != 3 {
+		t.Fatalf("expected tile 0 to retry 429 and 503 then succeed on attempt 3, got %d calls", tile0Calls.Load())
+	}
+	if tile1Calls.Load() != 3 {
+		t.Fatalf("expected tile 1 to exhaust 3 attempts (initial + 2 retries), got %d calls", tile1Calls.Load())
+	}
+	if res.TileCount != 2 || res.FailedTiles != 1 || !res.PartialFailure || res.TileRetries != 4 {
+		t.Fatalf("unexpected ScanResult telemetry: tileCount=%d failed=%d partial=%v retries=%d",
+			res.TileCount, res.FailedTiles, res.PartialFailure, res.TileRetries)
+	}
+	if triage.FailedTiles != 1 || !triage.PartialFailure || triage.TileRetries != 4 {
+		t.Fatalf("unexpected ScanTriage telemetry: %+v", triage)
+	}
+
+	// Non-retryable 400 error should NOT be retried.
+	var nonRetryCalls atomic.Int32
+	analyzer.runTileFunc = func(_ context.Context, _ string, _ []byte, _, _ string) (string, error) {
+		nonRetryCalls.Add(1)
+		return "", &apierrors.APIError{StatusCode: http.StatusBadRequest, Message: "bad request"}
+	}
+	_, retries, err := analyzer.executeTileWithRetry(context.Background(), "p", []byte("x"), "", config.DefaultVisionModel)
+	if err == nil || retries != 0 || nonRetryCalls.Load() != 1 {
+		t.Fatalf("expected 400 to fail immediately without retry: calls=%d retries=%d err=%v", nonRetryCalls.Load(), retries, err)
+	}
+}
+
+func TestMergeTileDetectionsFullClusterCheck(t *testing.T) {
+	t0 := tilePlan{Index: 0, Box2D: [4]int{0, 0, 1000, 600}, CutRight: true}
+	t1 := tilePlan{Index: 1, Box2D: [4]int{0, 350, 1000, 800}, CutLeft: true, CutRight: true}
+	t2 := tilePlan{Index: 2, Box2D: [4]int{0, 550, 1000, 1000}, CutLeft: true}
+
+	// Case 1: Tile 0 sees Copy 1; Tile 1 sees Copy 1 (joins cluster [T0, T1]) AND adjacent physical Copy 2.
+	// Full-cluster check must see Tile 1 is ALREADY in cluster [T0, T1] and keep Copy 2 separate!
+	detsSameTile := []tileDetection{
+		{Book: DetectedBook{Title: "Tintin au Tibet", SeriesName: "Tintin", VolumeNumber: "20", Box2D: [4]int{100, 400, 900, 440}, Confidence: "high"}, Tile: t0, InteriorMin: 200},
+		{Book: DetectedBook{Title: "Tintin au Tibet", SeriesName: "Tintin", VolumeNumber: "20", Box2D: [4]int{100, 402, 900, 442}, Confidence: "high"}, Tile: t1, InteriorMin: 150},
+		{Book: DetectedBook{Title: "Tintin au Tibet", SeriesName: "Tintin", VolumeNumber: "20", Box2D: [4]int{100, 444, 900, 484}, Confidence: "high"}, Tile: t1, InteriorMin: 190},
+	}
+	mergedSame := mergeTileDetections(detsSameTile)
+	if len(mergedSame) != 2 {
+		t.Fatalf("expected 2 physical copies preserved via full-cluster same-tile check, got %d: %+v", len(mergedSame), mergedSame)
+	}
+
+	// Case 2: Transitive 3-tile overlap where Tile 2 matches Tile 1's box even though it drifted from Tile 0.
+	detsThreeTile := []tileDetection{
+		{Book: DetectedBook{Title: "Thorgal", Box2D: [4]int{100, 560, 900, 600}, Confidence: "medium"}, Tile: t0, InteriorMin: 100},
+		{Book: DetectedBook{Title: "Thorgal - La Magicienne", Box2D: [4]int{100, 575, 900, 615}, Confidence: "high"}, Tile: t1, InteriorMin: 200},
+		{Book: DetectedBook{Title: "Thorgal - La Magicienne trahie", Box2D: [4]int{100, 590, 900, 630}, Confidence: "high"}, Tile: t2, InteriorMin: 180},
+	}
+	mergedThree := mergeTileDetections(detsThreeTile)
+	if len(mergedThree) != 1 {
+		t.Fatalf("expected 3-tile transitive overlap to collapse into 1 book, got %d: %+v", len(mergedThree), mergedThree)
+	}
+}
+
+func TestPlaceholderTitleFalseNegativesAndRealTitles(t *testing.T) {
+	placeholders := []string{
+		"White spine",
+		"Thin blue spine",
+		"Red book spine",
+		"Dos blanc",
+		"Tranche rouge",
+		"Livre inconnu",
+		"BD inconnue",
+		"Sans titre",
+		"Non identifié",
+		"Titre illisible",
+		"Partially obscured comic",
+		"No title",
+		"Blank cover",
+		"Cut off spine",
+		"Title not readable",
+		"Unknown",
+		"[illegible]",
+		"Album BD",
+		"Untitled",
+		"???",
+	}
+	for _, title := range placeholders {
+		if !isPlaceholderTitle(DetectedBook{Title: title}) {
+			t.Errorf("expected %q to be rejected as placeholder", title)
+		}
+	}
+
+	realTitles := []string{
+		"The Red Book",
+		"The Black Book",
+		"The Devil's Spine",
+		"Astérix le Gaulois",
+		"Blacksad 1",
+		"L'Arabe du futur",
+		"Into the Unknown",
+	}
+	for _, title := range realTitles {
+		if isPlaceholderTitle(DetectedBook{Title: title}) {
+			t.Errorf("expected real title %q NOT to be flagged as placeholder", title)
+		}
+	}
+}
+
+func TestNormalizeVolumeAndSameBookMetadata(t *testing.T) {
+	volCases := []struct{ in, want string }{
+		{"1-2", "1-2"},
+		{"Tome 01-02", "1-2"},
+		{"1/2", "1-2"},
+		{"1 bis", "1-bis"},
+		{"1bis", "1-bis"},
+		{"Tome 01 bis", "1-bis"},
+		{"2 ter", "2-ter"},
+		{"IV bis", "4-bis"},
+		{"HS1", "hs-1"},
+		{"HS 1-2", "hs-1-2"},
+		{"Intégrale 1-2", "integrale-1-2"},
+		{"T1", "1"},
+	}
+	for _, tc := range volCases {
+		if got := NormalizeVolume(tc.in); got != tc.want {
+			t.Errorf("NormalizeVolume(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if NormalizeVolume("1-2") == NormalizeVolume("1") {
+		t.Fatal("1-2 must not collide with 1")
+	}
+	if NormalizeVolume("1 bis") == NormalizeVolume("1") {
+		t.Fatal("1 bis must not collide with 1")
+	}
+
+	// SameBookMetadata regression checks.
+	if SameBookMetadata(
+		DetectedBook{SeriesName: "Thorgal", VolumeNumber: "1", Title: "Thorgal 1"},
+		DetectedBook{SeriesName: "Thorgal", VolumeNumber: "1-2", Title: "Thorgal 1-2"},
+	) {
+		t.Fatal("volume 1 and volume 1-2 must not match")
+	}
+	if SameBookMetadata(
+		DetectedBook{SeriesName: "Spirou", VolumeNumber: "1", Title: "Spirou 1"},
+		DetectedBook{SeriesName: "Spirou", VolumeNumber: "1 bis", Title: "Spirou 1 bis"},
+	) {
+		t.Fatal("volume 1 and volume 1 bis must not match")
+	}
+	if SameBookMetadata(
+		DetectedBook{Title: "Blacksad 1"},
+		DetectedBook{Title: "Blacksad 3"},
+	) {
+		t.Fatal("single-digit numbered titles Blacksad 1 vs Blacksad 3 must not collide")
+	}
+	if SameBookMetadata(
+		DetectedBook{SeriesName: "Astérix", VolumeNumber: "1", Title: "Le Secret"},
+		DetectedBook{SeriesName: "Tintin", VolumeNumber: "1", Title: "Le Secret"},
+	) {
+		t.Fatal("different series with identical title must not match")
+	}
+	if !SameBookMetadata(
+		DetectedBook{SeriesName: "Tintin", VolumeNumber: "5", Title: "Le Lotus bleu"},
+		DetectedBook{SeriesName: "Tintin", VolumeNumber: "", Title: "Tintin - Le Lotus bleu"},
+	) {
+		t.Fatal("same series with distinctive matching title should match when one side omitted volume")
+	}
+	if SameBookMetadata(
+		DetectedBook{SeriesName: "Tintin", VolumeNumber: "5", Title: "Tintin"},
+		DetectedBook{SeriesName: "Tintin", VolumeNumber: "", Title: "Tintin"},
+	) {
+		t.Fatal("series-only title without volume must not match a numbered volume")
+	}
+}
+
+func TestBilinearScaleDirectPixAndFractionalScale(t *testing.T) {
+	// 700x200 image cropped full-width with minWidthPx=900 should scale fractionally to 900x257 (NOT 1400x400).
+	src := image.NewRGBA(image.Rect(0, 0, 700, 200))
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 700; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: uint8(x * 255 / 699), G: 120, B: 200, A: 255})
+		}
+	}
+	jpgBytes, err := encodeJPEGNormalizedCrop(src, [4]int{0, 0, 1000, 1000}, 900)
+	if err != nil {
+		t.Fatalf("encodeJPEGNormalizedCrop: %v", err)
+	}
+	outImg, err := jpeg.Decode(bytes.NewReader(jpgBytes))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	if outImg.Bounds().Dx() != 900 || outImg.Bounds().Dy() != 257 {
+		t.Fatalf("expected fractional 900x257 upscale, got %dx%d", outImg.Bounds().Dx(), outImg.Bounds().Dy())
+	}
+
+	// Verify bilinearScale direct-Pix preserves constant color and smooth midpoint interpolation.
+	grad := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	grad.SetRGBA(0, 0, color.RGBA{R: 0, G: 100, B: 200, A: 255})
+	grad.SetRGBA(1, 0, color.RGBA{R: 200, G: 100, B: 200, A: 255})
+	grad.SetRGBA(0, 1, color.RGBA{R: 0, G: 100, B: 200, A: 255})
+	grad.SetRGBA(1, 1, color.RGBA{R: 200, G: 100, B: 200, A: 255})
+	scaled := bilinearScale(grad, 3, 3)
+	mid := scaled.RGBAAt(1, 1)
+	if mid.R != 100 || mid.G != 100 || mid.B != 200 || mid.A != 255 {
+		t.Fatalf("unexpected bilinear midpoint pixel: %+v", mid)
+	}
+}
+
+func TestProbeGeminiAPIKeyDoesNotDowngradeOn5xx(t *testing.T) {
+	testKey := "AIzaSyTestKey12345678901234567890123456"
+
+	t.Run("5xx preserves tier without downgrading to free", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, config.DefaultVisionModel) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"candidates":[]}`))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"backend overloaded"}}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeGeminiAPIKey(context.Background(), testKey, srv.URL)
+		if !res.Valid {
+			t.Fatalf("expected valid=true when Helium succeeds, got %+v", res)
+		}
+		if res.Tier != "" {
+			t.Fatalf("expected indeterminate empty tier on 503 (must NOT downgrade to free), got tier=%q", res.Tier)
+		}
+		if res.RecommendedVisionModel != "" {
+			t.Fatalf("expected empty recommended model on 503, got %q", res.RecommendedVisionModel)
+		}
+	})
+
+	t.Run("403 on Neon classifies as free", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, config.DefaultVisionModel) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"candidates":[]}`))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"billing required"}}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeGeminiAPIKey(context.Background(), testKey, srv.URL)
+		if !res.Valid || res.Tier != "free" || res.RecommendedVisionModel != config.DefaultVisionModel {
+			t.Fatalf("expected free tier on 403, got %+v", res)
+		}
+	})
+
+	t.Run("200 on Neon classifies as paid", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"candidates":[]}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeGeminiAPIKey(context.Background(), testKey, srv.URL)
+		if !res.Valid || res.Tier != "paid" || res.RecommendedVisionModel != config.DefaultPaidVisionModel {
+			t.Fatalf("expected paid tier on 200, got %+v", res)
+		}
+	})
 }

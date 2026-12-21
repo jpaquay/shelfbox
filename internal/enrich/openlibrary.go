@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type OpenLibraryClient struct {
@@ -32,15 +33,15 @@ type olSearchResponse struct {
 }
 
 type olEdition struct {
-	Title         string `json:"title"`
-	Subtitle      string `json:"subtitle"`
+	Title         string   `json:"title"`
+	Subtitle      string   `json:"subtitle"`
 	Publishers    []string `json:"publishers"`
-	PublishDate   string `json:"publish_date"`
-	NumberOfPages int    `json:"number_of_pages"`
-	Covers        []int  `json:"covers"`
+	PublishDate   string   `json:"publish_date"`
+	NumberOfPages int      `json:"number_of_pages"`
+	Covers        []int    `json:"covers"`
 	ISBN10        []string `json:"isbn_10"`
 	ISBN13        []string `json:"isbn_13"`
-	Description   any    `json:"description"`
+	Description   any      `json:"description"`
 	Works         []struct {
 		Key string `json:"key"`
 	} `json:"works"`
@@ -134,7 +135,12 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 			continue
 		}
 
+		type workFetch struct {
+			outIdx  int
+			workKey string
+		}
 		var out []MetadataCandidate
+		var workFetches []workFetch
 		for idx, doc := range parsed.Docs {
 			if strings.TrimSpace(doc.Title) == "" {
 				continue
@@ -168,11 +174,23 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 			} else if cand.ISBN13 != "" {
 				cand.CoverURL = fmt.Sprintf("%s/b/isbn/%s-L.jpg?default=false", coverBase, cand.ISBN13)
 			}
-			// Fetch work description only for the top 2 hits to stay fast and polite.
-			if idx < 2 && strings.HasPrefix(doc.Key, "/works/") {
-				cand.Summary = c.fetchWorkDescription(ctx, base, doc.Key)
-			}
+			outIdx := len(out)
 			out = append(out, cand)
+			// Fetch work descriptions concurrently for the top 2 hits to stay fast and polite.
+			if idx < 2 && strings.HasPrefix(doc.Key, "/works/") {
+				workFetches = append(workFetches, workFetch{outIdx: outIdx, workKey: doc.Key})
+			}
+		}
+		if len(workFetches) > 0 {
+			var wg sync.WaitGroup
+			for _, wf := range workFetches {
+				wg.Add(1)
+				go func(slot int, key string) {
+					defer wg.Done()
+					out[slot].Summary = c.fetchWorkDescription(ctx, base, key)
+				}(wf.outIdx, wf.workKey)
+			}
+			wg.Wait()
 		}
 		return out, nil
 	}
