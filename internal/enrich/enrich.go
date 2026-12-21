@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,10 +23,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/blob"
+	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/db"
+	_ "golang.org/x/image/webp"
 )
 
 const userAgent = "ShelfBox/1.0 (+https://github.com/jpaquay/shelfbox)"
@@ -62,44 +71,77 @@ type enrichJob struct {
 
 // Service coordinates internet metadata lookups, safe cover caching, and background enrichment.
 type Service struct {
-	Store         db.Store
-	Blobs         blob.Store
-	CoversDir     string
-	GoogleBooks   *GoogleBooksClient
-	OpenLibrary   *OpenLibraryClient
-	AppleBooks    *AppleBooksClient
-	Wikipedia     *WikipediaClient
-	GeminiSummary *GeminiSummaryFallback
-	CoverClient   *http.Client
-	ResolveGemini func(ctx context.Context) (apiKey string, summaryModel string)
+	Store               db.Store
+	Blobs               blob.Store
+	CoversDir           string
+	GoogleBooks         *GoogleBooksClient
+	OpenLibrary         *OpenLibraryClient
+	AppleBooks          *AppleBooksClient
+	Wikipedia           *WikipediaClient
+	GeminiSummary       *GeminiSummaryFallback
+	CoverClient         *http.Client
+	ServerTarget        aiclient.Target
+	ResolveGemini       func(ctx context.Context) (apiKey string, summaryModel string)
+	ResolveGeminiTarget func(ctx context.Context) (target aiclient.Target, summaryModel string)
 
-	queue  chan enrichJob
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	queue       chan enrichJob
+	stopCh      chan struct{}
+	wg          sync.WaitGroup
+	droppedJobs atomic.Int64
 }
 
 // NewService constructs an enrichment Service with safe HTTP clients and a background worker channel.
 func NewService(store db.Store, coversDir, geminiKey, summaryModel string, blobs ...blob.Store) *Service {
+	var serverTarget aiclient.Target
+	if key := strings.TrimSpace(geminiKey); key != "" {
+		serverTarget = aiclient.ForAPIKey(key)
+	}
+	return NewServiceWithTarget(store, coversDir, serverTarget, summaryModel, blobs...)
+}
+
+// NewServiceWithTarget constructs an enrichment Service wired to an explicit aiclient.Target.
+func NewServiceWithTarget(store db.Store, coversDir string, serverTarget aiclient.Target, summaryModel string, blobs ...blob.Store) *Service {
 	var blobStore blob.Store
 	if len(blobs) > 0 && blobs[0] != nil {
 		blobStore = blobs[0]
 	} else if coversDir != "" {
 		blobStore = blob.NewLocalStore(filepath.Dir(coversDir))
 	}
+	defaultKey := ""
+	if serverTarget.IsAIStudio() {
+		defaultKey = strings.TrimSpace(serverTarget.APIKey)
+	}
+	mdl := strings.TrimSpace(summaryModel)
+	if mdl == "" {
+		mdl = config.DefaultSummaryModel
+	}
 	apiClient := &http.Client{Timeout: 6 * time.Second}
 	return &Service{
-		Store:         store,
-		Blobs:         blobStore,
-		CoversDir:     coversDir,
-		GoogleBooks:   &GoogleBooksClient{HTTPClient: apiClient},
-		OpenLibrary:   &OpenLibraryClient{HTTPClient: apiClient},
-		AppleBooks:    &AppleBooksClient{HTTPClient: apiClient},
-		Wikipedia:     &WikipediaClient{HTTPClient: apiClient},
-		GeminiSummary: &GeminiSummaryFallback{DefaultAPIKey: geminiKey, DefaultModel: summaryModel},
-		CoverClient:   newSSRFSafeClient(10 * time.Second),
-		queue:         make(chan enrichJob, 4096),
-		stopCh:        make(chan struct{}),
+		Store:        store,
+		Blobs:        blobStore,
+		CoversDir:    coversDir,
+		GoogleBooks:  &GoogleBooksClient{HTTPClient: apiClient},
+		OpenLibrary:  &OpenLibraryClient{HTTPClient: apiClient},
+		AppleBooks:   &AppleBooksClient{HTTPClient: apiClient},
+		Wikipedia:    &WikipediaClient{HTTPClient: apiClient},
+		ServerTarget: serverTarget,
+		GeminiSummary: &GeminiSummaryFallback{
+			DefaultAPIKey:          defaultKey,
+			DefaultModel:           mdl,
+			ServerTarget:           serverTarget,
+			EnableSearchGrounding:  config.DefaultEnableGeminiSearchGrounding,
+			SummaryThinkingLevel:   config.DefaultGeminiSummaryThinkingLevel,
+			SummaryMaxOutputTokens: config.DefaultGeminiSummaryMaxOutputTokens,
+		},
+		CoverClient: newSSRFSafeClient(10 * time.Second),
+		queue:       make(chan enrichJob, 4096),
+		stopCh:      make(chan struct{}),
 	}
+}
+
+// DroppedJobs returns the number of Enqueue calls dropped because the background queue was full.
+func (s *Service) DroppedJobs() int64 {
+	return s.droppedJobs.Load()
 }
 
 // Start launches 5 concurrent background enrichment worker goroutines.
@@ -146,6 +188,8 @@ func (s *Service) Enqueue(ctx context.Context, itemID string) {
 	select {
 	case s.queue <- enrichJob{UserID: uid, ItemID: itemID}:
 	default:
+		dropped := s.droppedJobs.Add(1)
+		log.Printf("enrich: background queue full (cap=%d), dropped item=%s user=%s (total_dropped=%d)", cap(s.queue), itemID, uid, dropped)
 	}
 }
 
@@ -240,8 +284,10 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 	pubYear := it.PublishedYear
 	pageCount := it.PageCount
 
+	var existingCache *db.CatalogCacheEntry
 	if (coverPath == "" || summary == "") && isbn13 != "" {
 		if cached, cErr := s.Store.GetCatalogCache(ctx, isbn13, it.Language); cErr == nil && cached != nil {
+			existingCache = cached
 			if summary == "" && cached.Summary != "" {
 				summary = cached.Summary
 			}
@@ -311,15 +357,25 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 
 		// Optional Gemini summary fallback when public APIs lacked a synopsis.
 		if summary == "" && s.GeminiSummary != nil {
-			var apiKey, sumModel string
-			if s.ResolveGemini != nil {
-				apiKey, sumModel = s.ResolveGemini(ctx)
-			} else {
-				apiKey, _ = s.Store.GetSetting(ctx, "gemini_api_key")
-				sumModel, _ = s.Store.GetSetting(ctx, "summary_model")
+			if s.ServerTarget.IsConfigured() && !s.GeminiSummary.ServerTarget.IsConfigured() {
+				s.GeminiSummary.ServerTarget = s.ServerTarget
 			}
-			if genSum, genErr := s.GeminiSummary.FetchSummary(ctx, q, apiKey, sumModel); genErr == nil && genSum != "" {
-				summary = genSum
+			if s.ResolveGeminiTarget != nil {
+				target, sumModel := s.ResolveGeminiTarget(ctx)
+				if genSum, genErr := s.GeminiSummary.FetchSummaryForTarget(ctx, q, target, sumModel); genErr == nil && genSum != "" {
+					summary = genSum
+				}
+			} else {
+				var apiKey, sumModel string
+				if s.ResolveGemini != nil {
+					apiKey, sumModel = s.ResolveGemini(ctx)
+				} else {
+					apiKey, _ = s.Store.GetSetting(ctx, "gemini_api_key")
+					sumModel, _ = s.Store.GetSetting(ctx, "summary_model")
+				}
+				if genSum, genErr := s.GeminiSummary.FetchSummary(ctx, q, apiKey, sumModel); genErr == nil && genSum != "" {
+					summary = genSum
+				}
 			}
 		}
 	}
@@ -330,11 +386,29 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 		status = "failed"
 		errMsg = "no cover or summary found online"
 	} else if isbn13 != "" {
+		// Never store private per-item cover filenames in cross-tenant catalog_cache,
+		// and never overwrite an existing shared:... cover with a private or empty path.
+		cacheCoverPath := ""
+		cacheCoverSource := ""
+		if strings.HasPrefix(coverPath, "shared:") {
+			cacheCoverPath = coverPath
+			cacheCoverSource = coverSource
+		} else {
+			if existingCache == nil {
+				if cached, cErr := s.Store.GetCatalogCache(ctx, isbn13, it.Language); cErr == nil && cached != nil {
+					existingCache = cached
+				}
+			}
+			if existingCache != nil && strings.HasPrefix(existingCache.CoverPath, "shared:") {
+				cacheCoverPath = existingCache.CoverPath
+				cacheCoverSource = existingCache.CoverSourceURL
+			}
+		}
 		_ = s.Store.PutCatalogCache(ctx, db.CatalogCacheEntry{
 			ISBN13:         isbn13,
 			Language:       it.Language,
-			CoverPath:      coverPath,
-			CoverSourceURL: coverSource,
+			CoverPath:      cacheCoverPath,
+			CoverSourceURL: cacheCoverSource,
 			Summary:        summary,
 			Publisher:      publisher,
 			PublishedYear:  pubYear,
@@ -441,7 +515,8 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 }
 
 func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, string) {
-	if ext == ".webp" || ext == ".gif" {
+	// Skip GIF to preserve animations.
+	if ext == ".gif" {
 		return data, ext, mimeType
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -458,16 +533,16 @@ func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, st
 	if sh := float64(maxH) / float64(h); sh < scale {
 		scale = sh
 	}
-	nw := max(1, int(float64(w)*scale))
-	nh := max(1, int(float64(h)*scale))
-	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	for y := 0; y < nh; y++ {
-		sy := b.Min.Y + (y*h)/nh
-		for x := 0; x < nw; x++ {
-			sx := b.Min.X + (x*w)/nw
-			dst.Set(x, y, img.At(sx, sy))
-		}
-	}
+	nw := max(1, int(float64(w)*scale+0.5))
+	nh := max(1, int(float64(h)*scale+0.5))
+
+	// Composite onto opaque white before downscaling so PNG/WebP transparency never turns black in JPEG.
+	flat := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(flat, flat.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.Draw(flat, flat.Bounds(), img, b.Min, draw.Over)
+
+	dst := bilinearScaleOpaque(flat, nw, nh)
+
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 82}); err != nil {
 		return data, ext, mimeType
@@ -476,6 +551,69 @@ func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, st
 		return data, ext, mimeType
 	}
 	return out.Bytes(), ".jpg", "image/jpeg"
+}
+
+func bilinearScaleOpaque(src *image.RGBA, dstW, dstH int) *image.RGBA {
+	srcW := src.Bounds().Dx()
+	srcH := src.Bounds().Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
+
+	xRatio := float64(srcW-1) / float64(max(1, dstW-1))
+	yRatio := float64(srcH-1) / float64(max(1, dstH-1))
+
+	x0Off := make([]int, dstW)
+	x1Off := make([]int, dstW)
+	wxArr := make([]float64, dstW)
+	for x := 0; x < dstW; x++ {
+		fx := float64(x) * xRatio
+		x0 := int(fx)
+		x1 := min(x0+1, srcW-1)
+		x0Off[x] = x0 * 4
+		x1Off[x] = x1 * 4
+		wxArr[x] = fx - float64(x0)
+	}
+
+	srcPix := src.Pix
+	srcStride := src.Stride
+	dstPix := dst.Pix
+	dstStride := dst.Stride
+
+	for y := 0; y < dstH; y++ {
+		fy := float64(y) * yRatio
+		y0 := int(fy)
+		y1 := min(y0+1, srcH-1)
+		wy := fy - float64(y0)
+		wyInv := 1.0 - wy
+
+		row0 := y0 * srcStride
+		row1 := y1 * srcStride
+		dstRow := y * dstStride
+
+		for x := 0; x < dstW; x++ {
+			wx := wxArr[x]
+			wxInv := 1.0 - wx
+
+			w00 := wxInv * wyInv
+			w10 := wx * wyInv
+			w01 := wxInv * wy
+			w11 := wx * wy
+
+			i00 := row0 + x0Off[x]
+			i10 := row0 + x1Off[x]
+			i01 := row1 + x0Off[x]
+			i11 := row1 + x1Off[x]
+
+			di := dstRow + x*4
+			dstPix[di] = uint8(w00*float64(srcPix[i00]) + w10*float64(srcPix[i10]) + w01*float64(srcPix[i01]) + w11*float64(srcPix[i11]) + 0.5)
+			dstPix[di+1] = uint8(w00*float64(srcPix[i00+1]) + w10*float64(srcPix[i10+1]) + w01*float64(srcPix[i01+1]) + w11*float64(srcPix[i11+1]) + 0.5)
+			dstPix[di+2] = uint8(w00*float64(srcPix[i00+2]) + w10*float64(srcPix[i10+2]) + w01*float64(srcPix[i01+2]) + w11*float64(srcPix[i11+2]) + 0.5)
+			dstPix[di+3] = 255
+		}
+	}
+	return dst
 }
 
 func newSSRFSafeClient(timeout time.Duration) *http.Client {
@@ -610,9 +748,11 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 			score += titleOverlap
 		}
 		seriesMatch := qSeries != "" && strings.Contains(cTitle, qSeries)
+		volMatch := false
 		if seriesMatch {
 			score += 18
-			if qVol != "" && (strings.Contains(cTitle, " "+qVol) || strings.Contains(cTitle, "t"+qVol) || strings.Contains(cTitle, "t0"+qVol) || strings.Contains(cTitle, "#"+qVol)) {
+			if qVol != "" && titleMatchesVolume(cTitle, qVol) {
+				volMatch = true
 				score += 18
 			}
 		}
@@ -620,8 +760,8 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		if authorMatch {
 			score += 16
 		}
-		// Gate out unrelated search results when ISBN did not match and neither title nor series+author matched.
-		if !isbnMatch && titleOverlap < 10 && !(seriesMatch && (authorMatch || qVol != "")) {
+		// Gate out unrelated search results when ISBN did not match and neither title nor series+(author/volume) matched.
+		if !isbnMatch && titleOverlap < 10 && !(seriesMatch && (authorMatch || volMatch)) {
 			continue
 		}
 		if qLang != "" && c.Language == qLang {
@@ -677,13 +817,146 @@ func cleanISBN(s string) string {
 	return b.String()
 }
 
+// titleMatchesVolume reports whether candidate title cTitle (already lowercased) contains
+// qVol as a complete volume token without substring collisions (e.g. "1" must not match "10", "T12", "#14", "1959", or "1-2").
+func titleMatchesVolume(cTitle, qVol string) bool {
+	qVol = strings.ToLower(strings.TrimSpace(qVol))
+	if qVol == "" || cTitle == "" {
+		return false
+	}
+
+	// Pure numeric volume (e.g. "1", "01", "12"): match optional leading zeros and common prefixes ("t", "t.", "n", "no", "#", "v", "vol", "tome")
+	// with strict alphanumeric boundaries on both ends, and reject range continuations like "1-2" or "1/2".
+	if isAllDigits(qVol) {
+		target := strings.TrimLeft(qVol, "0")
+		if target == "" {
+			target = "0"
+		}
+		runes := []rune(cTitle)
+		n := len(runes)
+		for i := 0; i < n; i++ {
+			if runes[i] < '0' || runes[i] > '9' {
+				continue
+			}
+			// Find full contiguous digit run [i, j)
+			j := i
+			for j < n && runes[j] >= '0' && runes[j] <= '9' {
+				j++
+			}
+			numStr := strings.TrimLeft(string(runes[i:j]), "0")
+			if numStr == "" {
+				numStr = "0"
+			}
+			if numStr == target {
+				leftOK := hasVolumeLeftBoundary(runes, i)
+				rightOK := hasVolumeRightBoundary(runes, j, true)
+				if leftOK && rightOK {
+					return true
+				}
+			}
+			i = j - 1
+		}
+		return false
+	}
+
+	// Non-numeric or compound volume (e.g. "1-2", "1 bis", "hs1", "iv"): match with full alphanumeric boundaries.
+	runes := []rune(cTitle)
+	needle := []rune(qVol)
+	nLen := len(needle)
+	for i := 0; i+nLen <= len(runes); i++ {
+		match := true
+		for k := 0; k < nLen; k++ {
+			if runes[i+k] != needle[k] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		leftOK := i == 0 || !isAlnumRune(runes[i-1])
+		rightOK := i+nLen == len(runes) || !isAlnumRune(runes[i+nLen])
+		if leftOK && rightOK {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlnumRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func hasVolumeLeftBoundary(runes []rune, start int) bool {
+	if start == 0 {
+		return true
+	}
+	prev := runes[start-1]
+	if !isAlnumRune(prev) {
+		// Reject second half of a range like "1-2" or "1/2" when matching "2".
+		if (prev == '-' || prev == '/') && start >= 2 && unicode.IsDigit(runes[start-2]) {
+			return false
+		}
+		return true
+	}
+	// Allow compact volume prefixes directly attached to digits (e.g. "t1", "t01", "v1", "n1", "no1", "vol1", "tome1").
+	prefixes := []string{"tome", "vol", "no", "t", "v", "n"}
+	for _, p := range prefixes {
+		pr := []rune(p)
+		if start >= len(pr) && string(runes[start-len(pr):start]) == p {
+			before := start - len(pr)
+			if before == 0 || !isAlnumRune(runes[before-1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasVolumeRightBoundary(runes []rune, end int, rejectRangeOrQualifier bool) bool {
+	if end >= len(runes) {
+		return true
+	}
+	next := runes[end]
+	if isAlnumRune(next) {
+		return false
+	}
+	if rejectRangeOrQualifier {
+		if (next == '-' || next == '/') && end+1 < len(runes) && unicode.IsDigit(runes[end+1]) {
+			return false
+		}
+		// Reject "1 bis" / "1 ter" when searching specifically for plain "1".
+		rest := strings.TrimSpace(string(runes[end:]))
+		for _, qual := range []string{"bis", "ter", "quater"} {
+			if rest == qual || strings.HasPrefix(rest, qual+" ") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func cleanSummary(s string) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
 	for strings.Contains(s, "\n\n\n") {
 		s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
 	}
-	if len(s) > 1600 {
-		s = s[:1597] + "..."
+	const maxSummaryRunes = 1600
+	if utf8.RuneCountInString(s) > maxSummaryRunes {
+		runes := []rune(s)
+		s = strings.TrimSpace(string(runes[:maxSummaryRunes-3])) + "..."
 	}
 	return s
 }

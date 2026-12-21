@@ -2,13 +2,19 @@ package vision
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
+	"github.com/jpaquay/shelfbox/internal/config"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
@@ -44,20 +50,140 @@ type Analyzer interface {
 	IdentifySingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*DetectedBook, error)
 }
 
+const maxCachedVisionClients = 64
+
+type visionClientCacheKey struct {
+	backend    genai.Backend
+	credHash   string
+	project    string
+	location   string
+	apiVersion string
+}
+
 // GeminiAnalyzer calls the Gemini Interactions API using google.golang.org/genai.
 type GeminiAnalyzer struct {
 	DefaultAPIKey string
 	DefaultModel  string
+	ServerTarget  aiclient.Target
+
+	// Tile retry/timeout tuning (zero values use safe production defaults).
+	TileTimeout        time.Duration
+	TileMaxRetries     int
+	TileRetryBaseDelay time.Duration
+
+	clientMu      sync.Mutex
+	clients       map[visionClientCacheKey]*genai.Client
+	clientFactory func(ctx context.Context, target aiclient.Target, opts ...genai.HTTPOptions) (*genai.Client, error)
+
+	// Optional test hooks for deterministic offline unit tests.
+	runTileFunc func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error)
 }
 
 func NewGeminiAnalyzer(defaultAPIKey, defaultModel string) *GeminiAnalyzer {
-	if strings.TrimSpace(defaultModel) == "" {
-		defaultModel = "gemini-4-neon"
+	key := strings.TrimSpace(defaultAPIKey)
+	var serverTarget aiclient.Target
+	if key != "" {
+		serverTarget = aiclient.ForAPIKey(key)
+	}
+	return NewGeminiAnalyzerWithTarget(serverTarget, defaultModel)
+}
+
+// NewGeminiAnalyzerWithTarget constructs a GeminiAnalyzer backed by an explicit aiclient.Target
+// (AI Studio API key or Vertex AI ADC).
+func NewGeminiAnalyzerWithTarget(serverTarget aiclient.Target, defaultModel string) *GeminiAnalyzer {
+	mdl := strings.TrimSpace(defaultModel)
+	if mdl == "" {
+		mdl = config.DefaultVisionModel
+	}
+	defaultKey := ""
+	if serverTarget.IsAIStudio() {
+		defaultKey = strings.TrimSpace(serverTarget.APIKey)
 	}
 	return &GeminiAnalyzer{
-		DefaultAPIKey: strings.TrimSpace(defaultAPIKey),
-		DefaultModel:  strings.TrimSpace(defaultModel),
+		DefaultAPIKey: defaultKey,
+		DefaultModel:  mdl,
+		ServerTarget:  serverTarget,
 	}
+}
+
+func (g *GeminiAnalyzer) resolveTarget(apiKey string) (aiclient.Target, error) {
+	server := g.ServerTarget
+	if !server.IsConfigured() && strings.TrimSpace(g.DefaultAPIKey) != "" {
+		server = aiclient.ForAPIKey(g.DefaultAPIKey)
+	}
+	target, err := aiclient.Resolve(apiKey, server)
+	if err != nil {
+		if errors.Is(err, aiclient.ErrNoBackendConfigured) {
+			return aiclient.Target{}, ErrMissingAPIKey
+		}
+		return aiclient.Target{}, err
+	}
+	return target, nil
+}
+
+func (g *GeminiAnalyzer) resolveModel(model string) string {
+	mdl := strings.TrimSpace(model)
+	if mdl == "" {
+		mdl = strings.TrimSpace(g.DefaultModel)
+	}
+	if mdl == "" {
+		mdl = config.DefaultVisionModel
+	}
+	return mdl
+}
+
+func (g *GeminiAnalyzer) getClient(target aiclient.Target, apiVersion string) (*genai.Client, error) {
+	credHash := ""
+	if target.IsAIStudio() {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(target.APIKey)))
+		credHash = hex.EncodeToString(sum[:])
+	}
+	cacheKey := visionClientCacheKey{
+		backend:    target.Backend,
+		credHash:   credHash,
+		project:    strings.TrimSpace(target.Project),
+		location:   target.EffectiveLocation(),
+		apiVersion: strings.TrimSpace(apiVersion),
+	}
+
+	g.clientMu.Lock()
+	if g.clients != nil {
+		if c, ok := g.clients[cacheKey]; ok && c != nil {
+			g.clientMu.Unlock()
+			return c, nil
+		}
+	}
+	factory := g.clientFactory
+	g.clientMu.Unlock()
+
+	var opts []genai.HTTPOptions
+	if cacheKey.apiVersion != "" {
+		opts = append(opts, genai.HTTPOptions{APIVersion: cacheKey.apiVersion})
+	}
+	var (
+		client *genai.Client
+		err    error
+	)
+	if factory != nil {
+		client, err = factory(context.Background(), target, opts...)
+	} else {
+		client, err = target.NewClient(context.Background(), opts...)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	g.clientMu.Lock()
+	if g.clients == nil || len(g.clients) >= maxCachedVisionClients {
+		g.clients = make(map[visionClientCacheKey]*genai.Client)
+	}
+	if existing, ok := g.clients[cacheKey]; ok && existing != nil {
+		g.clientMu.Unlock()
+		return existing, nil
+	}
+	g.clients[cacheKey] = client
+	g.clientMu.Unlock()
+	return client, nil
 }
 
 const shelfPrompt = `Analyze this bookshelf photograph and detect every identifiable book, comic strip (bande dessinée / BD), manga, graphic novel, or magazine spine visible.
@@ -184,7 +310,8 @@ func (g *GeminiAnalyzer) analyzeSinglePass(ctx context.Context, imageBytes []byt
 }
 
 func (g *GeminiAnalyzer) IdentifySingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*DetectedBook, error) {
-	outText, err := g.runVisionInteraction(ctx, singleItemPrompt, shelfSchema, imageBytes, mimeType, apiKey, model, interactions.MediaResolutionHigh, 4096)
+	_, normBytes, normMime, _ := normalizeImageForVision(imageBytes, mimeType)
+	outText, err := g.runVisionInteraction(ctx, singleItemPrompt, shelfSchema, normBytes, normMime, apiKey, model, interactions.MediaResolutionHigh, 4096)
 	if err != nil {
 		return nil, err
 	}
@@ -212,25 +339,14 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 	thinking interactions.ThinkingLevel,
 	maxOutputTokens int,
 ) (string, error) {
-	key := strings.TrimSpace(apiKey)
-	if key == "" {
-		key = g.DefaultAPIKey
-	}
-	if key == "" {
-		return "", ErrMissingAPIKey
+	target, err := g.resolveTarget(apiKey)
+	if err != nil {
+		return "", err
 	}
 
-	mdl := strings.TrimSpace(model)
-	if mdl == "" {
-		mdl = g.DefaultModel
-	}
-	if mdl == "" {
-		mdl = "gemini-4-neon"
-	}
+	mdl := g.resolveModel(model)
 
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey: key,
-	})
+	client, err := g.getClient(target, "")
 	if err != nil {
 		return "", fmt.Errorf("create genai client: %w", err)
 	}
@@ -414,6 +530,129 @@ func ParseAndSortShelfResponse(rawJSON string) ([]DetectedBook, error) {
 	return valid, nil
 }
 
+var (
+	placeholderExact = map[string]bool{
+		"none":          true,
+		"null":          true,
+		"na":            true,
+		"n a":           true,
+		"tbd":           true,
+		"untitled":      true,
+		"unknown":       true,
+		"unidentified":  true,
+		"unnamed":       true,
+		"illegible":     true,
+		"unreadable":    true,
+		"illisible":     true,
+		"inconnu":       true,
+		"inconnue":      true,
+		"sans titre":    true,
+		"no title":      true,
+		"non identifie": true,
+		"non identifiee": true,
+		"aucun titre":   true,
+		"blank":         true,
+		"empty":         true,
+		"obscured":      true,
+		"blurred":       true,
+		"blurry":        true,
+		"clipped":       true,
+		"cropped":       true,
+		"cut off":       true,
+		"sliver":        true,
+		"placeholder":   true,
+		"spine":         true,
+		"tranche":       true,
+		"dos":           true,
+	}
+
+	placeholderSubstrings = []string{
+		"unreadable",
+		"illegible",
+		"illisible",
+		"not readable",
+		"not legible",
+		"not visible",
+		"cannot read",
+		"can t read",
+		"title cut off",
+		"partially cut off",
+		"partially obscured",
+		"partially visible",
+		"titre coupe",
+		"partiellement coupe",
+		"sans titre",
+		"no title",
+		"non identifie",
+		"tranche ",
+	}
+
+	placeholderPrefixes = []string{
+		"unknown",
+		"unidentified",
+		"unnamed",
+		"illegible",
+		"unreadable",
+		"illisible",
+		"inconnu",
+		"inconnue",
+		"untitled",
+		"album bd",
+		"comic album",
+		"bd album",
+		"spine",
+		"tranche",
+		"volume ",
+	}
+
+	// Token sets for descriptive spine/book placeholders (e.g. "White spine", "Thin blue book spine", "Dos blanc", "Livre inconnu").
+	placeholderDescriptors = map[string]bool{
+		// Colors (EN + FR)
+		"white": true, "black": true, "red": true, "blue": true, "green": true, "yellow": true,
+		"brown": true, "grey": true, "gray": true, "orange": true, "pink": true, "purple": true,
+		"beige": true, "cream": true, "gold": true, "silver": true, "dark": true, "light": true,
+		"colored": true, "coloured": true, "multicolor": true,
+		"blanc": true, "blanche": true, "noir": true, "noire": true, "rouge": true, "bleu": true,
+		"bleue": true, "vert": true, "verte": true, "jaune": true, "gris": true, "grise": true,
+		"marron": true, "rose": true, "violet": true, "violette": true, "clair": true, "claire": true,
+		"fonce": true, "foncee": true,
+		// Physical/visibility adjectives
+		"thin": true, "thick": true, "small": true, "large": true, "tall": true, "short": true,
+		"narrow": true, "wide": true, "slim": true, "plain": true, "blank": true, "empty": true,
+		"generic": true, "misc": true, "obscured": true, "blurred": true, "blurry": true,
+		"partial": true, "partially": true, "cut": true, "off": true, "clipped": true,
+		"cropped": true, "hidden": true, "covered": true, "faded": true, "damaged": true,
+		"worn": true, "old": true, "vintage": true, "hardcover": true, "paperback": true,
+		"unknown": true, "unidentified": true, "unnamed": true, "untitled": true,
+		"illegible": true, "unreadable": true, "illisible": true, "inconnu": true, "inconnue": true,
+		"coupe": true, "coupee": true, "masque": true, "masquee": true, "flou": true, "floue": true,
+		"partiel": true, "partielle": true, "vide": true, "fin": true, "fine": true, "epais": true,
+		"epaisse": true, "non": true, "identifie": true, "identifiee": true, "sans": true,
+		"placeholder": true,
+		// Generic nouns & connectors
+		"spine": true, "edge": true, "sliver": true, "tranche": true, "dos": true,
+		"book": true, "books": true, "comic": true, "comics": true, "bd": true, "manga": true,
+		"album": true, "volume": true, "tome": true, "magazine": true, "title": true, "titre": true,
+		"cover": true, "text": true, "livre": true, "ouvrage": true, "bande": true, "dessinee": true,
+		"item": true, "copy": true,
+		"a": true, "an": true, "the": true, "of": true, "with": true, "no": true, "not": true,
+		"readable": true, "legible": true, "visible": true,
+		"le": true, "la": true, "les": true, "un": true, "une": true, "de": true, "du": true, "des": true, "d": true,
+	}
+
+	// Core uncertainty/spine indicators required for a descriptive token-only title to be treated
+	// as a placeholder (so real book titles like "The Red Book" are never falsely rejected).
+	placeholderCoreTokens = map[string]bool{
+		"spine": true, "tranche": true, "dos": true, "sliver": true, "edge": true,
+		"unknown": true, "unidentified": true, "unnamed": true, "untitled": true,
+		"illegible": true, "unreadable": true, "illisible": true, "inconnu": true, "inconnue": true,
+		"obscured": true, "blurred": true, "blurry": true, "clipped": true, "cropped": true,
+		"cut": true, "blank": true, "empty": true, "vide": true, "generic": true,
+		"placeholder": true, "sans": true, "no": true, "non": true, "flou": true, "floue": true,
+		"masque": true, "masquee": true, "coupe": true, "coupee": true, "hidden": true,
+	}
+)
+
 func isPlaceholderTitle(b DetectedBook) bool {
 	raw := strings.TrimSpace(b.Title)
 	if raw == "" {
@@ -422,32 +661,37 @@ func isPlaceholderTitle(b DetectedBook) bool {
 	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
 		return true
 	}
-	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "unreadable") ||
-		strings.Contains(lower, "illegible") ||
-		strings.Contains(lower, "illisible") ||
-		strings.Contains(lower, "tranche ") ||
-		strings.Contains(lower, "title cut off") ||
-		strings.Contains(lower, "partially cut off") {
-		return true
-	}
 	norm := NormalizeText(raw)
-	if norm == "" || norm == "none" || norm == "na" || norm == "n a" || norm == "untitled" {
+	if norm == "" || placeholderExact[norm] {
 		return true
 	}
-	placeholderPrefixes := []string{
-		"unknown",
-		"unidentified",
-		"illegible",
-		"unreadable",
-		"album bd",
-		"comic album",
-		"bd album",
-		"spine",
-		"volume ",
+	for _, sub := range placeholderSubstrings {
+		if strings.Contains(norm, sub) {
+			return true
+		}
 	}
 	for _, p := range placeholderPrefixes {
-		if norm == strings.TrimSpace(p) || strings.HasPrefix(norm, p) {
+		trimmed := strings.TrimSpace(p)
+		if norm == trimmed || strings.HasPrefix(norm, p) {
+			if strings.HasSuffix(p, " ") || len(norm) == len(trimmed) || norm[len(trimmed)] == ' ' {
+				return true
+			}
+		}
+	}
+	tokens := strings.Fields(norm)
+	if len(tokens) > 0 && len(tokens) <= 6 {
+		allDesc := true
+		hasCore := false
+		for _, tok := range tokens {
+			if !placeholderDescriptors[tok] {
+				allDesc = false
+				break
+			}
+			if placeholderCoreTokens[tok] {
+				hasCore = true
+			}
+		}
+		if allDesc && hasCore {
 			return true
 		}
 	}

@@ -6,6 +6,7 @@ require (
 	cloud.google.com/go/firestore v1.30.0
 	cloud.google.com/go/storage v1.72.0
 	github.com/coder/websocket v1.8.17
+	golang.org/x/image v0.49.0
 	google.golang.org/api v0.319.0
 	google.golang.org/genai v1.84.0
 	google.golang.org/grpc v1.86.0

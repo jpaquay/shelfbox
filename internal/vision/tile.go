@@ -3,27 +3,40 @@ package vision
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"image/draw"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"log"
 	"math"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/jpaquay/shelfbox/internal/config"
+	_ "golang.org/x/image/webp"
+	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/apierrors"
 	"google.golang.org/genai/interactions/models/interactions"
 )
 
 const (
-	defaultBooksPerTile = 20
-	maxPlannedTiles     = 14
-	tileOverlapFrac     = 0.24
-	maxTileWorkers      = 6
-	minUpscaleWidthPx   = 900
+	defaultBooksPerTile   = 20
+	maxPlannedTiles       = 14
+	tileOverlapFrac       = 0.24
+	maxTileWorkers        = 6
+	minUpscaleWidthPx     = 900
+	defaultTileTimeout    = 45 * time.Second
+	defaultTileMaxRetries = 2
+	defaultTileRetryBase  = 500 * time.Millisecond
+	maxTileRetryDelay     = 10 * time.Second
 )
 
 type shelfBand struct {
@@ -88,13 +101,10 @@ Instructions:
 4. Set "estimated_books" to your best count of distinct spines inside that box.`
 
 func (g *GeminiAnalyzer) detectShelfBands(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) ([]shelfBand, error) {
-	layoutModel := strings.TrimSpace(model)
-	if layoutModel == "" {
-		layoutModel = g.DefaultModel
-	}
+	layoutModel := g.resolveModel(model)
 	// Pass 1 only localizes shelf rectangles; Helium/Hydrogen handle layout geometry fast and cheaply.
-	if layoutModel != "gemini-4-helium" && layoutModel != "gemini-4-hydrogen" {
-		layoutModel = "gemini-4-helium"
+	if layoutModel != config.ModelGemini4Helium && layoutModel != config.ModelGemini4Hydrogen {
+		layoutModel = config.DefaultLayoutVisionModel
 	}
 	outText, err := g.runVisionInteractionWithConfig(
 		ctx,
@@ -248,17 +258,163 @@ func planTiles(bands []shelfBand, imgWidth int) []tilePlan {
 	return tiles
 }
 
+func (g *GeminiAnalyzer) tileTimeout() time.Duration {
+	if g.TileTimeout > 0 {
+		return g.TileTimeout
+	}
+	return defaultTileTimeout
+}
+
+func (g *GeminiAnalyzer) tileMaxRetries() int {
+	if g.TileMaxRetries > 0 {
+		return g.TileMaxRetries
+	}
+	if g.TileMaxRetries < 0 {
+		return 0
+	}
+	return defaultTileMaxRetries
+}
+
+func (g *GeminiAnalyzer) tileRetryBaseDelay() time.Duration {
+	if g.TileRetryBaseDelay > 0 {
+		return g.TileRetryBaseDelay
+	}
+	return defaultTileRetryBase
+}
+
+func (g *GeminiAnalyzer) executeTile(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error) {
+	if g.runTileFunc != nil {
+		return g.runTileFunc(ctx, prompt, cropBytes, apiKey, model)
+	}
+	return g.runVisionInteractionWithConfig(
+		ctx,
+		prompt,
+		shelfSchema,
+		cropBytes,
+		"image/jpeg",
+		apiKey,
+		model,
+		interactions.MediaResolutionUltraHigh,
+		interactions.ThinkingLevelLow,
+		16384,
+	)
+}
+
+func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt string, cropBytes []byte, apiKey, model string) (outText string, retries int, err error) {
+	timeout := g.tileTimeout()
+	maxRetries := g.tileMaxRetries()
+	baseDelay := g.tileRetryBaseDelay()
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if parentCtx.Err() != nil {
+			return "", retries, parentCtx.Err()
+		}
+		tileCtx, cancel := context.WithTimeout(parentCtx, timeout)
+		outText, err = g.executeTile(tileCtx, prompt, cropBytes, apiKey, model)
+		cancel()
+		if err == nil {
+			return outText, retries, nil
+		}
+		if attempt >= maxRetries || !isRetryableTileError(parentCtx, err) {
+			return "", retries, err
+		}
+		retries++
+		delay := computeRetryDelay(err, attempt, baseDelay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-parentCtx.Done():
+			timer.Stop()
+			return "", retries, parentCtx.Err()
+		case <-timer.C:
+		}
+	}
+	return "", retries, err
+}
+
+func isRetryableTileError(parentCtx context.Context, err error) bool {
+	if err == nil || parentCtx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, ErrMissingAPIKey) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var interactionsErr *apierrors.APIError
+	if errors.As(err, &interactionsErr) {
+		return isRetryableHTTPStatus(interactionsErr.StatusCode)
+	}
+	var genaiErr genai.APIError
+	if errors.As(err, &genaiErr) {
+		return isRetryableHTTPStatus(genaiErr.Code)
+	}
+	var genaiErrPtr *genai.APIError
+	if errors.As(err, &genaiErrPtr) && genaiErrPtr != nil {
+		return isRetryableHTTPStatus(genaiErrPtr.Code)
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "status 429") ||
+		strings.Contains(lower, "status 503") ||
+		strings.Contains(lower, "status 502") ||
+		strings.Contains(lower, "status 504") ||
+		strings.Contains(lower, "status 500") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "service unavailable") ||
+		strings.Contains(lower, "unavailable") ||
+		strings.Contains(lower, "overloaded")
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func computeRetryDelay(err error, attempt int, baseDelay time.Duration) time.Duration {
+	if baseDelay <= 0 {
+		baseDelay = defaultTileRetryBase
+	}
+	var interactionsErr *apierrors.APIError
+	if errors.As(err, &interactionsErr) && interactionsErr.RawResponse != nil {
+		if ra := strings.TrimSpace(interactionsErr.RawResponse.Header.Get("Retry-After")); ra != "" {
+			if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > maxTileRetryDelay {
+					d = maxTileRetryDelay
+				}
+				return d
+			}
+		}
+	}
+	delay := baseDelay << attempt
+	if delay > maxTileRetryDelay {
+		delay = maxTileRetryDelay
+	}
+	// Deterministic small jitter based on attempt + current nanosecond low bits without math/rand lock contention.
+	jitter := time.Duration(time.Now().UnixNano()%int64(max(1, int(baseDelay/4))))
+	if delay+jitter > maxTileRetryDelay {
+		return maxTileRetryDelay
+	}
+	return delay + jitter
+}
+
 func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) (*ScanResult, error) {
-	effectiveModel := strings.TrimSpace(model)
-	if effectiveModel == "" {
-		effectiveModel = g.DefaultModel
-	}
-	if effectiveModel == "" {
-		effectiveModel = "gemini-4-neon"
-	}
+	effectiveModel := g.resolveModel(model)
+
+	// Decode & auto-orient JPEG EXIF upfront so Pass 0, Pass 1, and tile crops share identical upright coordinates.
+	img, workBytes, workMime, decErr := normalizeImageForVision(imageBytes, mimeType)
 
 	// Pass 0: ultra-fast, zero-output-token Gemini Decision 2 triage & boundary planning.
-	triage, triageErr := g.TriageImage(ctx, imageBytes, mimeType, apiKey)
+	triage, triageErr := g.TriageImage(ctx, workBytes, workMime, apiKey)
 	if triageErr != nil {
 		triage = nil
 	}
@@ -275,13 +431,14 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if directSingle {
-		if item, err := g.IdentifySingleItem(ctx, imageBytes, mimeType, apiKey, readerModel); err == nil && item != nil {
+		if item, err := g.IdentifySingleItem(ctx, workBytes, workMime, apiKey, readerModel); err == nil && item != nil {
 			if triage != nil {
 				triage.TileCount = 1
 			}
 			return &ScanResult{
-				Books:  []DetectedBook{*item},
-				Triage: triage,
+				Books:     []DetectedBook{*item},
+				Triage:    triage,
+				TileCount: 1,
 			}, nil
 		}
 		// Fall through to tiled/single-pass if single-item identification fails.
@@ -292,9 +449,8 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		}
 	}
 
-	img, _, decErr := image.Decode(bytes.NewReader(imageBytes))
-	if decErr != nil {
-		books, err := g.analyzeSinglePass(ctx, imageBytes, mimeType, apiKey, readerModel, scanMode)
+	if decErr != nil || img == nil {
+		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
 		if err != nil {
 			return &ScanResult{Triage: triage}, err
 		}
@@ -302,9 +458,9 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if !skipPass1 || len(bands) == 0 {
-		detectedBands, layoutErr := g.detectShelfBands(ctx, imageBytes, mimeType, apiKey, readerModel)
+		detectedBands, layoutErr := g.detectShelfBands(ctx, workBytes, workMime, apiKey, readerModel)
 		if layoutErr != nil || len(detectedBands) == 0 {
-			books, err := g.analyzeSinglePass(ctx, imageBytes, mimeType, apiKey, readerModel, scanMode)
+			books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
 			if err != nil {
 				return &ScanResult{Triage: triage}, err
 			}
@@ -315,22 +471,33 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 
 	tiles := planTiles(bands, img.Bounds().Dx())
 	if len(tiles) == 0 {
-		books, err := g.analyzeSinglePass(ctx, imageBytes, mimeType, apiKey, readerModel, scanMode)
+		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
 		if err != nil {
 			return &ScanResult{Triage: triage}, err
 		}
 		return &ScanResult{Books: books, Triage: triage}, nil
 	}
 
+	return g.runTiledAnalysis(ctx, img, tiles, triage, workBytes, workMime, apiKey, readerModel, scanMode)
+}
+
+func (g *GeminiAnalyzer) runTiledAnalysis(
+	ctx context.Context,
+	img image.Image,
+	tiles []tilePlan,
+	triage *ScanTriage,
+	workBytes []byte,
+	workMime, apiKey, readerModel, scanMode string,
+) (*ScanResult, error) {
 	if triage != nil {
 		triage.TileCount = len(tiles)
 	}
 	tilePrompt := buildAdaptiveTilePrompt(triage)
 
-	// Single cropped tight band uses tile analyzer directly (faster & cleaner than uncropped frame).
 	type tileRes struct {
-		items []DetectedBook
-		err   error
+		items   []DetectedBook
+		retries int
+		err     error
 	}
 	results := make([]tileRes, len(tiles))
 	sem := make(chan struct{}, maxTileWorkers)
@@ -348,33 +515,26 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 				results[idx] = tileRes{err: cropErr}
 				return
 			}
-			outText, err := g.runVisionInteractionWithConfig(
-				ctx,
-				tilePrompt,
-				shelfSchema,
-				cropBytes,
-				"image/jpeg",
-				apiKey,
-				readerModel,
-				interactions.MediaResolutionUltraHigh,
-				interactions.ThinkingLevelLow,
-				16384,
-			)
+			outText, retries, err := g.executeTileWithRetry(ctx, tilePrompt, cropBytes, apiKey, readerModel)
 			if err != nil {
-				results[idx] = tileRes{err: err}
+				results[idx] = tileRes{retries: retries, err: err}
 				return
 			}
 			items, parseErr := ParseAndSortShelfResponse(outText)
-			results[idx] = tileRes{items: items, err: parseErr}
+			results[idx] = tileRes{items: items, retries: retries, err: parseErr}
 		}(i, tile)
 	}
 	wg.Wait()
 
 	var allDets []tileDetection
 	successCount := 0
+	failedCount := 0
+	totalRetries := 0
 	var firstErr error
 	for i, res := range results {
+		totalRetries += res.retries
 		if res.err != nil {
+			failedCount++
 			if firstErr == nil {
 				firstErr = res.err
 			}
@@ -397,20 +557,41 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		}
 	}
 
+	partialFailure := failedCount > 0 && successCount > 0
+	if triage != nil {
+		triage.TileCount = len(tiles)
+		triage.FailedTiles = failedCount
+		triage.TileRetries = totalRetries
+		triage.PartialFailure = partialFailure
+	}
+	if failedCount > 0 {
+		log.Printf("vision: tiled scan had %d/%d failed tiles (%d retries, partial_failure=%v): %v",
+			failedCount, len(tiles), totalRetries, partialFailure, firstErr)
+	}
+
 	if successCount == 0 {
 		if firstErr != nil {
-			return &ScanResult{Triage: triage}, firstErr
+			return &ScanResult{
+				Triage:      triage,
+				TileCount:   len(tiles),
+				FailedTiles: failedCount,
+				TileRetries: totalRetries,
+			}, firstErr
 		}
-		books, err := g.analyzeSinglePass(ctx, imageBytes, mimeType, apiKey, readerModel, scanMode)
+		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
 		if err != nil {
-			return &ScanResult{Triage: triage}, err
+			return &ScanResult{Triage: triage, TileCount: len(tiles)}, err
 		}
-		return &ScanResult{Books: books, Triage: triage}, nil
+		return &ScanResult{Books: books, Triage: triage, TileCount: len(tiles)}, nil
 	}
 
 	return &ScanResult{
-		Books:  mergeTileDetections(allDets),
-		Triage: triage,
+		Books:          mergeTileDetections(allDets),
+		Triage:         triage,
+		TileCount:      len(tiles),
+		FailedTiles:    failedCount,
+		TileRetries:    totalRetries,
+		PartialFailure: partialFailure,
 	}, nil
 }
 
@@ -493,17 +674,27 @@ func mergeTileDetections(dets []tileDetection) []DetectedBook {
 	}
 
 	// Merge cross-tile duplicates, keeping the highest-quality detection for each physical book.
+	// Check ALL members of each cluster so we neither merge two detections from the same tile
+	// (preserving side-by-side physical duplicate copies) nor miss transitive 3-tile overlaps.
 	var clusters [][]tileDetection
 	for _, d := range filtered {
 		placed := false
 		for ci := range clusters {
-			// Check against cluster representative(s). Never merge two detections from the SAME tile
-			// unless nearly identical spatial box + metadata (already handled per-tile).
-			rep := clusters[ci][0]
-			if rep.Tile.Index == d.Tile.Index {
+			sameTile := false
+			matchesAny := false
+			for _, member := range clusters[ci] {
+				if member.Tile.Index == d.Tile.Index {
+					sameTile = true
+					break
+				}
+				if !matchesAny && boxesSamePhysicalBook(member, d) {
+					matchesAny = true
+				}
+			}
+			if sameTile {
 				continue
 			}
-			if boxesSamePhysicalBook(rep, d) {
+			if matchesAny {
 				clusters[ci] = append(clusters[ci], d)
 				placed = true
 				break
@@ -672,12 +863,14 @@ func encodeJPEGNormalizedCrop(src image.Image, box [4]int, minWidthPx int) ([]by
 
 	var outImg image.Image = cropped
 	if minWidthPx > 0 && cropW < minWidthPx {
-		scale := int(math.Ceil(float64(minWidthPx) / float64(cropW)))
-		if scale > 3 {
-			scale = 3
+		scale := float64(minWidthPx) / float64(cropW)
+		if scale > 3.0 {
+			scale = 3.0
 		}
-		if scale >= 2 {
-			outImg = bilinearScale(cropped, cropW*scale, cropH*scale)
+		if scale > 1.05 {
+			dstW := max(1, int(math.Round(float64(cropW)*scale)))
+			dstH := max(1, int(math.Round(float64(cropH)*scale)))
+			outImg = bilinearScale(cropped, dstW, dstH)
 		}
 	}
 
@@ -691,35 +884,229 @@ func encodeJPEGNormalizedCrop(src image.Image, box [4]int, minWidthPx int) ([]by
 func bilinearScale(src *image.RGBA, dstW, dstH int) *image.RGBA {
 	srcW := src.Bounds().Dx()
 	srcH := src.Bounds().Dy()
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, max(0, dstW), max(0, dstH)))
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	xRatio := float64(srcW-1) / float64(max(1, dstW-1))
 	yRatio := float64(srcH-1) / float64(max(1, dstH-1))
+
+	// Precompute horizontal offsets and weights once for fast direct-Pix inner loop.
+	x0Off := make([]int, dstW)
+	x1Off := make([]int, dstW)
+	wxArr := make([]float64, dstW)
+	for x := 0; x < dstW; x++ {
+		fx := float64(x) * xRatio
+		x0 := int(fx)
+		x1 := min(x0+1, srcW-1)
+		x0Off[x] = x0 * 4
+		x1Off[x] = x1 * 4
+		wxArr[x] = fx - float64(x0)
+	}
+
+	srcPix := src.Pix
+	srcStride := src.Stride
+	dstPix := dst.Pix
+	dstStride := dst.Stride
 
 	for y := 0; y < dstH; y++ {
 		fy := float64(y) * yRatio
 		y0 := int(fy)
 		y1 := min(y0+1, srcH-1)
 		wy := fy - float64(y0)
+		wyInv := 1.0 - wy
+
+		row0 := y0 * srcStride
+		row1 := y1 * srcStride
+		dstRow := y * dstStride
+
 		for x := 0; x < dstW; x++ {
-			fx := float64(x) * xRatio
-			x0 := int(fx)
-			x1 := min(x0+1, srcW-1)
-			wx := fx - float64(x0)
+			wx := wxArr[x]
+			wxInv := 1.0 - wx
 
-			c00 := src.RGBAAt(x0, y0)
-			c10 := src.RGBAAt(x1, y0)
-			c01 := src.RGBAAt(x0, y1)
-			c11 := src.RGBAAt(x1, y1)
+			w00 := wxInv * wyInv
+			w10 := wx * wyInv
+			w01 := wxInv * wy
+			w11 := wx * wy
 
-			r := (1-wx)*(1-wy)*float64(c00.R) + wx*(1-wy)*float64(c10.R) + (1-wx)*wy*float64(c01.R) + wx*wy*float64(c11.R)
-			g := (1-wx)*(1-wy)*float64(c00.G) + wx*(1-wy)*float64(c10.G) + (1-wx)*wy*float64(c01.G) + wx*wy*float64(c11.G)
-			b := (1-wx)*(1-wy)*float64(c00.B) + wx*(1-wy)*float64(c10.B) + (1-wx)*wy*float64(c01.B) + wx*wy*float64(c11.B)
-			dst.SetRGBA(x, y, color.RGBA{
-				R: uint8(math.Round(r)),
-				G: uint8(math.Round(g)),
-				B: uint8(math.Round(b)),
-				A: 255,
-			})
+			i00 := row0 + x0Off[x]
+			i10 := row0 + x1Off[x]
+			i01 := row1 + x0Off[x]
+			i11 := row1 + x1Off[x]
+
+			di := dstRow + x*4
+			dstPix[di] = uint8(w00*float64(srcPix[i00]) + w10*float64(srcPix[i10]) + w01*float64(srcPix[i01]) + w11*float64(srcPix[i11]) + 0.5)
+			dstPix[di+1] = uint8(w00*float64(srcPix[i00+1]) + w10*float64(srcPix[i10+1]) + w01*float64(srcPix[i01+1]) + w11*float64(srcPix[i11+1]) + 0.5)
+			dstPix[di+2] = uint8(w00*float64(srcPix[i00+2]) + w10*float64(srcPix[i10+2]) + w01*float64(srcPix[i01+2]) + w11*float64(srcPix[i11+2]) + 0.5)
+			dstPix[di+3] = uint8(w00*float64(srcPix[i00+3]) + w10*float64(srcPix[i10+3]) + w01*float64(srcPix[i01+3]) + w11*float64(srcPix[i11+3]) + 0.5)
+		}
+	}
+	return dst
+}
+
+// decodeAndOrientImage decodes JPEG, PNG, GIF, or WebP bytes and applies JPEG EXIF auto-orientation
+// when an Orientation tag (2..8) is present.
+func decodeAndOrientImage(data []byte) (img image.Image, format string, oriented bool, err error) {
+	img, format, err = image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", false, err
+	}
+	if format == "jpeg" {
+		if orient := readJPEGEXIFOrientation(data); orient >= 2 && orient <= 8 {
+			return applyEXIFOrientation(img, orient), format, true, nil
+		}
+	}
+	return img, format, false, nil
+}
+
+// normalizeImageForVision decodes and auto-orients imageBytes. When JPEG EXIF orientation != 1,
+// it re-encodes upright JPEG bytes so Pass 0, Pass 1, and tile crops share identical coordinates.
+func normalizeImageForVision(imageBytes []byte, mimeType string) (image.Image, []byte, string, error) {
+	img, _, oriented, err := decodeAndOrientImage(imageBytes)
+	if err != nil {
+		return nil, imageBytes, mimeType, err
+	}
+	if oriented {
+		var buf bytes.Buffer
+		if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 94}); encErr == nil {
+			return img, buf.Bytes(), "image/jpeg", nil
+		}
+	}
+	return img, imageBytes, mimeType, nil
+}
+
+// readJPEGEXIFOrientation parses the TIFF IFD0 Orientation tag (0x0112) from a JPEG APP1 Exif segment.
+// Returns 1 (normal) if absent or malformed.
+func readJPEGEXIFOrientation(data []byte) int {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return 1
+	}
+	pos := 2
+	for pos+4 <= len(data) {
+		if data[pos] != 0xFF {
+			return 1
+		}
+		// Skip fill 0xFF bytes
+		for pos < len(data) && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(data) {
+			return 1
+		}
+		marker := data[pos]
+		pos++
+		// SOS (0xDA) or EOI (0xD9) ends metadata headers.
+		if marker == 0xDA || marker == 0xD9 {
+			return 1
+		}
+		// Standalone markers without length
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if pos+2 > len(data) {
+			return 1
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(data) {
+			return 1
+		}
+		seg := data[pos+2 : pos+segLen]
+		pos += segLen
+
+		if marker == 0xE1 && len(seg) >= 14 && bytes.Equal(seg[:6], []byte("Exif\x00\x00")) {
+			return parseTIFFOrientation(seg[6:])
+		}
+	}
+	return 1
+}
+
+func parseTIFFOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder
+	switch {
+	case tiff[0] == 'I' && tiff[1] == 'I':
+		bo = binary.LittleEndian
+	case tiff[0] == 'M' && tiff[1] == 'M':
+		bo = binary.BigEndian
+	default:
+		return 1
+	}
+	if bo.Uint16(tiff[2:4]) != 42 {
+		return 1
+	}
+	ifdOff := int(bo.Uint32(tiff[4:8]))
+	if ifdOff < 8 || ifdOff+2 > len(tiff) {
+		return 1
+	}
+	numEntries := int(bo.Uint16(tiff[ifdOff : ifdOff+2]))
+	entryPos := ifdOff + 2
+	for i := 0; i < numEntries; i++ {
+		if entryPos+12 > len(tiff) {
+			return 1
+		}
+		tag := bo.Uint16(tiff[entryPos : entryPos+2])
+		typ := bo.Uint16(tiff[entryPos+2 : entryPos+4])
+		count := bo.Uint32(tiff[entryPos+4 : entryPos+8])
+		if tag == 0x0112 && typ == 3 && count >= 1 {
+			val := int(bo.Uint16(tiff[entryPos+8 : entryPos+10]))
+			if val >= 1 && val <= 8 {
+				return val
+			}
+			return 1
+		}
+		entryPos += 12
+	}
+	return 1
+}
+
+func applyEXIFOrientation(src image.Image, orient int) image.Image {
+	if orient <= 1 || orient > 8 {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return src
+	}
+
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+
+	dstW, dstH := w, h
+	if orient >= 5 {
+		dstW, dstH = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	srcPix := rgba.Pix
+	dstPix := dst.Pix
+	srcStride := rgba.Stride
+	dstStride := dst.Stride
+
+	for sy := 0; sy < h; sy++ {
+		sRow := sy * srcStride
+		for sx := 0; sx < w; sx++ {
+			var dx, dy int
+			switch orient {
+			case 2: // Flip horizontal
+				dx, dy = w-1-sx, sy
+			case 3: // Rotate 180
+				dx, dy = w-1-sx, h-1-sy
+			case 4: // Flip vertical
+				dx, dy = sx, h-1-sy
+			case 5: // Transpose
+				dx, dy = sy, sx
+			case 6: // Rotate 90 CW
+				dx, dy = h-1-sy, sx
+			case 7: // Transverse
+				dx, dy = h-1-sy, w-1-sx
+			case 8: // Rotate 270 CW (90 CCW)
+				dx, dy = sy, w-1-sx
+			}
+			si := sRow + sx*4
+			di := dy*dstStride + dx*4
+			copy(dstPix[di:di+4], srcPix[si:si+4])
 		}
 	}
 	return dst
