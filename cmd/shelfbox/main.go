@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/api"
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/config"
@@ -69,8 +70,26 @@ func main() {
 	}
 	defer blobs.Close()
 
+	serverTarget, tErr := aiclient.ResolveServer(cfg.AIBackend, cfg.GeminiAPIKey, cfg.VertexProjectID, cfg.VertexLocation)
+	if tErr != nil {
+		if !errors.Is(tErr, aiclient.ErrNoBackendConfigured) {
+			log.Fatalf("AI backend config error: %v", tErr)
+		}
+		log.Printf("No server AI backend configured (users must connect their own Gemini API key in Settings)")
+	} else {
+		log.Printf("Using server AI backend: %s", serverTarget.Backend)
+	}
+
 	analyzer := vision.NewGeminiAnalyzer(cfg.GeminiAPIKey, cfg.VisionModel)
+	analyzer.ServerTarget = serverTarget
 	enricher := enrich.NewService(store, cfg.CoversDir, cfg.GeminiAPIKey, cfg.SummaryModel, blobs)
+	enricher.ServerTarget = serverTarget
+	if enricher.GeminiSummary != nil {
+		enricher.GeminiSummary.ServerTarget = serverTarget
+		enricher.GeminiSummary.EnableSearchGrounding = cfg.EnableGeminiSearchGrounding
+		enricher.GeminiSummary.SummaryThinkingLevel = cfg.GeminiSummaryThinkingLevel
+		enricher.GeminiSummary.SummaryMaxOutputTokens = cfg.GeminiSummaryMaxOutputTokens
+	}
 	enricher.Start(ctx)
 	defer enricher.Stop()
 
@@ -87,7 +106,10 @@ func main() {
 		}()
 	}
 
-	srv := api.NewServer(cfg, store, analyzer, enricher, web.Assets, blobs)
+	srv, sErr := api.NewServerWithError(cfg, store, analyzer, enricher, web.Assets, blobs)
+	if sErr != nil {
+		log.Fatalf("server init error: %v", sErr)
+	}
 
 	addr := cfg.Host + ":" + cfg.Port
 	httpServer := &http.Server{
