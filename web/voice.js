@@ -4,6 +4,30 @@ import { t } from './i18n.js';
 
 const STORAGE_VOICE = 'shelfbox-voice-name';
 const WS_PING_MS = 25000;
+const BYOK_ERROR_CODES = new Set([
+  'USER_KEY_INVALID',
+  'USER_KEY_UNREADABLE',
+  'GEMINI_KEY_REQUIRED',
+  'STARTER_QUOTA_EXCEEDED',
+  'SERVER_DAILY_CAP_REACHED',
+  'EMAIL_NOT_VERIFIED',
+]);
+
+function readStoredVoice() {
+  try {
+    return localStorage.getItem(STORAGE_VOICE) || 'Puck';
+  } catch {
+    return 'Puck';
+  }
+}
+
+function writeStoredVoice(voice) {
+  try {
+    localStorage.setItem(STORAGE_VOICE, voice);
+  } catch {
+    // Ignore storage access errors (private mode, restricted iframe, quota).
+  }
+}
 
 let voiceStatus = {
   enabled: false,
@@ -14,7 +38,7 @@ let voiceStatus = {
   sample_rate: 24000,
 };
 
-let selectedVoice = localStorage.getItem(STORAGE_VOICE) || 'Puck';
+let selectedVoice = readStoredVoice();
 let actionHandler = null;
 let dockOpen = false;
 let liveState = 'idle'; // 'idle' | 'connecting' | 'listening' | 'speaking' | 'error'
@@ -34,6 +58,7 @@ let micStream = null;
 let micCtx = null;
 let micSource = null;
 let micNode = null;
+let micDownsampler = null;
 let micActive = false;
 
 let transcriptLines = [];
@@ -226,6 +251,7 @@ function showUIActionPill(action, payload) {
 
 function stopMicCapture(sendEnd = true) {
   micActive = false;
+  micDownsampler = null;
   if (micNode) {
     try { micNode.disconnect(); } catch {}
     micNode = null;
@@ -266,10 +292,11 @@ async function startMicCapture() {
   });
   micStream = stream;
 
+  const targetRate = voiceStatus.input_sample_rate || 16000;
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let ctx;
   try {
-    ctx = new AudioCtx({ sampleRate: 16000 });
+    ctx = new AudioCtx({ sampleRate: targetRate });
   } catch {
     ctx = new AudioCtx();
   }
@@ -277,11 +304,12 @@ async function startMicCapture() {
   if (ctx.state === 'suspended') await ctx.resume();
 
   micSource = ctx.createMediaStreamSource(stream);
-  const inputRate = ctx.sampleRate || 16000;
+  const inputRate = ctx.sampleRate || targetRate;
+  micDownsampler = createDownsampler(inputRate, targetRate);
 
   const sendFloatChunk = (float32) => {
     if (!micActive || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const pcm16 = downsampleToInt16(float32, inputRate, 16000);
+    const pcm16 = micDownsampler ? micDownsampler(float32) : downsampleToInt16(float32, inputRate, targetRate);
     if (pcm16.byteLength > 0) {
       try { ws.send(pcm16.buffer); } catch {}
     }
@@ -329,24 +357,152 @@ async function startMicCapture() {
   setLiveState('listening');
 }
 
-function downsampleToInt16(float32, inRate, outRate) {
-  if (inRate === outRate) {
-    const out = new Int16Array(float32.length);
-    for (let i = 0; i < float32.length; i++) {
-      const s = Math.max(-1, Math.min(1, float32[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return out;
+function floatToInt16Sample(v) {
+  const s = Math.max(-1, Math.min(1, v));
+  return s < 0 ? Math.max(-0x8000, Math.round(s * 0x8000)) : Math.min(0x7fff, Math.round(s * 0x7fff));
+}
+
+// Designs a normalized Blackman-windowed sinc FIR low-pass anti-aliasing kernel
+// with cutoff at 0.45 * outRate (safely below the outRate / 2 Nyquist limit).
+function designLowPassKernel(inRate, outRate, halfLen = 15) {
+  const tapCount = halfLen * 2 + 1;
+  const kernel = new Float32Array(tapCount);
+  const fcNorm = Math.min(0.49, (0.45 * outRate) / inRate);
+  let sum = 0;
+  for (let k = 0; k < tapCount; k++) {
+    const n = k - halfLen;
+    const sinc = n === 0 ? 2 * fcNorm : Math.sin(2 * Math.PI * fcNorm * n) / (Math.PI * n);
+    const win =
+      0.42
+      - 0.5 * Math.cos((2 * Math.PI * k) / (tapCount - 1))
+      + 0.08 * Math.cos((4 * Math.PI * k) / (tapCount - 1));
+    const val = sinc * win;
+    kernel[k] = val;
+    sum += val;
   }
+  if (sum !== 0) {
+    for (let k = 0; k < tapCount; k++) kernel[k] /= sum;
+  }
+  return kernel;
+}
+
+// Creates a stateful anti-aliasing low-pass FIR + linear-interpolating resampler
+// that preserves filter history and fractional phase across consecutive audio chunks.
+function createDownsampler(inRate, outRate) {
+  if (!inRate || !outRate || inRate === outRate) {
+    return (float32) => {
+      const out = new Int16Array(float32.length);
+      for (let i = 0; i < float32.length; i++) {
+        out[i] = floatToInt16Sample(float32[i]);
+      }
+      return out;
+    };
+  }
+
   const ratio = inRate / outRate;
-  const newLen = Math.max(1, Math.floor(float32.length / ratio));
-  const out = new Int16Array(newLen);
-  for (let i = 0; i < newLen; i++) {
-    const idx = Math.min(float32.length - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, float32[idx]));
-    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  const useLowPass = inRate > outRate;
+  const kernel = useLowPass ? designLowPassKernel(inRate, outRate, 15) : null;
+  const histLen = kernel ? kernel.length - 1 : 0;
+  let tail = histLen > 0 ? new Float32Array(histLen) : null;
+  let prevFiltered = 0;
+  let phase = 1; // 1 points to the first sample of the first chunk (filteredBuf[1])
+
+  return (float32) => {
+    const n = float32 ? float32.length : 0;
+    if (n === 0) return new Int16Array(0);
+
+    const filteredBuf = new Float32Array(n + 1);
+    filteredBuf[0] = prevFiltered;
+
+    if (useLowPass) {
+      const work = new Float32Array(histLen + n);
+      work.set(tail, 0);
+      work.set(float32, histLen);
+      const taps = kernel.length;
+      for (let j = 0; j < n; j++) {
+        let acc = 0;
+        for (let k = 0; k < taps; k++) {
+          acc += kernel[k] * work[j + k];
+        }
+        filteredBuf[j + 1] = acc;
+      }
+      tail.set(work.subarray(work.length - histLen));
+    } else {
+      filteredBuf.set(float32, 1);
+    }
+
+    prevFiltered = filteredBuf[n];
+
+    if (phase >= n) {
+      phase -= n;
+      return new Int16Array(0);
+    }
+
+    const outCount = Math.floor((n - 1e-9 - phase) / ratio) + 1;
+    const out = new Int16Array(Math.max(0, outCount));
+    let pos = phase;
+    let outIdx = 0;
+    while (pos < n && outIdx < out.length) {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const sample = filteredBuf[idx] + frac * (filteredBuf[idx + 1] - filteredBuf[idx]);
+      out[outIdx++] = floatToInt16Sample(sample);
+      pos += ratio;
+    }
+    phase = pos - n;
+    return outIdx === out.length ? out : out.subarray(0, outIdx);
+  };
+}
+
+function downsampleToInt16(float32, inRate, outRate) {
+  return createDownsampler(inRate, outRate)(float32);
+}
+
+function isByokOrQuotaError(errMsg, errCode = '') {
+  const code = String(errCode || '').trim().toUpperCase();
+  if (code && BYOK_ERROR_CODES.has(code)) {
+    return true;
   }
-  return out;
+  const lower = String(errMsg || '').toLowerCase();
+  if (!lower) return false;
+  // Never open BYOK diagnosis on transient network, timeout, or upstream availability errors.
+  if (
+    lower.includes('timeout')
+    || lower.includes('deadline exceeded')
+    || lower.includes('eof')
+    || lower.includes('reset by peer')
+    || lower.includes('broken pipe')
+    || lower.includes('connection refused')
+    || lower.includes('temporary')
+    || lower.includes('unavailable')
+    || lower.includes('status 500')
+    || lower.includes('status 502')
+    || lower.includes('status 503')
+    || lower.includes('status 504')
+    || lower.includes('goaway')
+    || lower.includes('network')
+    || lower.includes('not started')
+    || lower.includes('closed')
+  ) {
+    return false;
+  }
+  return (
+    lower.includes('api_key_invalid')
+    || lower.includes('api key not valid')
+    || lower.includes('invalid api key')
+    || lower.includes('api key')
+    || lower.includes('permission_denied')
+    || lower.includes('unauthenticated')
+    || lower.includes('status 401')
+    || lower.includes('status 402')
+    || lower.includes('status 403')
+    || lower.includes('status 428')
+    || lower.includes('starter')
+    || lower.includes('quota')
+    || lower.includes('free starter')
+    || lower.includes('connect your own')
+    || lower.includes('gemini_api_key')
+  );
 }
 
 function clearPing() {
@@ -369,6 +525,7 @@ async function ensureSessionReady() {
   setLiveState('connecting');
   connectPromise = new Promise((resolve, reject) => {
     let readyResolved = false;
+    let wsOpened = false;
     const socket = new WebSocket(wsURL());
     socket.binaryType = 'arraybuffer';
     ws = socket;
@@ -383,6 +540,7 @@ async function ensureSessionReady() {
     }, 14000);
 
     socket.addEventListener('open', () => {
+      wsOpened = true;
       pingTimer = setInterval(() => {
         if (ws === socket && socket.readyState === WebSocket.OPEN) {
           try { socket.send(JSON.stringify({ type: 'PING' })); } catch {}
@@ -411,15 +569,15 @@ async function ensureSessionReady() {
       switch (msg.type) {
         case 'STATUS':
           if (msg.state === 'ready') {
+            setLiveState(micActive ? 'listening' : (activeSources.size > 0 ? 'speaking' : 'idle'));
             if (!readyResolved) {
               readyResolved = true;
               clearTimeout(timeout);
               connectPromise = null;
-              setLiveState(micActive ? 'listening' : 'idle');
               resolve(socket);
             }
-          } else if (msg.state === 'connecting') {
-            setLiveState('connecting');
+          } else if (msg.state === 'connecting' || msg.state === 'reconnecting') {
+            setLiveState('connecting', msg.state === 'reconnecting' ? (msg.detail || '') : '');
           } else if (msg.state === 'idle' && !micActive && activeSources.size === 0) {
             setLiveState('idle');
           }
@@ -454,7 +612,9 @@ async function ensureSessionReady() {
         case 'ERROR':
           setLiveState('error', msg.error || t('voice.errorGeneric'));
           toast(msg.error || t('voice.errorGeneric'), true);
-          diagnoseVoiceBYOK();
+          if (isByokOrQuotaError(msg.error, msg.code)) {
+            diagnoseVoiceBYOK();
+          }
           if (!readyResolved) {
             readyResolved = true;
             clearTimeout(timeout);
@@ -465,7 +625,7 @@ async function ensureSessionReady() {
       }
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (ev) => {
       clearTimeout(timeout);
       clearPing();
       if (ws === socket) {
@@ -474,7 +634,13 @@ async function ensureSessionReady() {
         stopMicCapture(false);
         if (!readyResolved) {
           readyResolved = true;
-          diagnoseVoiceBYOK();
+          const isNormalOrGoingAway = ev && (ev.code === 1000 || ev.code === 1001);
+          const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+          // Only diagnose BYOK/quota if the HTTP upgrade handshake itself failed while online;
+          // avoid popping BYOK wizard on transient post-open drops or network blips.
+          if (!wsOpened && !isNormalOrGoingAway && isOnline) {
+            diagnoseVoiceBYOK();
+          }
           reject(new Error(t('voice.wsClosed')));
         } else if (liveState !== 'error') {
           setLiveState('idle');
@@ -629,7 +795,7 @@ export function initVoice(onUIAction) {
 
   voiceSel?.addEventListener('change', (e) => {
     selectedVoice = e.target.value;
-    localStorage.setItem(STORAGE_VOICE, selectedVoice);
+    writeStoredVoice(selectedVoice);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({
         type: 'START',
