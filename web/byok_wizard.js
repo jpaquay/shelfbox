@@ -147,13 +147,13 @@ export function openByokWizard(opts = {}) {
             <label class="field">${esc(t('byok.s2FieldLabel'))}
               <div class="byok-key-row">
                 <input type="password" id="byok-key-input" autocomplete="off" spellcheck="false" placeholder="AIza…" required>
-                <button type="button" class="btn btn-sm" id="byok-toggle-vis" aria-label="${esc(t('byok.s2ShowAria'))}">${esc(t('byok.s2Show'))}</button>
+                <button type="button" class="btn btn-sm" id="byok-toggle-vis" aria-pressed="false" aria-label="${esc(t('byok.s2ShowAria'))}">${esc(t('byok.s2Show'))}</button>
               </div>
             </label>
             <p class="muted" style="font-size:0.78rem;margin:0.45rem 0 0;">
               ${t('byok.s2HintHtml')}
             </p>
-            <div id="byok-probe-status" class="byok-status-msg" hidden></div>
+            <div id="byok-probe-status" class="byok-status-msg" role="status" aria-live="polite" hidden></div>
             <div class="row-actions" style="justify-content:space-between;margin-top:1rem;">
               <button type="button" class="btn" id="byok-back-btn">${esc(t('byok.back'))}</button>
               <button type="submit" class="btn btn-primary" id="byok-test-save-btn">${esc(t('byok.testConnect'))}</button>
@@ -172,6 +172,7 @@ export function openByokWizard(opts = {}) {
         const show = input.type === 'password';
         input.type = show ? 'text' : 'password';
         toggleVis.textContent = show ? t('byok.s2Hide') : t('byok.s2Show');
+        toggleVis.setAttribute('aria-pressed', show ? 'true' : 'false');
       });
 
       const statusBox = body.querySelector('#byok-probe-status');
@@ -186,7 +187,7 @@ export function openByokWizard(opts = {}) {
         e.preventDefault();
         if (saving) return;
         const key = String(input.value || '').trim();
-        if (!/^AIza[0-9A-Za-z_-]{20,200}$/.test(key)) {
+        if (!/^AIza[A-Za-z0-9_-]{26,60}$/.test(key)) {
           showStatus(t('byok.invalidFormat'), 'error');
           return;
         }

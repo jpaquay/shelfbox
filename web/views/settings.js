@@ -1,4 +1,4 @@
-import { api, esc, url, state, toast, getThemePreference, setTheme } from '../app.js';
+import { api, esc, url, state, toast, getThemePreference, setTheme, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { getLocale, setLocale, t } from '../i18n.js';
 
@@ -27,8 +27,15 @@ function renderModelSelect(name, current) {
   `;
 }
 
-export async function renderSettings(container) {
-  const settings = await api('/api/settings');
+export async function renderSettings(container, signal) {
+  let settings;
+  try {
+    settings = await api('/api/settings', signal ? { signal } : {});
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) return;
+    throw err;
+  }
+  if (signal?.aborted) return;
   const st = state.stats || {};
   const quota = settings.quota || {};
   state.quota = quota;
@@ -66,7 +73,7 @@ export async function renderSettings(container) {
         <button type="button" class="btn btn-sm btn-primary" id="btn-open-byok-wizard">${esc(t('settings.replaceKey'))}</button>
         <button type="button" class="btn btn-sm btn-danger" id="btn-delete-user-key">${esc(t('settings.removeKey'))}</button>
       </div>
-      <div id="byok-saved-probe-msg" class="byok-status-msg info" hidden></div>
+      <div id="byok-saved-probe-msg" class="byok-status-msg info" role="status" aria-live="polite" hidden></div>
     </div>
   ` : `
     <div class="byok-card">
@@ -183,7 +190,7 @@ export async function renderSettings(container) {
     });
   });
 
-  document.getElementById('btn-test-saved-key')?.addEventListener('click', async () => {
+  document.getElementById('btn-test-saved-key')?.addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
     const msgBox = document.getElementById('byok-saved-probe-msg');
     if (msgBox) {
       msgBox.hidden = false;
@@ -200,58 +207,70 @@ export async function renderSettings(container) {
         msgBox.className = `byok-status-msg ${res.valid ? 'info' : 'error'}`;
         msgBox.textContent = res.message || (res.valid ? t('settings.savedKeyValid') : t('settings.savedKeyInvalid'));
       }
-      if (!res.valid) renderSettings(container);
+      if (!res.valid) renderSettings(container, signal);
     } catch (err) {
       if (msgBox) {
         msgBox.className = 'byok-status-msg error';
         msgBox.textContent = err.message;
       }
     }
+  }));
+
+  document.getElementById('btn-delete-user-key')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const ok = await confirmDialog({
+      title: t('settings.confirmRemoveKeyTitle'),
+      message: t('settings.confirmRemoveKeyBody'),
+      confirmLabel: t('settings.removeKey'),
+    });
+    if (!ok) return;
+    await withSubmitLock(btn, async () => {
+      try {
+        await api('/api/settings/api-key', { method: 'DELETE' });
+        toast(t('settings.removedKeyToast'));
+        renderSettings(container, signal);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   });
 
-  document.getElementById('btn-delete-user-key')?.addEventListener('click', async () => {
-    try {
-      await api('/api/settings/api-key', { method: 'DELETE' });
-      toast(t('settings.removedKeyToast'));
-      renderSettings(container);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  document.getElementById('settings-form').addEventListener('submit', async (e) => {
+  document.getElementById('settings-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const payload = {
-      vision_model: fd.get('vision_model'),
-      summary_model: fd.get('summary_model'),
-      preferred_language: fd.get('preferred_language'),
-    };
-    const key = fd.get('gemini_api_key').trim();
-    if (key) {
-      payload.gemini_api_key = key;
-      payload.verify_key = true;
-    }
+    const form = e.currentTarget;
+    withSubmitLock(form, async () => {
+      const fd = new FormData(form);
+      const payload = {
+        vision_model: fd.get('vision_model'),
+        summary_model: fd.get('summary_model'),
+        preferred_language: fd.get('preferred_language'),
+      };
+      const key = fd.get('gemini_api_key').trim();
+      if (key) {
+        payload.gemini_api_key = key;
+        payload.verify_key = true;
+      }
 
-    try {
-      await api('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      toast(t('settings.savedToast'));
-      renderSettings(container);
-    } catch (err) {
-      toast(err.message, true);
-    }
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(t('settings.savedToast'));
+        renderSettings(container, signal);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   });
 
-  document.getElementById('btn-enrich-all').addEventListener('click', async () => {
+  document.getElementById('btn-enrich-all').addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
     try {
       const res = await api('/api/enrich/missing', { method: 'POST' });
       toast(t('settings.queuedEnrichToast', { count: res.queued }));
     } catch (err) {
       toast(err.message, true);
     }
-  });
+  }));
 }

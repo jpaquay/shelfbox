@@ -1,5 +1,7 @@
-import { api, coverImgUrl, esc, toast, openItemDetail } from '../app.js';
+import { api, coverImgUrl, esc, toast, openItemDetail, isAbortError, withSubmitLock } from '../app.js';
 import { getLocale, t, tItemType, tReadingStatus } from '../i18n.js';
+
+const MAX_VOLUME_PILLS = 80;
 
 const seriesUiState = {
   q: '',
@@ -7,18 +9,64 @@ const seriesUiState = {
   sort: 'owned_desc', // 'owned_desc' | 'name_asc' | 'missing_desc'
 };
 
-export async function renderSeries(container, selectedSeriesId) {
-  const data = await api('/api/series');
+let seriesFetchController = null;
+let seriesDebounceTimer = null;
+
+export async function renderSeries(container, selectedSeriesId, opts = {}) {
+  if (seriesDebounceTimer) {
+    clearTimeout(seriesDebounceTimer);
+    seriesDebounceTimer = null;
+  }
+  if (seriesFetchController) {
+    seriesFetchController.abort();
+  }
+  const controller = new AbortController();
+  seriesFetchController = controller;
+  const parentSignal = opts.signal || null;
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+      return;
+    }
+    parentSignal.addEventListener('abort', () => {
+      controller.abort();
+      if (seriesDebounceTimer) {
+        clearTimeout(seriesDebounceTimer);
+        seriesDebounceTimer = null;
+      }
+    }, { once: true });
+  }
+  const { signal } = controller;
+
+  const activeEl = document.activeElement;
+  const preserveSearchFocus = Boolean(opts.fromSearch || (activeEl && activeEl.id === 'series-search'));
+  const savedSelStart = preserveSearchFocus && activeEl && typeof activeEl.selectionStart === 'number'
+    ? activeEl.selectionStart
+    : null;
+  const savedSelEnd = preserveSearchFocus && activeEl && typeof activeEl.selectionEnd === 'number'
+    ? activeEl.selectionEnd
+    : null;
+
+  let data;
+  try {
+    data = await api('/api/series', { signal });
+  } catch (err) {
+    if (isAbortError(err) || signal.aborted) return;
+    throw err;
+  }
+  if (signal.aborted) return;
   const allSeries = (data.series || []).filter((sr) => sr.owned_count > 0 || sr.wishlist_count > 0);
 
   let detail = null;
   if (selectedSeriesId) {
     try {
-      detail = await api('/api/series/' + encodeURIComponent(selectedSeriesId));
-    } catch {
+      detail = await api('/api/series/' + encodeURIComponent(selectedSeriesId), { signal });
+    } catch (err) {
+      if (isAbortError(err) || signal.aborted) return;
       detail = null;
     }
   }
+  if (signal.aborted) return;
 
   const withGapsCount = allSeries.filter((s) => (s.missing_volumes || []).length > 0).length;
   const completeCount = allSeries.length - withGapsCount;
@@ -67,9 +115,9 @@ export async function renderSeries(container, selectedSeriesId) {
         <input type="search" id="series-search" placeholder="${esc(t('series.searchPlaceholder'))}" value="${esc(seriesUiState.q)}">
       </div>
       <div class="pill-bar">
-        <button type="button" class="pill ${seriesUiState.filter === 'all' ? 'active' : ''}" data-sfilter="all">${esc(t('series.filterAll', { count: allSeries.length }))}</button>
-        <button type="button" class="pill ${seriesUiState.filter === 'gaps' ? 'active' : ''}" data-sfilter="gaps">${esc(t('series.filterGaps', { count: withGapsCount }))}</button>
-        <button type="button" class="pill ${seriesUiState.filter === 'complete' ? 'active' : ''}" data-sfilter="complete">${esc(t('series.filterComplete', { count: completeCount }))}</button>
+        <button type="button" class="pill ${seriesUiState.filter === 'all' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'all' ? 'true' : 'false'}" data-sfilter="all">${esc(t('series.filterAll', { count: allSeries.length }))}</button>
+        <button type="button" class="pill ${seriesUiState.filter === 'gaps' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'gaps' ? 'true' : 'false'}" data-sfilter="gaps">${esc(t('series.filterGaps', { count: withGapsCount }))}</button>
+        <button type="button" class="pill ${seriesUiState.filter === 'complete' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'complete' ? 'true' : 'false'}" data-sfilter="complete">${esc(t('series.filterComplete', { count: completeCount }))}</button>
       </div>
       <select id="series-sort" style="width:auto;">
         <option value="owned_desc" ${seriesUiState.sort === 'owned_desc' ? 'selected' : ''}>${esc(t('series.sortOwned'))}</option>
@@ -86,30 +134,31 @@ export async function renderSeries(container, selectedSeriesId) {
     }
   `;
 
-  let sTimer = null;
   const sInput = document.getElementById('series-search');
   sInput?.addEventListener('input', () => {
-    clearTimeout(sTimer);
-    sTimer = setTimeout(() => {
+    clearTimeout(seriesDebounceTimer);
+    seriesDebounceTimer = setTimeout(() => {
       seriesUiState.q = sInput.value;
-      renderSeries(container, selectedSeriesId);
+      renderSeries(container, selectedSeriesId, { signal: parentSignal, fromSearch: true });
     }, 180);
   });
-  if (seriesUiState.q && sInput) {
+  if (preserveSearchFocus && sInput) {
     sInput.focus();
-    sInput.setSelectionRange(sInput.value.length, sInput.value.length);
+    const posStart = savedSelStart !== null ? Math.min(savedSelStart, sInput.value.length) : sInput.value.length;
+    const posEnd = savedSelEnd !== null ? Math.min(savedSelEnd, sInput.value.length) : posStart;
+    sInput.setSelectionRange(posStart, posEnd);
   }
 
   container.querySelectorAll('[data-sfilter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       seriesUiState.filter = btn.dataset.sfilter;
-      renderSeries(container, selectedSeriesId);
+      renderSeries(container, selectedSeriesId, { signal: parentSignal });
     });
   });
 
   document.getElementById('series-sort')?.addEventListener('change', (e) => {
     seriesUiState.sort = e.target.value;
-    renderSeries(container, selectedSeriesId);
+    renderSeries(container, selectedSeriesId, { signal: parentSignal });
   });
 
   container.querySelectorAll('[data-open-series]').forEach((el) => {
@@ -131,7 +180,7 @@ export async function renderSeries(container, selectedSeriesId) {
           body: JSON.stringify({ volume: vol }),
         });
         toast(t('series.addedWishlistToast', { vol }));
-        renderSeries(container, selectedSeriesId);
+        renderSeries(container, selectedSeriesId, { signal: parentSignal });
       } catch (err) {
         toast(err.message, true);
         btn.disabled = false;
@@ -141,32 +190,40 @@ export async function renderSeries(container, selectedSeriesId) {
 
   const editForm = document.getElementById('series-edit-form');
   if (editForm && detail) {
-    editForm.addEventListener('submit', async (e) => {
+    editForm.addEventListener('submit', (e) => {
       e.preventDefault();
-      const fd = new FormData(editForm);
-      const expRaw = fd.get('expected_total').trim();
-      const exp = expRaw === '' ? null : Number(expRaw);
-      try {
-        await api('/api/series/' + encodeURIComponent(detail.id), {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            item_type: fd.get('item_type'),
-            publisher: fd.get('publisher'),
-            expected_total: exp,
-            notes: fd.get('notes'),
-          }),
-        });
-        toast(t('series.updatedToast'));
-        renderSeries(container, detail.id);
-      } catch (err) {
-        toast(err.message, true);
-      }
+      withSubmitLock(editForm, async () => {
+        const fd = new FormData(editForm);
+        const expRaw = fd.get('expected_total').trim();
+        const exp = expRaw === '' ? null : Number(expRaw);
+        try {
+          await api('/api/series/' + encodeURIComponent(detail.id), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              item_type: fd.get('item_type'),
+              publisher: fd.get('publisher'),
+              expected_total: exp,
+              notes: fd.get('notes'),
+            }),
+          });
+          toast(t('series.updatedToast'));
+          renderSeries(container, detail.id, { signal: parentSignal });
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
     });
   }
 
   container.querySelectorAll('[data-item-id]').forEach((el) => {
     el.addEventListener('click', () => openItemDetail(el.dataset.itemId));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openItemDetail(el.dataset.itemId);
+      }
+    });
   });
 }
 
@@ -185,14 +242,14 @@ function renderSeriesCard(sr) {
         </div>
         <div style="flex:1;min-width:0;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
-            <strong style="font-size:1.02rem;cursor:pointer;" data-open-series="${esc(sr.id)}">${esc(sr.name)}</strong>
+            <button type="button" class="series-title-btn" data-open-series="${esc(sr.id)}">${esc(sr.name)}</button>
             <span class="badge">${esc(tItemType(sr.item_type))}</span>
           </div>
           <div class="muted" style="font-size:0.8rem;">
             ${sr.publisher ? esc(sr.publisher) + ' · ' : ''}
             ${esc(t('series.ownedCount', { count: sr.owned_count }))}${sr.expected_total ? esc(t('series.totalSuffix', { count: sr.expected_total })) : ''}${sr.wishlist_count ? esc(t('series.wishlistSuffix', { count: sr.wishlist_count })) : ''}
           </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" style="width:${pct}%"></div></div>
         </div>
       </div>
 
@@ -213,7 +270,7 @@ function renderVolumePills(sr) {
   if (maxV === 0) return '';
 
   const pills = [];
-  for (let v = 1; v <= Math.min(maxV, 80); v++) {
+  for (let v = 1; v <= Math.min(maxV, MAX_VOLUME_PILLS); v++) {
     if (owned.has(v)) {
       pills.push(`<span class="vol-pill owned" title="${esc(t('series.volOwnedTitle'))}">#${v}</span>`);
     } else if (wish.has(v)) {
@@ -221,6 +278,10 @@ function renderVolumePills(sr) {
     } else if (missing.has(v)) {
       pills.push(`<button type="button" class="vol-pill missing" data-series-id="${esc(sr.id)}" data-wishlist-vol="${v}" title="${esc(t('series.volMissingTitle', { vol: v }))}">+ #${v}</button>`);
     }
+  }
+  if (maxV > MAX_VOLUME_PILLS) {
+    const remaining = maxV - MAX_VOLUME_PILLS;
+    pills.push(`<span class="vol-pill more" title="${esc(t('series.volMoreTitle', { shown: MAX_VOLUME_PILLS, total: maxV }))}">${esc(t('series.volMoreLabel', { count: remaining, total: maxV }))}</span>`);
   }
   return `<div class="vol-pills">${pills.join('')}</div>`;
 }
@@ -260,7 +321,7 @@ function renderSeriesDetail(sr) {
 
       <div class="items-grid" style="margin-top:1rem;">
         ${(sr.items || []).map((it) => `
-          <article class="book-card" data-item-id="${esc(it.id)}">
+          <article class="book-card" data-item-id="${esc(it.id)}" role="button" tabindex="0" aria-label="${esc(it.title)}">
             <div class="cover-frame">
               ${it.cover_url
                 ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}">`

@@ -6,7 +6,11 @@
   <meta name="color-scheme" content="light dark">
   <script src="./init.js"></script>
   <meta name="theme-color" content="#f7f6f2">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="ShelfBox">
   <title>ShelfBox — Books &amp; Comics</title>
+  <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -119,6 +123,8 @@
   </svg>
 
   <div class="app-shell">
+    <a href="#app-main" class="skip-link" data-i18n="nav.skipToContent">Skip to content</a>
+    <div id="offline-banner" class="offline-banner" role="status" aria-live="polite" hidden data-i18n="app.offlineBanner">Offline — viewing cached library in read-only mode.</div>
     <header class="topbar">
       <div class="topbar-left">
         <a href="#/collection" class="brand">
@@ -261,6 +267,10 @@
 
   <dialog id="byok-modal" class="sheet-modal" aria-labelledby="byok-modal-title">
     <div id="byok-modal-body"></div>
+  </dialog>
+
+  <dialog id="confirm-modal" class="sheet-modal confirm-modal" aria-labelledby="confirm-modal-title">
+    <div id="confirm-modal-body"></div>
   </dialog>
 
   <div id="toast-region" class="toast-region" aria-live="polite"></div>

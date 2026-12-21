@@ -63,8 +63,86 @@ export const state = {
     offset: 0,
   },
   activeScanId: '',
-  activeCandidateId: '',
 };
+
+let activeRouteController = null;
+
+export function isAbortError(err) {
+  return Boolean(err && err.name === 'AbortError');
+}
+
+export async function withSubmitLock(target, fn) {
+  const btn = target && target.tagName === 'FORM'
+    ? target.querySelector('button[type="submit"], input[type="submit"]')
+    : target;
+  if (btn) {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+  }
+  try {
+    return await fn();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    }
+  }
+}
+
+export function confirmDialog({ title, message, confirmLabel, cancelLabel, danger = true } = {}) {
+  const modal = document.getElementById('confirm-modal');
+  const body = document.getElementById('confirm-modal-body');
+  if (!modal || !body) {
+    return Promise.resolve(window.confirm(message || title || ''));
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (modal.open) modal.close();
+      } catch {
+        // ignore
+      }
+      resolve(val);
+    };
+
+    body.innerHTML = `
+      <div class="modal-header">
+        <h2 id="confirm-modal-title">${esc(title || t('confirm.defaultTitle'))}</h2>
+        <button type="button" class="btn-icon-ghost" id="btn-confirm-close" aria-label="${esc(t('byok.closeAria'))}">✕</button>
+      </div>
+      <div class="modal-content">
+        <p style="margin:0 0 1.15rem;line-height:1.5;">${esc(message || '')}</p>
+        <div class="row-actions" style="justify-content:flex-end;">
+          <button type="button" class="btn" id="btn-confirm-cancel">${esc(cancelLabel || t('confirm.cancel'))}</button>
+          <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="btn-confirm-ok">${esc(confirmLabel || t('confirm.confirm'))}</button>
+        </div>
+      </div>
+    `;
+
+    const onBackdropClick = (e) => {
+      if (e.target === modal) finish(false);
+    };
+    const onCancel = (e) => {
+      e.preventDefault();
+      finish(false);
+    };
+    modal.addEventListener('click', onBackdropClick, { once: true });
+    modal.addEventListener('cancel', onCancel, { once: true });
+    body.querySelector('#btn-confirm-close')?.addEventListener('click', () => finish(false), { once: true });
+    body.querySelector('#btn-confirm-cancel')?.addEventListener('click', () => finish(false), { once: true });
+    body.querySelector('#btn-confirm-ok')?.addEventListener('click', () => finish(true), { once: true });
+
+    if (!modal.open) {
+      modal.showModal();
+    }
+    body.querySelector('#btn-confirm-cancel')?.focus();
+  });
+}
 
 export async function api(path, opts = {}) {
   const res = await fetch(url(path), opts);
@@ -123,12 +201,14 @@ export function esc(str) {
     .replaceAll("'", '&#39;');
 }
 
-export async function refreshRefs() {
+export async function refreshRefs(opts = {}) {
+  const reqOpts = opts.signal ? { signal: opts.signal } : {};
   const [stats, locResp, lblResp] = await Promise.all([
-    api('/api/stats'),
-    api('/api/locations'),
-    api('/api/labels'),
+    api('/api/stats', reqOpts),
+    api('/api/locations', reqOpts),
+    api('/api/labels', reqOpts),
   ]);
+  if (opts.signal?.aborted) return;
   state.stats = stats;
   state.locations = locResp.locations || [];
   state.labels = lblResp.labels || [];
@@ -197,6 +277,13 @@ export function openQuickAdd(defaults = {}) {
 }
 
 async function route() {
+  if (activeRouteController) {
+    activeRouteController.abort();
+  }
+  const controller = new AbortController();
+  activeRouteController = controller;
+  const { signal } = controller;
+
   const main = document.getElementById('app-main');
   const auth = getAuthState();
   if (auth.auth_mode === 'firebase' && !auth.authenticated) {
@@ -229,19 +316,21 @@ async function route() {
   });
 
   try {
-    await refreshRefs();
+    await refreshRefs({ signal });
+    if (signal.aborted) return;
     if (page === 'scan') {
-      await renderScan(main, parts[1] || state.activeScanId);
+      await renderScan(main, parts[1] || state.activeScanId, signal);
     } else if (page === 'series') {
-      await renderSeries(main, parts[1] || '');
+      await renderSeries(main, parts[1] || '', { signal });
     } else if (page === 'locations') {
-      await renderLocations(main);
+      await renderLocations(main, signal);
     } else if (page === 'settings') {
-      await renderSettings(main);
+      await renderSettings(main, signal);
     } else {
-      await renderCollection(main);
+      await renderCollection(main, { signal });
     }
   } catch (err) {
+    if (isAbortError(err) || signal.aborted) return;
     main.innerHTML = `<div class="panel"><h3>${esc(t('app.errorTitle'))}</h3><p>${esc(err.message)}</p></div>`;
   }
 }
@@ -375,9 +464,41 @@ function handleVoiceUIAction(action, payload = {}) {
   }
 }
 
+function clearOfflineUserCache() {
+  try {
+    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_USER_CACHE' });
+    }
+    if ('caches' in window) {
+      window.caches.delete('shelfbox-data-v1').catch(() => {});
+    }
+  } catch {
+    // ignore cache clear errors
+  }
+}
+
+function initOfflineAndPWA() {
+  const banner = document.getElementById('offline-banner');
+  const syncOnlineState = () => {
+    const offline = navigator.onLine === false;
+    document.body.classList.toggle('is-offline', offline);
+    if (banner) {
+      banner.hidden = !offline;
+    }
+  };
+  syncOnlineState();
+  window.addEventListener('online', syncOnlineState);
+  window.addEventListener('offline', syncOnlineState);
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register(url('sw.js'), { scope: BASE_PATH }).catch(() => {});
+  }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   initLocale();
   initTheme();
+  initOfflineAndPWA();
   initVoice(handleVoiceUIAction);
 
   window.addEventListener('shelfbox:localechange', () => {
@@ -402,6 +523,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('hashchange', route);
   window.addEventListener('shelfbox:signedout', () => {
     stopVoiceSession();
+    clearOfflineUserCache();
     route();
   });
 
