@@ -173,9 +173,18 @@ docker compose up -d
 | `SERVER_DAILY_VOICE_CAP` | `300` | Global daily server-key voice session circuit breaker |
 | `UNLIMITED_EMAILS` | _(empty)_ | Comma-separated verified Google account emails granted unlimited server-key scans & voice (bypasses starter, IP burst, and global daily caps) |
 | `GEMINI_API_KEY` | _(empty)_ | Server Google AI Studio API key for starter pack or single-user mode |
-| `GEMINI_VISION_MODEL` | `gemini-4-neon` | Default Pass 2 shelf reader (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-helium`, etc.) |
-| `GEMINI_SUMMARY_MODEL` | `gemini-4-hydrogen` | Fallback summary model when public APIs lack a synopsis |
+| `GEMINI_VISION_MODEL` | `gemini-4-helium` | Default Pass 2 shelf reader (`gemini-4-helium`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) |
+| `GEMINI_SUMMARY_MODEL` | `gemini-3.5-flash-lite` | Fallback summary model when public APIs lack a synopsis |
 | `GEMINI_LIVE_MODEL` | `gemini-live-1` | Bidirectional voice navigation model (`gemini-live-1`) |
+| `AI_BACKEND` | `auto` | Execution backend: `auto`, `aistudio`, or `vertex` (BYOK user keys always pin to AI Studio) |
+| `VERTEX_AI_PROJECT` | *(empty)* | GCP project for Vertex AI ADC mode (falls back to `GOOGLE_CLOUD_PROJECT`) |
+| `VERTEX_LOCATION` | `us-central1` | Vertex AI region for vision/enrichment/live endpoints |
+| `ENABLE_GEMINI_SEARCH_GROUNDING` | `false` | Opt-in Google Search grounding during enrichment summaries |
+| `GEMINI_SUMMARY_THINKING_LEVEL` | `minimal` | Summary thinking budget (`minimal`, `low`, `medium`, `high`) |
+| `GEMINI_SUMMARY_MAX_OUTPUT_TOKENS` | `256` | Hard output token cap per enrichment summary |
+| `SERVER_DAILY_ENRICH_CAP` | `100` | Daily cap for shared server-key enrichment calls |
+| `SERVER_DAILY_GROUNDING_CAP` | `50` | Daily cap for shared grounded search queries |
+| `ENRICH_MISSING_BATCH_LIMIT` | `200` | Max items queued by bulk missing-metadata enrichment |
 | `GEMINI_LIVE_VOICE` | `Puck` | Default prebuilt Gemini Live voice (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`) |
 | `MAX_UPLOAD_MB` | `20` | Max uploaded photo size in MB |
 

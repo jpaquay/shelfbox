@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/config"
@@ -31,27 +32,29 @@ type recentScanEntry struct {
 
 // Server holds dependencies for the HTTP API and embedded static UI.
 type Server struct {
-	Cfg               config.Config
-	Store             db.Store
-	Blobs             blob.Store
-	Vault               *crypto.KeyVault
-	VaultErr            error
-	Vision              vision.Analyzer
-	Enrich              *enrich.Service
-	Auth                *auth.SessionManager
-	Voice               *voice.Service
-	ScanLimiter         *userRateLimiter
-	VoiceLimiter        *userRateLimiter
-	KeyTestLimiter      *userRateLimiter
-	SummaryLimiter      *userRateLimiter
-	EnrichLimiter       *userRateLimiter
-	DailyScanLimiter    *userRateLimiter
-	DailyVoiceLimiter   *userRateLimiter
-	DailySummaryLimiter *userRateLimiter
-	IPBurstLimiter      *userRateLimiter
-	ProbeBaseURL        string
-	WebFS               fs.FS
-	mux                 *http.ServeMux
+	Cfg                   config.Config
+	Store                 db.Store
+	Blobs                 blob.Store
+	Vault                 *crypto.KeyVault
+	VaultErr              error
+	ServerTarget          aiclient.Target
+	Vision                vision.Analyzer
+	Enrich                *enrich.Service
+	Auth                  *auth.SessionManager
+	Voice                 *voice.Service
+	ScanLimiter           *userRateLimiter
+	VoiceLimiter          *userRateLimiter
+	KeyTestLimiter        *userRateLimiter
+	SummaryLimiter        *userRateLimiter
+	EnrichLimiter         *userRateLimiter
+	DailyScanLimiter      *userRateLimiter
+	DailyVoiceLimiter     *userRateLimiter
+	DailySummaryLimiter   *userRateLimiter
+	DailyGroundingLimiter *userRateLimiter
+	IPBurstLimiter        *userRateLimiter
+	ProbeBaseURL          string
+	WebFS                 fs.FS
+	mux                   *http.ServeMux
 
 	quotaMu         sync.Mutex
 	inFlightStarter map[string]int
@@ -109,31 +112,66 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 	if dailySummaryCap < 100 {
 		dailySummaryCap = 100
 	}
+	dailyGroundingCap := cfg.ServerDailyGroundingCap
+	if dailyGroundingCap <= 0 {
+		dailyGroundingCap = config.DefaultServerDailyGroundingCap
+	}
+	var serverTarget aiclient.Target
+	if cfg.AllowServerGeminiKey || strings.EqualFold(strings.TrimSpace(cfg.AIBackend), "vertex") || strings.EqualFold(strings.TrimSpace(cfg.AIBackend), "vertexai") || strings.TrimSpace(cfg.VertexProjectID) != "" {
+		if resolved, tErr := aiclient.ResolveServer(cfg.AIBackend, cfg.GeminiAPIKey, cfg.VertexProjectID, cfg.VertexLocation); tErr == nil {
+			serverTarget = resolved
+		}
+	}
 
 	s := &Server{
-		Cfg:                 cfg,
-		Store:               store,
-		Blobs:               blobStore,
-		Vault:               vault,
-		VaultErr:            vaultErr,
-		Vision:              analyzer,
-		Enrich:              enricher,
-		Auth:                authMgr,
-		ScanLimiter:         newUserRateLimiter(20, time.Hour),
-		VoiceLimiter:        newUserRateLimiter(30, time.Hour),
-		KeyTestLimiter:      newUserRateLimiter(15, time.Hour),
-		SummaryLimiter:      newUserRateLimiter(20, time.Hour),
-		EnrichLimiter:       newUserRateLimiter(6, time.Hour),
-		DailyScanLimiter:    newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
-		DailyVoiceLimiter:   newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
-		DailySummaryLimiter: newUserRateLimiter(dailySummaryCap, 24*time.Hour),
-		IPBurstLimiter:      newUserRateLimiter(20, time.Hour),
-		WebFS:               webFS,
-		mux:                 http.NewServeMux(),
-		inFlightStarter:     make(map[string]int),
-		recentScans:         make(map[string]recentScanEntry),
+		Cfg:                   cfg,
+		Store:                 store,
+		Blobs:                 blobStore,
+		Vault:                 vault,
+		VaultErr:              vaultErr,
+		ServerTarget:          serverTarget,
+		Vision:                analyzer,
+		Enrich:                enricher,
+		Auth:                  authMgr,
+		ScanLimiter:           newUserRateLimiter(20, time.Hour),
+		VoiceLimiter:          newUserRateLimiter(30, time.Hour),
+		KeyTestLimiter:        newUserRateLimiter(15, time.Hour),
+		SummaryLimiter:        newUserRateLimiter(20, time.Hour),
+		EnrichLimiter:         newUserRateLimiter(6, time.Hour),
+		DailyScanLimiter:      newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
+		DailyVoiceLimiter:     newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
+		DailySummaryLimiter:   newUserRateLimiter(dailySummaryCap, 24*time.Hour),
+		DailyGroundingLimiter: newUserRateLimiter(dailyGroundingCap, 24*time.Hour),
+		IPBurstLimiter:        newUserRateLimiter(20, time.Hour),
+		WebFS:                 webFS,
+		mux:                   http.NewServeMux(),
+		inFlightStarter:       make(map[string]int),
+		recentScans:           make(map[string]recentScanEntry),
 	}
 	if s.Enrich != nil {
+		if s.Enrich.ServerTarget == (aiclient.Target{}) && s.ServerTarget.IsConfigured() {
+			s.Enrich.ServerTarget = s.ServerTarget
+		}
+		if s.Enrich.GeminiSummary != nil {
+			if !s.Enrich.GeminiSummary.ServerTarget.IsConfigured() && s.ServerTarget.IsConfigured() {
+				s.Enrich.GeminiSummary.ServerTarget = s.ServerTarget
+			}
+			s.Enrich.GeminiSummary.EnableSearchGrounding = cfg.EnableGeminiSearchGrounding
+			if cfg.GeminiSummaryThinkingLevel != "" {
+				s.Enrich.GeminiSummary.SummaryThinkingLevel = cfg.GeminiSummaryThinkingLevel
+			}
+			if cfg.GeminiSummaryMaxOutputTokens > 0 {
+				s.Enrich.GeminiSummary.SummaryMaxOutputTokens = cfg.GeminiSummaryMaxOutputTokens
+			}
+			s.Enrich.GeminiSummary.OnSearchQueries = func(_ context.Context, count int) {
+				if s.DailyGroundingLimiter == nil || count <= 0 {
+					return
+				}
+				for i := 0; i < count; i++ {
+					s.DailyGroundingLimiter.Allow("global:grounding")
+				}
+			}
+		}
 		s.Enrich.ResolveGemini = func(ctx context.Context) (string, string) {
 			apiKey, source, _, summaryModel, _ := s.resolveGeminiConfig(ctx)
 			if strings.TrimSpace(apiKey) == "" {
@@ -159,14 +197,53 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			}
 			return apiKey, summaryModel
 		}
+		s.Enrich.ResolveGeminiTarget = func(ctx context.Context) (aiclient.Target, string) {
+			apiKey, source, _, summaryModel, _ := s.resolveGeminiConfig(ctx)
+			if source == "settings" {
+				if strings.TrimSpace(apiKey) == "" {
+					return aiclient.Target{}, summaryModel
+				}
+				if st, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus); st == "invalid" {
+					return aiclient.Target{}, summaryModel
+				}
+				return aiclient.ForAPIKey(apiKey), summaryModel
+			}
+			if !s.ServerTarget.IsConfigured() {
+				return aiclient.Target{}, summaryModel
+			}
+			if s.Cfg.AuthMode == "firebase" {
+				if !auth.IsEmailVerified(ctx) {
+					return aiclient.Target{}, summaryModel
+				}
+				uid := db.UserIDFromContext(ctx)
+				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
+					return aiclient.Target{}, summaryModel
+				}
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+					return aiclient.Target{}, summaryModel
+				}
+			}
+			return s.ServerTarget, summaryModel
+		}
 	}
 	s.Voice = voice.NewService(voice.Config{
 		Model:                 cfg.LiveModel,
 		Voice:                 cfg.LiveVoice,
+		ServerTarget:          s.ServerTarget,
 		AllowedOriginPatterns: sanitizeOriginPatterns(cfg.PublicBaseURL, cfg.AllowedOrigins),
 		ResolveKey: func(ctx context.Context) (string, bool) {
 			apiKey, source, _, _, _ := s.resolveGeminiConfig(ctx)
 			return apiKey, source == "env"
+		},
+		ResolveTarget: func(ctx context.Context) (aiclient.Target, bool) {
+			apiKey, source, _, _, _ := s.resolveGeminiConfig(ctx)
+			if source == "settings" && strings.TrimSpace(apiKey) != "" {
+				return aiclient.ForAPIKey(apiKey), false
+			}
+			if s.ServerTarget.IsConfigured() {
+				return s.ServerTarget, true
+			}
+			return aiclient.Target{}, false
 		},
 		ReserveSession: func(ctx context.Context, r *http.Request) (string, string, func(), func(), int, string, string) {
 			apiKey, source, commit, release, block := s.checkAndReserveAICall(ctx, r, "voice")
@@ -174,6 +251,23 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				return "", "", nil, nil, block.HTTPStatus, block.Code, block.Message
 			}
 			return apiKey, source, commit, release, 0, "", ""
+		},
+		ReserveTarget: func(ctx context.Context, r *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
+			apiKey, source, commit, release, block := s.checkAndReserveAICall(ctx, r, "voice")
+			if block == nil {
+				if source == "settings" && strings.TrimSpace(apiKey) != "" {
+					return aiclient.ForAPIKey(apiKey), source, commit, release, 0, "", ""
+				}
+				if s.ServerTarget.IsConfigured() {
+					return s.ServerTarget, source, commit, release, 0, "", ""
+				}
+				return aiclient.Target{}, source, commit, release, 0, "", ""
+			}
+			// Allow server Vertex ADC target when no API key string is set and block is only GEMINI_KEY_REQUIRED.
+			if block.Code == "GEMINI_KEY_REQUIRED" && s.ServerTarget.IsVertex() && s.Cfg.AuthMode != "firebase" {
+				return s.ServerTarget, "vertex", func() {}, func() {}, 0, "", ""
+			}
+			return aiclient.Target{}, "", nil, nil, block.HTTPStatus, block.Code, block.Message
 		},
 		OnUpstreamError: func(ctx context.Context, keySource string, err error) {
 			s.markUserKeyInvalidIfAuthError(ctx, keySource, err)

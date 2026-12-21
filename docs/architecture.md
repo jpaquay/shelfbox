@@ -10,7 +10,7 @@ ShelfBox processes uploaded bookshelf photographs through an adaptive, multi-sta
    - Rejects non-book images early with `ErrNoBooksDetected` (`HTTP 422`).
 2. **Tile Planning (`tile.go`)**:
    - Uses Pass 0 coarse vertical boundaries (`decision_single_shelf`, `decision_fast_shelf`, `decision_multi_tier`) when confidence thresholds are met, bypassing generative Pass 1 layout calls.
-   - Falls back cleanly to Pass 1 (`detectShelfBands` on `gemini-4-hydrogen`) if Pass 0 is unavailable or uncertain.
+   - Falls back cleanly to Pass 1 (`detectShelfBands` on `gemini-4-helium`) if Pass 0 is unavailable or uncertain.
    - Splits wide dense bands into horizontal overlapping tiles (`24%` overlap, capped at `<= 2` splits on narrow `< 700px` portrait images to preserve adjacent series context, bilinearly upscaled to `>= 900px` width).
 3. **Pass 2 Workers & Post-Processing (`gemini.go`, `isbn.go`, `dedup.go`)**:
    - Runs up to 6 concurrent tile workers with dynamically assembled collection & hazard prompts (`buildAdaptiveTilePrompt`).

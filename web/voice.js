@@ -496,6 +496,7 @@ function isByokOrQuotaError(errMsg, errCode = '') {
     || lower.includes('status 401')
     || lower.includes('status 402')
     || lower.includes('status 403')
+    || /got 40[13]/.test(lower)
     || lower.includes('status 428')
     || lower.includes('starter')
     || lower.includes('quota')
