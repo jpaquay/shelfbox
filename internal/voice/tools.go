@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/jpaquay/shelfbox/internal/db"
@@ -193,14 +194,11 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 
 	switch name {
 	case "navigate_to":
-		page := strArg(args, "page")
-		if page == "" {
-			page = "collection"
-		}
+		page := normalizeNavigatePage(strArg(args, "page"))
 		seriesID := strArg(args, "series_id")
 		hash := "#/" + page
 		if page == "series" && seriesID != "" {
-			hash = "#/series/" + seriesID
+			hash = "#/series/" + url.PathEscape(seriesID)
 		}
 		return map[string]any{"ok": true, "navigated_to": hash}, &UIAction{
 			Action:  "navigate",
@@ -221,15 +219,46 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		}
 		var resolvedLocationName string
 		if locName := strArg(args, "location_name"); locName != "" {
-			if locs, err := store.ListLocations(ctx); err == nil {
-				lower := strings.ToLower(locName)
-				for _, l := range locs {
-					if strings.Contains(strings.ToLower(l.Path), lower) || strings.Contains(strings.ToLower(l.Name), lower) {
-						filter.LocationID = l.ID
-						resolvedLocationName = l.Path
-						break
-					}
+			locs, err := store.ListLocations(ctx)
+			if err != nil {
+				return map[string]any{"error": err.Error()}, nil
+			}
+			lower := strings.ToLower(locName)
+			var exactMatches, partialMatches []db.Location
+			for _, l := range locs {
+				if strings.EqualFold(l.Name, locName) || strings.EqualFold(l.Path, locName) {
+					exactMatches = append(exactMatches, l)
+				} else if strings.Contains(strings.ToLower(l.Path), lower) || strings.Contains(strings.ToLower(l.Name), lower) {
+					partialMatches = append(partialMatches, l)
 				}
+			}
+			switch {
+			case len(exactMatches) == 1:
+				filter.LocationID = exactMatches[0].ID
+				resolvedLocationName = exactMatches[0].Path
+			case len(exactMatches) > 1:
+				return map[string]any{
+					"ambiguous":           true,
+					"message":             "Multiple matching locations found. Ask the user to clarify which location they mean.",
+					"location_candidates": locationCandidates(exactMatches),
+				}, nil
+			case len(partialMatches) == 1:
+				filter.LocationID = partialMatches[0].ID
+				resolvedLocationName = partialMatches[0].Path
+			case len(partialMatches) > 1:
+				return map[string]any{
+					"ambiguous":           true,
+					"message":             "Multiple matching locations found. Ask the user to clarify which location they mean.",
+					"location_candidates": locationCandidates(partialMatches),
+				}, nil
+			default:
+				return map[string]any{
+					"total":             0,
+					"returned":          0,
+					"resolved_location": "",
+					"items":             []map[string]any{},
+					"message":           fmt.Sprintf("No location matching %q found.", locName),
+				}, nil
 			}
 		}
 		items, total, err := store.ListItems(ctx, filter)
@@ -286,16 +315,33 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		if item == nil {
 			q := strArg(args, "title_query")
 			if q == "" {
+				if itemID != "" {
+					return map[string]any{"found": false, "message": fmt.Sprintf("No item found with id %q.", itemID)}, nil
+				}
 				return map[string]any{"error": "item_id or title_query is required"}, nil
 			}
-			items, _, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 3})
+			items, total, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 5})
 			if err != nil {
 				return map[string]any{"error": err.Error()}, nil
 			}
 			if len(items) == 0 {
 				return map[string]any{"found": false, "message": "No matching book or comic found."}, nil
 			}
-			item = &items[0]
+			if len(items) > 1 {
+				if exact := uniqueExactTitleMatch(items, q); exact != nil {
+					item = exact
+				} else {
+					return map[string]any{
+						"found":         false,
+						"ambiguous":     true,
+						"total_matches": total,
+						"message":       "Multiple matching books found. Ask the user to clarify which book to open, then call open_item with its item_id.",
+						"candidates":    itemCandidates(items),
+					}, nil
+				}
+			} else {
+				item = &items[0]
+			}
 		}
 		return map[string]any{
 				"found":          true,
@@ -337,9 +383,11 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		if err != nil {
 			return map[string]any{"error": err.Error()}, nil
 		}
-		q := strings.ToLower(strArg(args, "series_name"))
+		rawQ := strArg(args, "series_name")
+		q := strings.ToLower(rawQ)
 		var matches []map[string]any
-		var navSeriesID string
+		var exactSeriesIDs []string
+		var firstSeriesID string
 		for _, sr := range allSeries {
 			if sr.OwnedCount == 0 && sr.WishlistCount == 0 {
 				continue
@@ -348,8 +396,11 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 				if !strings.Contains(strings.ToLower(sr.Name), q) {
 					continue
 				}
-				if navSeriesID == "" {
-					navSeriesID = sr.ID
+				if firstSeriesID == "" {
+					firstSeriesID = sr.ID
+				}
+				if strings.EqualFold(sr.Name, rawQ) {
+					exactSeriesIDs = append(exactSeriesIDs, sr.ID)
 				}
 			} else if len(sr.MissingVolumes) == 0 {
 				continue
@@ -367,12 +418,27 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 		}
 		var ui *UIAction
-		if navSeriesID != "" {
-			ui = &UIAction{
-				Action:  "navigate",
-				Payload: map[string]any{"hash": "#/series/" + navSeriesID, "page": "series", "series_id": navSeriesID},
+		if q != "" {
+			var navSeriesID string
+			if len(matches) == 1 {
+				navSeriesID = firstSeriesID
+			} else if len(matches) > 1 && len(exactSeriesIDs) == 1 {
+				navSeriesID = exactSeriesIDs[0]
 			}
-		} else if q == "" {
+			if navSeriesID != "" {
+				ui = &UIAction{
+					Action:  "navigate",
+					Payload: map[string]any{"hash": "#/series/" + url.PathEscape(navSeriesID), "page": "series", "series_id": navSeriesID},
+				}
+			} else if len(matches) > 1 {
+				return map[string]any{
+					"count":     len(matches),
+					"ambiguous": true,
+					"message":   "Multiple matching series found. Ask the user to clarify which series they mean, then navigate with its series_id.",
+					"series":    matches,
+				}, nil
+			}
+		} else {
 			ui = &UIAction{
 				Action:  "navigate",
 				Payload: map[string]any{"hash": "#/series", "page": "series"},
@@ -429,9 +495,9 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		}
 
 	case "update_reading_status":
-		status := strArg(args, "reading_status")
-		if status == "" {
-			return map[string]any{"error": "reading_status is required"}, nil
+		status := strings.ToLower(strArg(args, "reading_status"))
+		if !isValidReadingStatus(status) {
+			return map[string]any{"error": "valid reading_status (unread, reading, read, abandoned, wishlist) is required"}, nil
 		}
 		itemID := strArg(args, "item_id")
 		var item *db.Item
@@ -443,16 +509,33 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		if item == nil {
 			q := strArg(args, "title_query")
 			if q == "" {
+				if itemID != "" {
+					return map[string]any{"updated": false, "message": fmt.Sprintf("No item found with id %q.", itemID)}, nil
+				}
 				return map[string]any{"error": "item_id or title_query is required"}, nil
 			}
-			items, _, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 2})
+			items, total, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 5})
 			if err != nil {
 				return map[string]any{"error": err.Error()}, nil
 			}
 			if len(items) == 0 {
 				return map[string]any{"updated": false, "message": "No matching book found."}, nil
 			}
-			item = &items[0]
+			if len(items) > 1 {
+				if exact := uniqueExactTitleMatch(items, q); exact != nil {
+					item = exact
+				} else {
+					return map[string]any{
+						"updated":       false,
+						"ambiguous":     true,
+						"total_matches": total,
+						"message":       "Multiple matching books found. Ask the user to clarify which book to update, then call update_reading_status with its item_id.",
+						"candidates":    itemCandidates(items),
+					}, nil
+				}
+			} else {
+				item = &items[0]
+			}
 		}
 		labelIDs := make([]string, 0, len(item.Labels))
 		for _, lb := range item.Labels {
@@ -531,4 +614,71 @@ func boolArg(args map[string]any, key string) (bool, bool) {
 		return b, true
 	}
 	return false, false
+}
+
+func normalizeNavigatePage(page string) string {
+	switch strings.ToLower(strings.TrimSpace(page)) {
+	case "collection", "scan", "series", "locations", "settings":
+		return strings.ToLower(strings.TrimSpace(page))
+	default:
+		return "collection"
+	}
+}
+
+func isValidReadingStatus(status string) bool {
+	switch status {
+	case "unread", "reading", "read", "abandoned", "wishlist":
+		return true
+	default:
+		return false
+	}
+}
+
+func uniqueExactTitleMatch(items []db.Item, query string) *db.Item {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil
+	}
+	var match *db.Item
+	for i := range items {
+		if strings.EqualFold(strings.TrimSpace(items[i].Title), q) {
+			if match != nil {
+				return nil
+			}
+			match = &items[i]
+		}
+	}
+	return match
+}
+
+func itemCandidates(items []db.Item) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, map[string]any{
+			"id":             it.ID,
+			"title":          it.Title,
+			"series_name":    it.SeriesName,
+			"volume_number":  it.VolumeNumber,
+			"authors":        it.Authors,
+			"reading_status": it.ReadingStatus,
+		})
+	}
+	return out
+}
+
+func locationCandidates(locs []db.Location) []map[string]any {
+	limit := len(locs)
+	if limit > 10 {
+		limit = 10
+	}
+	out := make([]map[string]any, 0, limit)
+	for _, l := range locs[:limit] {
+		out = append(out, map[string]any{
+			"id":          l.ID,
+			"name":        l.Name,
+			"path":        l.Path,
+			"total_count": l.TotalCount,
+		})
+	}
+	return out
 }
