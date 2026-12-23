@@ -15,7 +15,11 @@ function makeHeaders(overrides = {}) {
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'DENY',
     'referrer-policy': 'same-origin',
-    'content-security-policy': "default-src 'self'; object-src 'none'; frame-ancestors 'none'",
+    'permissions-policy': 'camera=(self), microphone=(self), geolocation=()',
+    'cross-origin-opener-policy': 'same-origin-allow-popups',
+    'cross-origin-resource-policy': 'same-origin',
+    'content-security-policy':
+      "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
     ...overrides,
   });
 }
@@ -34,32 +38,60 @@ function makeMockFetch(routes) {
   };
 }
 
-test('parseArgs validates flags and normalizes base URL', () => {
-  const parsed = parseArgs(['--base-url', 'https://shelfbox.example.com/', '--json', '--timeout-ms', '5000']);
-  assert.equal(parsed.baseUrl, 'https://shelfbox.example.com');
-  assert.equal(parsed.format, 'json');
-  assert.equal(parsed.timeoutMs, 5000);
-
-  const md = parseArgs(['--base-url=https://shelfbox.example.com/sub/', '--markdown']);
-  assert.equal(md.baseUrl, 'https://shelfbox.example.com/sub');
-  assert.equal(md.format, 'markdown');
-
-  assert.throws(() => parseArgs([]), /Missing required --base-url/);
-  assert.throws(() => parseArgs(['--base-url', 'ftp://example.com']), /must use http:\/\/ or https:\/\//);
-  assert.throws(() => parseArgs(['--base-url', 'https://example.com', '--timeout-ms', '50']), /between 500 and 30000/);
-  assert.throws(() => parseArgs(['--unknown']), /Unknown argument/);
-});
-
-test('runAudit passes when all endpoints and security headers conform', async () => {
-  const fetchImpl = makeMockFetch({
-    '/healthz': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: makeHeaders() }),
+function makeHealthyRoutes(overrides = {}) {
+  return {
+    '/livez': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: makeHeaders() }),
     '/readyz': () => new Response(JSON.stringify({ status: 'ready' }), { status: 200, headers: makeHeaders() }),
+    '/': () =>
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: makeHeaders({
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-cache',
+        }),
+      }),
+    '/sw.js': () =>
+      new Response('self.addEventListener("fetch", () => {});', {
+        status: 200,
+        headers: makeHeaders({
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+        }),
+      }),
     '/api/items': () =>
       new Response(JSON.stringify({ error: 'authentication required' }), {
         status: 401,
         headers: makeHeaders({ 'cache-control': 'no-store' }),
       }),
-  });
+    ...overrides,
+  };
+}
+
+test('parseArgs validates flags and normalizes base URL', () => {
+  const parsed = parseArgs(['--base-url', 'https://shelfbox.example.com/', '--json', '--timeout-ms', '5000']);
+  assert.equal(parsed.baseUrl, 'https://shelfbox.example.com');
+  assert.equal(parsed.livenessPath, '/livez');
+  assert.equal(parsed.format, 'json');
+  assert.equal(parsed.timeoutMs, 5000);
+
+  const md = parseArgs([
+    '--base-url=https://shelfbox.example.com/sub/',
+    '--liveness-path=healthz',
+    '--markdown',
+  ]);
+  assert.equal(md.baseUrl, 'https://shelfbox.example.com/sub');
+  assert.equal(md.livenessPath, '/healthz');
+  assert.equal(md.format, 'markdown');
+
+  assert.throws(() => parseArgs([]), /Missing required --base-url/);
+  assert.throws(() => parseArgs(['--base-url', 'ftp://example.com']), /must use http:\/\/ or https:\/\//);
+  assert.throws(() => parseArgs(['--base-url', 'https://example.com', '--liveness-path', '../etc']), /Invalid --liveness-path/);
+  assert.throws(() => parseArgs(['--base-url', 'https://example.com', '--timeout-ms', '50']), /between 500 and 30000/);
+  assert.throws(() => parseArgs(['--unknown']), /Unknown argument/);
+});
+
+test('runAudit passes when all endpoints, security headers, and cache controls conform', async () => {
+  const fetchImpl = makeMockFetch(makeHealthyRoutes());
 
   const report = await runAudit({
     baseUrl: 'https://shelfbox.example.com',
@@ -69,29 +101,57 @@ test('runAudit passes when all endpoints and security headers conform', async ()
 
   assert.equal(report.ok, true);
   assert.equal(report.summary.failed, 0);
-  assert.equal(report.summary.passed, 8);
+  assert.equal(report.summary.passed, 13);
 
   const jsonOut = JSON.parse(formatJSON(report));
   assert.equal(jsonOut.ok, true);
 
   const mdOut = formatMarkdown(report);
   assert.match(mdOut, /## ShelfBox Live Smoke Audit \(PASS\)/);
+  assert.match(mdOut, /`livez`/);
+  assert.match(mdOut, /`sw-js-cache`/);
   assert.match(mdOut, /`api-items-unauth-401`/);
 
   const txtOut = formatText(report);
   assert.match(txtOut, /ShelfBox Live Smoke Audit: PASS/);
 });
 
-test('runAudit fails closed when /api/items returns 200 instead of 401', async () => {
-  const fetchImpl = makeMockFetch({
-    '/healthz': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: makeHeaders() }),
-    '/readyz': () => new Response(JSON.stringify({ status: 'ready' }), { status: 200, headers: makeHeaders() }),
-    '/api/items': () =>
-      new Response(JSON.stringify({ items: [], total: 0 }), {
-        status: 200,
-        headers: makeHeaders({ 'cache-control': 'no-store' }),
-      }),
+test('runAudit evaluates security headers from /readyz when /livez fails with GFE 404', async () => {
+  const gfe404Headers = new Headers({
+    'content-type': 'text/html; charset=utf-8',
+    'referrer-policy': 'no-referrer',
   });
+  const fetchImpl = makeMockFetch(
+    makeHealthyRoutes({
+      '/livez': () => new Response('<html>404</html>', { status: 404, headers: gfe404Headers }),
+    })
+  );
+
+  const report = await runAudit({
+    baseUrl: 'https://shelfbox.example.com',
+    timeoutMs: 2000,
+    fetchImpl,
+  });
+
+  assert.equal(report.ok, false);
+  const byId = Object.fromEntries(report.checks.map((c) => [c.id, c]));
+  assert.equal(byId.livez.passed, false);
+  assert.equal(byId.readyz.passed, true);
+  assert.equal(byId['header-hsts'].passed, true);
+  assert.equal(byId['header-csp'].passed, true);
+  assert.equal(byId['header-corp'].passed, true);
+});
+
+test('runAudit fails closed when /api/items returns 200 instead of 401', async () => {
+  const fetchImpl = makeMockFetch(
+    makeHealthyRoutes({
+      '/api/items': () =>
+        new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: makeHeaders({ 'cache-control': 'no-store' }),
+        }),
+    })
+  );
 
   const report = await runAudit({
     baseUrl: 'https://shelfbox.example.com',
@@ -105,13 +165,25 @@ test('runAudit fails closed when /api/items returns 200 instead of 401', async (
   assert.equal(check.status, 200);
 });
 
-test('runAudit detects missing security headers and unhealthy /readyz', async () => {
+test('runAudit detects weak framing, missing CSP directives, missing CORP/COOP/Permissions-Policy, and stale cache headers', async () => {
   const weakHeaders = new Headers({
     'content-type': 'application/json',
+    'x-frame-options': 'SAMEORIGIN',
+    'content-security-policy': "default-src 'self'; frame-ancestors 'none'",
   });
   const fetchImpl = makeMockFetch({
-    '/healthz': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: weakHeaders }),
+    '/livez': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: weakHeaders }),
     '/readyz': () => new Response(JSON.stringify({ error: 'database unavailable' }), { status: 503, headers: weakHeaders }),
+    '/': () =>
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/html', 'cache-control': 'public, max-age=300' }),
+      }),
+    '/sw.js': () =>
+      new Response('self.addEventListener("fetch", () => {});', {
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/javascript', 'cache-control': 'public, max-age=300' }),
+      }),
     '/api/items': () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: weakHeaders }),
   });
 
@@ -129,7 +201,30 @@ test('runAudit detects missing security headers and unhealthy /readyz', async ()
   assert.ok(failedIds.has('header-csp'));
   assert.ok(failedIds.has('header-frame-protection'));
   assert.ok(failedIds.has('header-referrer-policy'));
+  assert.ok(failedIds.has('header-permissions-policy'));
+  assert.ok(failedIds.has('header-coop'));
+  assert.ok(failedIds.has('header-corp'));
+  assert.ok(failedIds.has('spa-root-cache'));
+  assert.ok(failedIds.has('sw-js-cache'));
   assert.ok(failedIds.has('api-items-unauth-401'));
+});
+
+test('runAudit supports custom --liveness-path /healthz', async () => {
+  const fetchImpl = makeMockFetch(
+    makeHealthyRoutes({
+      '/healthz': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: makeHeaders() }),
+    })
+  );
+
+  const report = await runAudit({
+    baseUrl: 'https://shelfbox.example.com',
+    livenessPath: '/healthz',
+    timeoutMs: 2000,
+    fetchImpl,
+  });
+
+  assert.equal(report.ok, true);
+  assert.ok(report.checks.some((c) => c.id === 'healthz' && c.passed));
 });
 
 test('runAudit enforces bounded request timeouts', async () => {
@@ -147,7 +242,7 @@ test('runAudit enforces bounded request timeouts', async () => {
   });
 
   assert.equal(report.ok, false);
-  const healthCheck = report.checks.find((c) => c.id === 'healthz');
-  assert.equal(healthCheck.passed, false);
-  assert.match(healthCheck.detail, /Timed out after 50ms/);
+  const liveCheck = report.checks.find((c) => c.id === 'livez');
+  assert.equal(liveCheck.passed, false);
+  assert.match(liveCheck.detail, /Timed out after 50ms/);
 });

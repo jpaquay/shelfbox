@@ -66,7 +66,7 @@ var (
 	localeEntryRe     = regexp.MustCompile(`(?m)^\s*'([a-zA-Z0-9_.]+)'\s*:\s*'((?:\\'|[^'])*)'\s*,?\s*$`)
 	placeholderRe     = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
 	htmlI18nAttrRe    = regexp.MustCompile(`data-i18n(?:-(?:html|placeholder|title|aria-label|voice-prompt))?="([^"]+)"`)
-	jsTranslateCallRe = regexp.MustCompile(`\bt\(\s*['"]([a-zA-Z0-9_.]+)['"]`)
+	jsTranslateCallRe = regexp.MustCompile(`\b(?:t|tHtml)\(\s*['"]([a-zA-Z0-9_.]+)['"]`)
 )
 
 func parseLocaleFile(t *testing.T, assetPath string) map[string]string {
@@ -214,6 +214,12 @@ func TestPWAManifestAndServiceWorker(t *testing.T) {
 	if !strings.Contains(sw, "CLEAR_USER_CACHE") {
 		t.Errorf("sw.js must handle CLEAR_USER_CACHE on sign-out")
 	}
+	if !strings.Contains(sw, "cache: 'reload'") {
+		t.Errorf("sw.js must bypass HTTP cache (cache: 'reload') when installing shell assets")
+	}
+	if !strings.Contains(sw, "dataCacheGeneration") {
+		t.Errorf("sw.js must guard async cache writes against CLEAR_USER_CACHE race")
+	}
 	for _, sensitive := range []string{"/api/auth", "/api/settings", "/api/export", "/api/backup"} {
 		if strings.Contains(sw, sensitive) {
 			t.Errorf("sw.js must not reference sensitive endpoint %q in cache allowlist", sensitive)
@@ -272,12 +278,15 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 	}
 
 	appJS := readAsset("app.js")
-	if !strings.Contains(appJS, "new AbortController()") || !strings.Contains(appJS, "confirmDialog") {
-		t.Errorf("app.js must provide AbortController route cancellation and confirmDialog")
+	if !strings.Contains(appJS, "new AbortController()") || !strings.Contains(appJS, "confirmDialog") || !strings.Contains(appJS, "safeColor") {
+		t.Errorf("app.js must provide AbortController route cancellation, confirmDialog, and safeColor")
 	}
 
 	styles := readAsset("styles.css")
 	if !strings.Contains(styles, "@media (forced-colors: active)") {
 		t.Errorf("styles.css must include @media (forced-colors: active) accessibility rules")
+	}
+	if strings.Contains(styles, "var(--muted)") {
+		t.Errorf("styles.css must not reference undefined var(--muted) (use var(--text-muted))")
 	}
 }

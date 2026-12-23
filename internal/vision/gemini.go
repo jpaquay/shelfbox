@@ -310,7 +310,10 @@ func (g *GeminiAnalyzer) analyzeSinglePass(ctx context.Context, imageBytes []byt
 }
 
 func (g *GeminiAnalyzer) IdentifySingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*DetectedBook, error) {
-	_, normBytes, normMime, _ := normalizeImageForVision(imageBytes, mimeType)
+	_, normBytes, normMime, decErr := normalizeImageForVision(imageBytes, mimeType)
+	if errors.Is(decErr, ErrImageTooLarge) {
+		return nil, decErr
+	}
 	outText, err := g.runVisionInteraction(ctx, singleItemPrompt, shelfSchema, normBytes, normMime, apiKey, model, interactions.MediaResolutionHigh, 4096)
 	if err != nil {
 		return nil, err
@@ -701,7 +704,7 @@ func isPlaceholderTitle(b DetectedBook) bool {
 func isDuplicateDetection(existing []DetectedBook, cand DetectedBook) bool {
 	candKey := normalizedBookKey(cand)
 	for _, prev := range existing {
-		if boxIoU(prev.Box2D, cand.Box2D) > 0.75 && normalizedBookKey(prev) == candKey {
+		if boxIoU(prev.Box2D, cand.Box2D) > 0.75 && (normalizedBookKey(prev) == candKey || SameBookMetadata(prev, cand)) {
 			return true
 		}
 	}

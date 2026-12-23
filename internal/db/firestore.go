@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -36,7 +37,13 @@ type FirestoreStore struct {
 
 	cacheMu         sync.RWMutex
 	cache           map[string]*fsUserSnapshot
+	cacheGen        map[string]uint64
 	maxCacheEntries int
+	sfGroup         singleflight.Group
+	seriesSf        singleflight.Group
+
+	// Optional test hook for deterministic unit testing of snapshot singleflight & epoch invalidation.
+	snapshotLoader func(ctx context.Context, uid string) (*fsUserSnapshot, error)
 }
 
 // OpenFirestore connects to a Cloud Firestore database (Standard or Enterprise edition).
@@ -247,7 +254,7 @@ func fsDocToItem(d fsItemDoc) Item {
 		UpdatedAt:       d.UpdatedAt,
 	}
 	if it.CoverPath != "" {
-		it.CoverURL = "/api/items/" + it.ID + "/cover"
+		it.CoverURL = CoverURLForItem(it.ID, it.CoverPath)
 	}
 	return it
 }
@@ -347,6 +354,10 @@ func (s *FirestoreStore) invalidateUser(ctx context.Context) {
 		return
 	}
 	s.cacheMu.Lock()
+	if s.cacheGen == nil {
+		s.cacheGen = make(map[string]uint64)
+	}
+	s.cacheGen[uid]++
 	if s.cache != nil {
 		delete(s.cache, uid)
 	}
@@ -357,13 +368,17 @@ func (s *FirestoreStore) setCachedSnapshot(uid string, snap *fsUserSnapshot) {
 	if s == nil || uid == "" || snap == nil {
 		return
 	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	s.storeCachedSnapshotLocked(uid, snap)
+}
+
+func (s *FirestoreStore) storeCachedSnapshotLocked(uid string, snap *fsUserSnapshot) {
 	maxEntries := s.maxCacheEntries
 	if maxEntries <= 0 {
 		maxEntries = defaultMaxUserCacheEntries
 	}
 	now := time.Now()
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
 	if s.cache == nil {
 		s.cache = make(map[string]*fsUserSnapshot)
 	}
@@ -393,35 +408,24 @@ func (s *FirestoreStore) setCachedSnapshot(uid string, snap *fsUserSnapshot) {
 	s.cache[uid] = snap
 }
 
-func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, error) {
-	uid := UserIDFromContext(ctx)
-	if uid == "" {
-		return nil, ErrUnauthorized
+func (s *FirestoreStore) setCachedSnapshotIfGen(uid string, snap *fsUserSnapshot, expectedGen uint64) bool {
+	if s == nil || uid == "" || snap == nil {
+		return false
 	}
-	if s.client == nil {
-		s.cacheMu.RLock()
-		snap := s.cache[uid]
-		s.cacheMu.RUnlock()
-		if snap != nil && time.Since(snap.fetchedAt) < userCacheTTL {
-			return snap, nil
-		}
-		return nil, errors.New("firestore client is nil")
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	curGen := uint64(0)
+	if s.cacheGen != nil {
+		curGen = s.cacheGen[uid]
 	}
+	if curGen != expectedGen {
+		return false
+	}
+	s.storeCachedSnapshotLocked(uid, snap)
+	return true
+}
 
-	s.cacheMu.RLock()
-	if s.cache != nil {
-		if snap := s.cache[uid]; snap != nil && time.Since(snap.fetchedAt) < userCacheTTL {
-			s.cacheMu.RUnlock()
-			return snap, nil
-		}
-	}
-	s.cacheMu.RUnlock()
-
-	items, err := s.listAllItemDocs(ctx)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *FirestoreStore) loadLocations(ctx context.Context) ([]fsLocationDoc, error) {
 	locsCol, err := s.col(ctx, "locations")
 	if err != nil {
 		return nil, err
@@ -441,7 +445,10 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 		}
 		locations = append(locations, d)
 	}
+	return locations, nil
+}
 
+func (s *FirestoreStore) loadLabels(ctx context.Context) ([]fsLabelDoc, error) {
 	lblCol, err := s.col(ctx, "labels")
 	if err != nil {
 		return nil, err
@@ -461,47 +468,161 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 		}
 		labels = append(labels, d)
 	}
+	return labels, nil
+}
 
-	serCol, err := s.col(ctx, "series")
-	if err != nil {
-		return nil, err
-	}
-	serDocs, err := serCol.Documents(ctx).GetAll()
-	if err != nil {
-		return nil, err
-	}
-	series := make([]fsSeriesDoc, 0, len(serDocs))
-	for _, dSnap := range serDocs {
-		var d fsSeriesDoc
-		if err := dSnap.DataTo(&d); err != nil {
+func (s *FirestoreStore) fetchSnapshotFromFirestore(ctx context.Context) (*fsUserSnapshot, error) {
+	var (
+		items        []fsItemDoc
+		locations    []fsLocationDoc
+		labels       []fsLabelDoc
+		series       []fsSeriesDoc
+		pendingScans int
+
+		itemsErr  error
+		locsErr   error
+		labelsErr error
+		seriesErr error
+		scansErr  error
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(5)
+
+	go func() {
+		defer wg.Done()
+		items, itemsErr = s.listAllItemDocs(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		locations, locsErr = s.loadLocations(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		labels, labelsErr = s.loadLabels(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		serCol, err := s.col(ctx, "series")
+		if err != nil {
+			seriesErr = err
+			return
+		}
+		serDocs, err := serCol.Documents(ctx).GetAll()
+		if err != nil {
+			seriesErr = err
+			return
+		}
+		series = make([]fsSeriesDoc, 0, len(serDocs))
+		for _, dSnap := range serDocs {
+			var d fsSeriesDoc
+			if err := dSnap.DataTo(&d); err != nil {
+				seriesErr = err
+				return
+			}
+			if d.ID == "" {
+				d.ID = dSnap.Ref.ID
+			}
+			series = append(series, d)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		scansCol, err := s.col(ctx, "scan_sessions")
+		if err != nil {
+			scansErr = err
+			return
+		}
+		pendingDocs, err := scansCol.Where("status", "==", "reviewing").Documents(ctx).GetAll()
+		if err != nil {
+			scansErr = err
+			return
+		}
+		pendingScans = len(pendingDocs)
+	}()
+
+	wg.Wait()
+
+	for _, err := range []error{itemsErr, locsErr, labelsErr, seriesErr, scansErr} {
+		if err != nil {
 			return nil, err
 		}
-		if d.ID == "" {
-			d.ID = dSnap.Ref.ID
-		}
-		series = append(series, d)
 	}
 
-	scansCol, err := s.col(ctx, "scan_sessions")
-	if err != nil {
-		return nil, err
-	}
-	pendingDocs, err := scansCol.Where("status", "==", "reviewing").Documents(ctx).GetAll()
-	if err != nil {
-		return nil, err
-	}
-	pendingScans := len(pendingDocs)
-
-	snap := &fsUserSnapshot{
+	return &fsUserSnapshot{
 		items:        items,
 		locations:    locations,
 		labels:       labels,
 		series:       series,
 		pendingScans: pendingScans,
 		fetchedAt:    time.Now(),
+	}, nil
+}
+
+func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, error) {
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return nil, ErrUnauthorized
 	}
-	s.setCachedSnapshot(uid, snap)
-	return snap, nil
+
+	s.cacheMu.RLock()
+	if s.cache != nil {
+		if snap := s.cache[uid]; snap != nil && time.Since(snap.fetchedAt) < userCacheTTL {
+			s.cacheMu.RUnlock()
+			return snap, nil
+		}
+	}
+	s.cacheMu.RUnlock()
+
+	if s.client == nil && s.snapshotLoader == nil {
+		return nil, errors.New("firestore client is nil")
+	}
+
+	ch := s.sfGroup.DoChan(uid, func() (any, error) {
+		s.cacheMu.RLock()
+		if s.cache != nil {
+			if snap := s.cache[uid]; snap != nil && time.Since(snap.fetchedAt) < userCacheTTL {
+				s.cacheMu.RUnlock()
+				return snap, nil
+			}
+		}
+		var startGen uint64
+		if s.cacheGen != nil {
+			startGen = s.cacheGen[uid]
+		}
+		s.cacheMu.RUnlock()
+
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		var (
+			snap *fsUserSnapshot
+			err  error
+		)
+		if s.snapshotLoader != nil {
+			snap, err = s.snapshotLoader(fetchCtx, uid)
+		} else {
+			snap, err = s.fetchSnapshotFromFirestore(fetchCtx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if snap != nil && snap.fetchedAt.IsZero() {
+			snap.fetchedAt = time.Now()
+		}
+		s.setCachedSnapshotIfGen(uid, snap, startGen)
+		return snap, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*fsUserSnapshot), nil
+	}
 }
 
 func (s *FirestoreStore) GetStats(ctx context.Context) (Stats, error) {
@@ -543,46 +664,58 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 	if seriesName == "" {
 		return "", nil
 	}
-	c, err := s.col(ctx, "series")
-	if err != nil {
-		return "", err
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return "", ErrUnauthorized
 	}
 	lower := strings.ToLower(seriesName)
-	docs, err := c.Where("name_lower", "==", lower).Limit(1).Documents(ctx).GetAll()
-	if err != nil {
-		return "", err
-	}
-	if len(docs) > 0 {
-		var existing fsSeriesDoc
-		if err := docs[0].DataTo(&existing); err == nil {
-			if publisher != "" && existing.Publisher == "" {
-				if _, uErr := docs[0].Ref.Update(ctx, []firestore.Update{
-					{Path: "publisher", Value: strings.TrimSpace(publisher)},
-					{Path: "updated_at", Value: nowRFC3339()},
-				}); uErr == nil {
-					s.invalidateUser(ctx)
-				}
-			}
-			return docs[0].Ref.ID, nil
-		}
-	}
+	sfKey := uid + "|" + lower
 
-	id := newID()
-	now := nowRFC3339()
-	_, err = c.Doc(id).Set(ctx, fsSeriesDoc{
-		ID:        id,
-		Name:      seriesName,
-		NameLower: lower,
-		ItemType:  normalizeItemType(itemType),
-		Publisher: strings.TrimSpace(publisher),
-		CreatedAt: now,
-		UpdatedAt: now,
+	v, err, _ := s.seriesSf.Do(sfKey, func() (any, error) {
+		c, err := s.col(ctx, "series")
+		if err != nil {
+			return "", err
+		}
+		docs, err := c.Where("name_lower", "==", lower).Limit(1).Documents(ctx).GetAll()
+		if err != nil {
+			return "", err
+		}
+		if len(docs) > 0 {
+			var existing fsSeriesDoc
+			if err := docs[0].DataTo(&existing); err == nil {
+				if publisher != "" && existing.Publisher == "" {
+					if _, uErr := docs[0].Ref.Update(ctx, []firestore.Update{
+						{Path: "publisher", Value: strings.TrimSpace(publisher)},
+						{Path: "updated_at", Value: nowRFC3339()},
+					}); uErr == nil {
+						s.invalidateUser(ctx)
+					}
+				}
+				return docs[0].Ref.ID, nil
+			}
+		}
+
+		id := newID()
+		now := nowRFC3339()
+		_, err = c.Doc(id).Set(ctx, fsSeriesDoc{
+			ID:        id,
+			Name:      seriesName,
+			NameLower: lower,
+			ItemType:  normalizeItemType(itemType),
+			Publisher: strings.TrimSpace(publisher),
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+		if err != nil {
+			return "", err
+		}
+		s.invalidateUser(ctx)
+		return id, nil
 	})
 	if err != nil {
 		return "", err
 	}
-	s.invalidateUser(ctx)
-	return id, nil
+	return v.(string), nil
 }
 
 func dedupCleanLabelIDs(ids []string) []string {
@@ -667,7 +800,7 @@ func (s *FirestoreStore) CreateItem(ctx context.Context, in ItemInput) (*Item, e
 		return nil, err
 	}
 	s.invalidateUser(ctx)
-	return s.GetItem(ctx, id)
+	return s.hydrateSingleDoc(ctx, doc)
 }
 
 func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput) (*Item, error) {
@@ -701,6 +834,7 @@ func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput
 	}
 
 	docRef := c.Doc(id)
+	var updatedDoc fsItemDoc
 	err = s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(docRef)
 		if err != nil {
@@ -751,6 +885,10 @@ func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput
 		cur.EnrichStatus = enrichStatus
 		cur.LabelIDs = labelIDs
 		cur.UpdatedAt = nowRFC3339()
+		if cur.ID == "" {
+			cur.ID = id
+		}
+		updatedDoc = cur
 
 		return tx.Set(docRef, cur)
 	})
@@ -758,7 +896,7 @@ func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput
 		return nil, err
 	}
 	s.invalidateUser(ctx)
-	return s.GetItem(ctx, id)
+	return s.hydrateSingleDoc(ctx, updatedDoc)
 }
 
 func (s *FirestoreStore) DeleteItem(ctx context.Context, id string) error {
@@ -957,15 +1095,52 @@ func hydrateFromSnapshot(snap *fsUserSnapshot, docs []fsItemDoc) []Item {
 	return items
 }
 
-func (s *FirestoreStore) hydrateItems(ctx context.Context, docs []fsItemDoc) ([]Item, error) {
-	if len(docs) == 0 {
-		return []Item{}, nil
+func (s *FirestoreStore) hydrateSingleDoc(ctx context.Context, doc fsItemDoc) (*Item, error) {
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return nil, ErrUnauthorized
 	}
-	snap, err := s.getUserSnapshot(ctx)
-	if err != nil {
-		return nil, err
+
+	// Fast path: use warm snapshot for location paths & labels if available.
+	s.cacheMu.RLock()
+	var cachedSnap *fsUserSnapshot
+	if s.cache != nil {
+		if snap := s.cache[uid]; snap != nil && time.Since(snap.fetchedAt) < userCacheTTL {
+			cachedSnap = snap
+		}
 	}
-	return hydrateFromSnapshot(snap, docs), nil
+	s.cacheMu.RUnlock()
+
+	if cachedSnap != nil {
+		items := hydrateFromSnapshot(cachedSnap, []fsItemDoc{doc})
+		return &items[0], nil
+	}
+
+	// Avoid loading all items/series/scans just to hydrate a single item's location & labels.
+	var (
+		locs   []fsLocationDoc
+		labels []fsLabelDoc
+	)
+	if doc.LocationID != "" && s.client != nil {
+		var err error
+		locs, err = s.loadLocations(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(doc.LabelIDs) > 0 && s.client != nil {
+		var err error
+		labels, err = s.loadLabels(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	miniSnap := &fsUserSnapshot{
+		locations: locs,
+		labels:    labels,
+	}
+	items := hydrateFromSnapshot(miniSnap, []fsItemDoc{doc})
+	return &items[0], nil
 }
 
 func (s *FirestoreStore) GetItem(ctx context.Context, id string) (*Item, error) {
@@ -987,11 +1162,7 @@ func (s *FirestoreStore) GetItem(ctx context.Context, id string) (*Item, error) 
 	if doc.ID == "" {
 		doc.ID = snap.Ref.ID
 	}
-	hydrated, err := s.hydrateItems(ctx, []fsItemDoc{doc})
-	if err != nil || len(hydrated) == 0 {
-		return nil, err
-	}
-	return &hydrated[0], nil
+	return s.hydrateSingleDoc(ctx, doc)
 }
 
 func (s *FirestoreStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, error) {
@@ -1182,7 +1353,7 @@ func (s *FirestoreStore) GetSeries(ctx context.Context, id string) (*Series, err
 	if d.ID == "" {
 		d.ID = snap.Ref.ID
 	}
-	items, _, err := s.ListItems(ctx, ItemFilter{SeriesID: d.ID, Sort: "series_asc", Limit: 500})
+	items, _, err := s.ListItems(ctx, ItemFilter{SeriesID: d.ID, Sort: "series_asc", Limit: 2000})
 	if err != nil {
 		return nil, err
 	}
@@ -1375,17 +1546,30 @@ func (s *FirestoreStore) DeleteLocation(ctx context.Context, id string) error {
 	if _, err := c.Doc(id).Delete(ctx); err != nil {
 		return err
 	}
-	// Detach children and items referencing this location.
+	// Detach children and items referencing this location in bulk.
+	bw := s.client.BulkWriter(ctx)
+	var jobs []*firestore.BulkWriterJob
 	if children, err := c.Where("parent_id", "==", id).Documents(ctx).GetAll(); err == nil {
 		for _, ch := range children {
-			_, _ = ch.Ref.Update(ctx, []firestore.Update{{Path: "parent_id", Value: ""}})
+			if job, jErr := bw.Update(ch.Ref, []firestore.Update{{Path: "parent_id", Value: ""}}); jErr == nil {
+				jobs = append(jobs, job)
+			}
 		}
 	}
 	if itemCol, err := s.col(ctx, "items"); err == nil {
 		if items, err := itemCol.Where("location_id", "==", id).Documents(ctx).GetAll(); err == nil {
 			for _, it := range items {
-				_, _ = it.Ref.Update(ctx, []firestore.Update{{Path: "location_id", Value: ""}})
+				if job, jErr := bw.Update(it.Ref, []firestore.Update{{Path: "location_id", Value: ""}}); jErr == nil {
+					jobs = append(jobs, job)
+				}
 			}
+		}
+	}
+	bw.End()
+	for _, job := range jobs {
+		if _, jErr := job.Results(); jErr != nil {
+			s.invalidateUser(ctx)
+			return jErr
 		}
 	}
 	s.invalidateUser(ctx)
@@ -1447,18 +1631,25 @@ func (s *FirestoreStore) CreateLabel(ctx context.Context, name, color string) (*
 		return nil, fmt.Errorf("%w: label already exists", ErrConflict)
 	}
 	id := newID()
+	now := nowRFC3339()
 	_, err = c.Doc(id).Set(ctx, fsLabelDoc{
 		ID:        id,
 		Name:      name,
 		NameLower: lower,
 		Color:     normalizeHexColor(color),
-		CreatedAt: nowRFC3339(),
+		CreatedAt: now,
 	})
 	if err != nil {
 		return nil, err
 	}
 	s.invalidateUser(ctx)
-	return s.GetLabel(ctx, id)
+	return &Label{
+		ID:        id,
+		Name:      name,
+		Color:     normalizeHexColor(color),
+		ItemCount: 0,
+		CreatedAt: now,
+	}, nil
 }
 
 func (s *FirestoreStore) UpdateLabel(ctx context.Context, id, name, color string) (*Label, error) {
@@ -1510,11 +1701,22 @@ func (s *FirestoreStore) DeleteLabel(ctx context.Context, id string) error {
 		return err
 	}
 	if itemCol, err := s.col(ctx, "items"); err == nil {
-		if items, err := itemCol.Where("label_ids", "array-contains", id).Documents(ctx).GetAll(); err == nil {
+		if items, err := itemCol.Where("label_ids", "array-contains", id).Documents(ctx).GetAll(); err == nil && len(items) > 0 {
+			bw := s.client.BulkWriter(ctx)
+			jobs := make([]*firestore.BulkWriterJob, 0, len(items))
 			for _, snap := range items {
-				_, _ = snap.Ref.Update(ctx, []firestore.Update{
+				if job, jErr := bw.Update(snap.Ref, []firestore.Update{
 					{Path: "label_ids", Value: firestore.ArrayRemove(id)},
-				})
+				}); jErr == nil {
+					jobs = append(jobs, job)
+				}
+			}
+			bw.End()
+			for _, job := range jobs {
+				if _, jErr := job.Results(); jErr != nil {
+					s.invalidateUser(ctx)
+					return jErr
+				}
 			}
 		}
 	}
@@ -1560,6 +1762,9 @@ func (s *FirestoreStore) SetScanImagePath(ctx context.Context, sessionID, imageP
 	if status.Code(err) == codes.NotFound {
 		return ErrNotFound
 	}
+	if err == nil {
+		s.invalidateUser(ctx)
+	}
 	return err
 }
 
@@ -1574,6 +1779,9 @@ func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSO
 	})
 	if status.Code(err) == codes.NotFound {
 		return ErrNotFound
+	}
+	if err == nil {
+		s.invalidateUser(ctx)
 	}
 	return err
 }

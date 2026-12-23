@@ -9,21 +9,38 @@ import { initAuth, getAuthState, renderAuthGate, renderUserChrome } from './auth
 import { initVoice, stopVoiceSession, refreshVoiceStatus, refreshVoiceLocale } from './voice.js';
 import { initLocale, t } from './i18n.js';
 
-export const BASE_PATH = window.location.pathname.endsWith('/')
-  ? window.location.pathname
-  : window.location.pathname + '/';
+const rawPath = window.location.pathname || '/';
+export const BASE_PATH = rawPath.endsWith('/')
+  ? rawPath
+  : (rawPath.endsWith('/index.html') ? rawPath.slice(0, -'index.html'.length) : rawPath + '/');
 
 export function url(path) {
   if (!path) return '';
-  if (/^https?:\/\//i.test(path)) return path;
-  return BASE_PATH + String(path).replace(/^\/+/, '');
+  const raw = String(path).trim();
+  if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return '';
+  return BASE_PATH + raw.replace(/^\/+/, '');
 }
 
 export function coverImgUrl(item) {
   if (!item || !item.cover_url) return '';
-  const base = url(item.cover_url);
+  const raw = String(item.cover_url).trim();
+  const base = /^https?:\/\//i.test(raw) ? safeHttpUrl(raw) : url(raw);
+  if (!base) return '';
+  // Preserve server-supplied cache-busting version query param (?v=...) if already present.
+  if (/[?&]v=/.test(base)) return base;
   const v = item.updated_at ? String(item.updated_at) : '';
   return v ? `${base}${base.includes('?') ? '&' : '?'}v=${encodeURIComponent(v)}` : base;
+}
+
+export function safeColor(raw, fallback = '#f59e0b') {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ? trimmed : fallback;
+}
+
+export function prefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
 
 export function safeHttpUrl(raw) {
@@ -145,6 +162,13 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
 }
 
 export async function api(path, opts = {}) {
+  const method = String(opts.method || 'GET').toUpperCase();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false && method !== 'GET') {
+    const offlineErr = new Error(t('app.offlineWriteError'));
+    offlineErr.status = 503;
+    offlineErr.code = 'OFFLINE';
+    throw offlineErr;
+  }
   const res = await fetch(url(path), opts);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -171,9 +195,18 @@ export async function api(path, opts = {}) {
   return res;
 }
 
+const BYOK_RECOVERY_CODES = new Set([
+  'STARTER_QUOTA_EXCEEDED',
+  'USER_KEY_INVALID',
+  'USER_KEY_UNREADABLE',
+  'GEMINI_KEY_REQUIRED',
+  'EMAIL_NOT_VERIFIED',
+  'SERVER_DAILY_CAP_REACHED',
+]);
+
 export function handleAIError(err, onConnected) {
-  const code = err?.code || '';
-  if (code === 'STARTER_QUOTA_EXCEEDED' || code === 'USER_KEY_INVALID' || code === 'GEMINI_KEY_REQUIRED' || code === 'EMAIL_NOT_VERIFIED') {
+  const code = String(err?.code || '').trim().toUpperCase();
+  if (BYOK_RECOVERY_CODES.has(code)) {
     toast(err.message || t('app.connectKeyToast'), true);
     openByokWizard({ reason: code, onConnected });
     return true;
@@ -186,6 +219,8 @@ export function toast(msg, isError = false) {
   const region = document.getElementById('toast-region');
   const el = document.createElement('div');
   el.className = 'toast' + (isError ? ' error' : '');
+  el.setAttribute('role', isError ? 'alert' : 'status');
+  el.setAttribute('aria-atomic', 'true');
   el.textContent = msg;
   region.appendChild(el);
   setTimeout(() => el.remove(), 3800);
@@ -331,7 +366,17 @@ async function route() {
     }
   } catch (err) {
     if (isAbortError(err) || signal.aborted) return;
-    main.innerHTML = `<div class="panel"><h3>${esc(t('app.errorTitle'))}</h3><p>${esc(err.message)}</p></div>`;
+    main.innerHTML = `
+      <div class="panel error-recovery-panel" role="alert">
+        <h3 style="margin-top:0;">${esc(t('app.errorTitle'))}</h3>
+        <p>${esc(err.message)}</p>
+        <div class="row-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-route-retry">${esc(t('app.retryBtn'))}</button>
+          ${page !== 'collection' ? `<a href="#/collection" class="btn btn-sm">${esc(t('app.backToCollection'))}</a>` : ''}
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-route-retry')?.addEventListener('click', () => route());
   }
 }
 
@@ -427,9 +472,9 @@ function initTheme() {
 function handleVoiceUIAction(action, payload = {}) {
   switch (action) {
     case 'navigate':
-      if (payload.hash) {
+      if (payload.hash && String(payload.hash).startsWith('#/')) {
         navigate(payload.hash);
-      } else if (payload.page) {
+      } else if (payload.page && /^[a-z0-9_-]+$/i.test(String(payload.page))) {
         navigate('#/' + payload.page);
       }
       break;
@@ -464,13 +509,45 @@ function handleVoiceUIAction(action, payload = {}) {
   }
 }
 
-function clearOfflineUserCache() {
+export function resetUserState() {
+  state.stats = null;
+  state.quota = null;
+  state.locations = [];
+  state.labels = [];
+  state.lastItems = [];
+  state.activeScanId = '';
+  state.collectionFilter.q = '';
+  state.collectionFilter.location_id = '';
+  state.collectionFilter.label_id = '';
+  state.collectionFilter.item_type = '';
+  state.collectionFilter.reading_status = '';
+  state.collectionFilter.cover_status = '';
+  state.collectionFilter.loaned = '';
+  state.collectionFilter.series_id = '';
+  state.collectionFilter.offset = 0;
+  document.querySelectorAll('dialog[open]').forEach((dlg) => {
+    try { dlg.close(); } catch {}
+  });
+}
+
+export function clearOfflineUserCache() {
   try {
-    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-      navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_USER_CACHE' });
+    if ('serviceWorker' in navigator) {
+      if (navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_USER_CACHE' });
+      }
+      navigator.serviceWorker.ready
+        .then((reg) => reg.active?.postMessage({ type: 'CLEAR_USER_CACHE' }))
+        .catch(() => {});
     }
     if ('caches' in window) {
-      window.caches.delete('shelfbox-data-v1').catch(() => {});
+      window.caches.keys()
+        .then((keys) => Promise.all(
+          keys
+            .filter((k) => k.startsWith('shelfbox-data-'))
+            .map((k) => window.caches.delete(k)),
+        ))
+        .catch(() => {});
     }
   } catch {
     // ignore cache clear errors
@@ -484,6 +561,7 @@ function initOfflineAndPWA() {
     document.body.classList.toggle('is-offline', offline);
     if (banner) {
       banner.hidden = !offline;
+      banner.textContent = offline ? t('app.offlineBanner') : '';
     }
   };
   syncOnlineState();
@@ -495,10 +573,45 @@ function initOfflineAndPWA() {
   }
 }
 
+function initGlobalShortcuts() {
+  document.addEventListener('keydown', (e) => {
+    const hasOpenDialog = Boolean(document.querySelector('dialog[open]'));
+    if (hasOpenDialog) return;
+
+    const target = e.target;
+    const tag = (target && target.tagName) || '';
+    const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target && target.isContentEditable);
+
+    const isCmdK = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+    const isSlash = e.key === '/' && !inField && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (isCmdK || isSlash) {
+      const searchEl = document.getElementById('col-search') || document.getElementById('series-search');
+      if (searchEl) {
+        e.preventDefault();
+        searchEl.focus();
+        searchEl.select?.();
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      const dock = document.getElementById('voice-dock');
+      if (dock && !dock.hidden) {
+        e.preventDefault();
+        dock.hidden = true;
+        const trigger = document.getElementById('btn-voice-toggle');
+        trigger?.setAttribute('aria-expanded', 'false');
+        trigger?.focus();
+      }
+    }
+  });
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   initLocale();
   initTheme();
   initOfflineAndPWA();
+  initGlobalShortcuts();
   initVoice(handleVoiceUIAction);
 
   window.addEventListener('shelfbox:localechange', () => {
@@ -506,6 +619,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateNavBadges();
     renderUserChrome();
     refreshVoiceLocale();
+    const banner = document.getElementById('offline-banner');
+    if (banner && !banner.hidden) {
+      banner.textContent = t('app.offlineBanner');
+    }
     route();
   });
 
@@ -523,6 +640,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('hashchange', route);
   window.addEventListener('shelfbox:signedout', () => {
     stopVoiceSession();
+    resetUserState();
     clearOfflineUserCache();
     route();
   });

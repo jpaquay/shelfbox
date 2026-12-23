@@ -1,5 +1,7 @@
-import { api, esc, safeHttpUrl, toast, setTheme, getThemeBadgeText } from './app.js';
+import { api, clearOfflineUserCache, esc, resetUserState, safeHttpUrl, toast, setTheme, getThemeBadgeText } from './app.js';
 import { setLocale, t } from './i18n.js';
+
+const STORAGE_LAST_UID = 'shelfbox-last-uid';
 
 let authState = {
   auth_mode: 'none',
@@ -54,6 +56,27 @@ export async function initAuth() {
     }
   }
 
+  // Purge cached authenticated /api/* data whenever unauthenticated or signed-in UID changed.
+  if (authState.auth_mode === 'firebase') {
+    const uid = authState.user?.uid || authState.user?.email || '';
+    try {
+      const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
+      if (!authState.authenticated) {
+        clearOfflineUserCache();
+        resetUserState();
+        localStorage.removeItem(STORAGE_LAST_UID);
+      } else if (uid && prevUid && prevUid !== uid) {
+        clearOfflineUserCache();
+        resetUserState();
+        localStorage.setItem(STORAGE_LAST_UID, uid);
+      } else if (uid) {
+        localStorage.setItem(STORAGE_LAST_UID, uid);
+      }
+    } catch {
+      if (!authState.authenticated) clearOfflineUserCache();
+    }
+  }
+
   renderUserChrome();
   return authState;
 }
@@ -86,6 +109,17 @@ export async function signInWithGoogle() {
     });
     authState.authenticated = true;
     authState.user = sessionResp.user || null;
+    try {
+      const uid = authState.user?.uid || authState.user?.email || '';
+      const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
+      if (prevUid && uid && prevUid !== uid) {
+        clearOfflineUserCache();
+        resetUserState();
+      }
+      if (uid) localStorage.setItem(STORAGE_LAST_UID, uid);
+    } catch {
+      // ignore storage errors
+    }
     renderUserChrome();
     return authState;
   } catch (err) {
@@ -115,6 +149,13 @@ export async function signOutUser() {
   }
   authState.authenticated = authState.auth_mode !== 'firebase';
   authState.user = null;
+  try {
+    localStorage.removeItem(STORAGE_LAST_UID);
+  } catch {
+    // ignore storage errors
+  }
+  resetUserState();
+  clearOfflineUserCache();
   renderUserChrome();
 }
 

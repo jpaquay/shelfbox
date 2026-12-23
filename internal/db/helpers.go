@@ -2,9 +2,74 @@ package db
 
 import (
 	"math"
+	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
+
+// CoverURLForItem builds the item cover API URL, appending a short content-hash version
+// query parameter for content-addressed shared covers so immutable caching never serves stale artwork.
+func CoverURLForItem(itemID, coverPath string) string {
+	if coverPath == "" || itemID == "" {
+		return ""
+	}
+	base := "/api/items/" + itemID + "/cover"
+	if strings.HasPrefix(coverPath, "shared:") {
+		name := filepath.Base(strings.TrimPrefix(coverPath, "shared:"))
+		hash := strings.TrimSuffix(name, filepath.Ext(name))
+		if len(hash) >= 12 {
+			return base + "?v=" + hash[:12]
+		}
+		if hash != "" {
+			return base + "?v=" + hash
+		}
+	}
+	return base
+}
+
+func foldLatin(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		switch r {
+		case 'à', 'á', 'â', 'ã', 'ä', 'å':
+			b.WriteByte('a')
+		case 'æ':
+			b.WriteString("ae")
+		case 'ç':
+			b.WriteByte('c')
+		case 'è', 'é', 'ê', 'ë':
+			b.WriteByte('e')
+		case 'ì', 'í', 'î', 'ï':
+			b.WriteByte('i')
+		case 'ñ':
+			b.WriteByte('n')
+		case 'ò', 'ó', 'ô', 'õ', 'ö', 'ø':
+			b.WriteByte('o')
+		case 'œ':
+			b.WriteString("oe")
+		case 'ù', 'ú', 'û', 'ü':
+			b.WriteByte('u')
+		case 'ý', 'ÿ':
+			b.WriteByte('y')
+		case 'ß':
+			b.WriteString("ss")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func hasAlnum(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
 
 func normalizeReadingStatusValue(v string) string {
 	return normalizeReadingStatus(v)
@@ -173,11 +238,11 @@ func computeSeriesMetrics(sr *Series, items []Item, includeItems bool) {
 }
 
 func matchesSearchTokens(it Item, query string) bool {
-	fields := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	fields := strings.Fields(strings.TrimSpace(query))
 	if len(fields) == 0 {
 		return true
 	}
-	hay := strings.ToLower(strings.Join([]string{
+	hay := foldLatin(strings.Join([]string{
 		it.Title,
 		it.Subtitle,
 		it.SeriesName,
@@ -190,8 +255,12 @@ func matchesSearchTokens(it Item, query string) bool {
 		it.Notes,
 	}, " "))
 	for _, tok := range fields {
-		tok = strings.Trim(tok, `"`)
-		if tok != "" && !strings.Contains(hay, tok) {
+		tok = strings.ReplaceAll(tok, `"`, "")
+		tok = foldLatin(strings.TrimSpace(tok))
+		if tok == "" || !hasAlnum(tok) {
+			continue
+		}
+		if !strings.Contains(hay, tok) {
 			return false
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,12 +53,16 @@ type Server struct {
 	DailySummaryLimiter   *userRateLimiter
 	DailyGroundingLimiter *userRateLimiter
 	IPBurstLimiter        *userRateLimiter
+	AuthLimiter           *userRateLimiter
 	ProbeBaseURL          string
 	WebFS                 fs.FS
 	mux                   *http.ServeMux
 
+	userQuotaMu     sync.Mutex
+	userQuotaLocks  map[string]*sync.Mutex
 	quotaMu         sync.Mutex
 	inFlightStarter map[string]int
+	inFlightDaily   map[string]int
 
 	recentScanMu sync.Mutex
 	recentScans  map[string]recentScanEntry
@@ -84,6 +89,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		verifier = auth.NewFirebaseVerifier(cfg.FirebaseProjectID)
 	}
 	authMgr := auth.NewSessionManager(cfg.AuthMode, cfg.SessionSecret, verifier)
+	if strings.HasPrefix(strings.ToLower(cfg.PublicBaseURL), "https://") {
+		authMgr.ForceSecureCookie = true
+	}
 
 	vaultReq := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
 	vault, vaultErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultReq)
@@ -108,9 +116,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		}
 	}
 
-	dailySummaryCap := cfg.ServerDailyScanCap * 4
-	if dailySummaryCap < 100 {
-		dailySummaryCap = 100
+	dailySummaryCap := cfg.ServerDailyEnrichCap
+	if dailySummaryCap <= 0 {
+		dailySummaryCap = config.DefaultServerDailyEnrichCap
 	}
 	dailyGroundingCap := cfg.ServerDailyGroundingCap
 	if dailyGroundingCap <= 0 {
@@ -143,10 +151,26 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		DailySummaryLimiter:   newUserRateLimiter(dailySummaryCap, 24*time.Hour),
 		DailyGroundingLimiter: newUserRateLimiter(dailyGroundingCap, 24*time.Hour),
 		IPBurstLimiter:        newUserRateLimiter(20, time.Hour),
+		AuthLimiter:           newUserRateLimiter(30, time.Hour),
 		WebFS:                 webFS,
 		mux:                   http.NewServeMux(),
+		userQuotaLocks:        make(map[string]*sync.Mutex),
 		inFlightStarter:       make(map[string]int),
+		inFlightDaily:         make(map[string]int),
 		recentScans:           make(map[string]recentScanEntry),
+	}
+	if authMgr != nil && store != nil {
+		authMgr.IsSessionRevoked = func(ctx context.Context, uid string, issuedAtNano int64) bool {
+			raw, err := store.GetSetting(db.WithUserID(ctx, uid), settingSessionRevokedAfter)
+			if err != nil || strings.TrimSpace(raw) == "" {
+				return false
+			}
+			revokedAfter, pErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if pErr != nil || revokedAfter <= 0 {
+				return false
+			}
+			return issuedAtNano < revokedAfter
+		}
 	}
 	if s.Enrich != nil {
 		if s.Enrich.ServerTarget == (aiclient.Target{}) && s.ServerTarget.IsConfigured() {
@@ -254,20 +278,22 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		},
 		ReserveTarget: func(ctx context.Context, r *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
 			apiKey, source, commit, release, block := s.checkAndReserveAICall(ctx, r, "voice")
-			if block == nil {
-				if source == "settings" && strings.TrimSpace(apiKey) != "" {
-					return aiclient.ForAPIKey(apiKey), source, commit, release, 0, "", ""
-				}
-				if s.ServerTarget.IsConfigured() {
-					return s.ServerTarget, source, commit, release, 0, "", ""
-				}
-				return aiclient.Target{}, source, commit, release, 0, "", ""
+			if block != nil {
+				return aiclient.Target{}, "", nil, nil, block.HTTPStatus, block.Code, block.Message
 			}
-			// Allow server Vertex ADC target when no API key string is set and block is only GEMINI_KEY_REQUIRED.
-			if block.Code == "GEMINI_KEY_REQUIRED" && s.ServerTarget.IsVertex() && s.Cfg.AuthMode != "firebase" {
-				return s.ServerTarget, "vertex", func() {}, func() {}, 0, "", ""
+			if source == "settings" && strings.TrimSpace(apiKey) != "" {
+				return aiclient.ForAPIKey(apiKey), source, commit, release, 0, "", ""
 			}
-			return aiclient.Target{}, "", nil, nil, block.HTTPStatus, block.Code, block.Message
+			if s.ServerTarget.IsConfigured() {
+				return s.ServerTarget, source, commit, release, 0, "", ""
+			}
+			if strings.TrimSpace(apiKey) != "" {
+				return aiclient.ForAPIKey(apiKey), source, commit, release, 0, "", ""
+			}
+			if release != nil {
+				release()
+			}
+			return aiclient.Target{}, "", nil, nil, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", aiclient.ErrNoBackendConfigured.Error()
 		},
 		OnUpstreamError: func(ctx context.Context, keySource string, err error) {
 			s.markUserKeyInvalidIfAuthError(ctx, keySource, err)
@@ -288,6 +314,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) registerRoutes() {
 	// Health
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /livez", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 
 	// Auth
@@ -394,7 +421,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	// Serve exact embedded file if present; never fall back to index.html for missing static assets.
 	if f, err := s.WebFS.Open(cleanPath); err == nil {
 		_ = f.Close()
-		if cleanPath == "index.html" {
+		if cleanPath == "index.html" || cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
 			w.Header().Set("Cache-Control", "no-cache")
 		} else {
 			w.Header().Set("Cache-Control", "public, max-age=300")
@@ -447,13 +474,22 @@ func (s *Server) resolveGeminiConfigStatus(ctx context.Context) (apiKey, source,
 		if envKey := strings.TrimSpace(s.Cfg.GeminiAPIKey); envKey != "" {
 			apiKey = envKey
 			source = "env"
+		} else if s.ServerTarget.IsVertex() {
+			source = "vertex"
 		}
+	} else if s.ServerTarget.IsVertex() && (strings.EqualFold(strings.TrimSpace(s.Cfg.AIBackend), "vertex") || strings.EqualFold(strings.TrimSpace(s.Cfg.AIBackend), "vertexai")) {
+		source = "vertex"
 	}
 	if dbKey, err := s.Store.GetSetting(ctx, "gemini_api_key"); err == nil && strings.TrimSpace(dbKey) != "" {
 		source = "settings"
 		apiKey = ""
 		if plain, dErr := s.decryptUserAPIKey(ctx, dbKey); dErr == nil && strings.TrimSpace(plain) != "" {
 			apiKey = strings.TrimSpace(plain)
+			if crypto.NeedsReencrypt(dbKey) {
+				if upgraded, eErr := s.encryptUserAPIKey(ctx, apiKey); eErr == nil && upgraded != "" && upgraded != dbKey {
+					_ = s.Store.SetSetting(ctx, settingGeminiKey, upgraded)
+				}
+			}
 		} else {
 			keyUnreadable = true
 		}
@@ -479,15 +515,19 @@ func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visio
 
 func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.Cfg.AuthMode == "firebase" && strings.HasPrefix(r.URL.Path, "/api/") {
+		cleanPath := path.Clean("/" + r.URL.Path)
+		if s.Cfg.AuthMode == "firebase" && strings.HasPrefix(cleanPath, "/api/") {
 			switch r.Method {
 			case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
-				authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-				if !strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
-					if !s.isTrustedOrigin(r) {
-						writeCodeError(w, http.StatusForbidden, "CSRF_ORIGIN_REJECTED", "untrusted request origin")
-						return
+				bearerAuthed := false
+				if s.Auth != nil {
+					if _, fromBearer, ok := s.Auth.UserFromRequestWithSource(r); ok && fromBearer {
+						bearerAuthed = true
 					}
+				}
+				if !bearerAuthed && !s.isTrustedOrigin(r) {
+					writeCodeError(w, http.StatusForbidden, "CSRF_ORIGIN_REJECTED", "untrusted request origin")
+					return
 				}
 			}
 		}
@@ -540,11 +580,17 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
+	if strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") && u.Scheme != "https" {
+		hn := strings.ToLower(u.Hostname())
+		if hn != "localhost" && hn != "127.0.0.1" {
+			return false
+		}
+	}
 	if strings.EqualFold(u.Host, r.Host) {
 		return true
 	}
 	for _, allowed := range sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins) {
-		if strings.EqualFold(u.Host, allowed) || strings.EqualFold(u.Hostname(), allowed) {
+		if strings.EqualFold(u.Host, allowed) {
 			return true
 		}
 	}
@@ -554,26 +600,15 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 const shelfboxCSP = "default-src 'self'; " +
 	"script-src 'self' https://www.gstatic.com https://apis.google.com blob:; " +
 	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: blob: https: http:; " +
+	"img-src 'self' data: blob: https:; " +
 	"media-src 'self' blob:; " +
 	"worker-src 'self' blob:; " +
-	"connect-src 'self' wss: ws: https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com; " +
+	"connect-src 'self' wss: https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com; " +
 	"frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; " +
 	"object-src 'none'; " +
 	"base-uri 'self'; " +
 	"form-action 'self'; " +
 	"frame-ancestors 'none'"
-
-func isRequestHTTPS(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if idx := strings.IndexByte(proto, ','); idx >= 0 {
-		proto = strings.TrimSpace(proto[:idx])
-	}
-	return strings.EqualFold(proto, "https")
-}
 
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -582,12 +617,13 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
-		h.Set("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), payment=(), usb=(), interest-cohort=()")
 		h.Set("Content-Security-Policy", shelfboxCSP)
-		if isRequestHTTPS(r) {
+		if auth.IsRequestHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)

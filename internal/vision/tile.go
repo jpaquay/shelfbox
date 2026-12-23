@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jpaquay/shelfbox/internal/config"
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/apierrors"
@@ -31,13 +32,39 @@ const (
 	defaultBooksPerTile   = 20
 	maxPlannedTiles       = 14
 	tileOverlapFrac       = 0.24
-	maxTileWorkers        = 6
+	maxTileWorkers        = 4
 	minUpscaleWidthPx     = 900
 	defaultTileTimeout    = 45 * time.Second
 	defaultTileMaxRetries = 2
 	defaultTileRetryBase  = 500 * time.Millisecond
 	maxTileRetryDelay     = 10 * time.Second
+
+	MaxVisionImageDim    = 10000
+	MaxVisionImagePixels = 32_000_000
+	pass01MaxSidePx      = 1280
 )
+
+// ErrImageTooLarge is returned when an uploaded image exceeds safe pixel or dimension limits.
+var ErrImageTooLarge = errors.New("image dimensions exceed allowed limit")
+
+// ValidateImageBounds inspects the image header via image.DecodeConfig without decoding pixels
+// and rejects images exceeding maxDim or maxPixels.
+func ValidateImageBounds(data []byte, maxDim int, maxPixels int64) (image.Config, string, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return cfg, format, fmt.Errorf("invalid image header: %w", err)
+	}
+	if maxDim <= 0 {
+		maxDim = MaxVisionImageDim
+	}
+	if maxPixels <= 0 {
+		maxPixels = MaxVisionImagePixels
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxDim || cfg.Height > maxDim || int64(cfg.Width)*int64(cfg.Height) > maxPixels {
+		return cfg, format, fmt.Errorf("%w (%dx%d)", ErrImageTooLarge, cfg.Width, cfg.Height)
+	}
+	return cfg, format, nil
+}
 
 type shelfBand struct {
 	Box2D          [4]int `json:"box_2d"` // [ymin, xmin, ymax, xmax] normalized 0..1000
@@ -407,15 +434,59 @@ func computeRetryDelay(err error, attempt int, baseDelay time.Duration) time.Dur
 	return delay + jitter
 }
 
+func isNonRetryableVisionAuthErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMissingAPIKey) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "api_key_invalid") ||
+		strings.Contains(lower, "api key not valid") ||
+		strings.Contains(lower, "permission_denied") ||
+		strings.Contains(lower, "status 401") ||
+		strings.Contains(lower, "status 403")
+}
+
+func downscaleForPass01(img image.Image, fallbackBytes []byte, fallbackMime string, maxSide int) ([]byte, string) {
+	if img == nil || maxSide <= 0 {
+		return fallbackBytes, fallbackMime
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxSide && h <= maxSide {
+		return fallbackBytes, fallbackMime
+	}
+	scale := float64(maxSide) / float64(max(w, h))
+	nw := max(1, int(math.Round(float64(w)*scale)))
+	nh := max(1, int(math.Round(float64(h)*scale)))
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 85}); err != nil {
+		return fallbackBytes, fallbackMime
+	}
+	return buf.Bytes(), "image/jpeg"
+}
+
 func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) (*ScanResult, error) {
 	effectiveModel := g.resolveModel(model)
 
 	// Decode & auto-orient JPEG EXIF upfront so Pass 0, Pass 1, and tile crops share identical upright coordinates.
 	img, workBytes, workMime, decErr := normalizeImageForVision(imageBytes, mimeType)
+	if errors.Is(decErr, ErrImageTooLarge) {
+		return nil, decErr
+	}
+
+	passBytes, passMime := downscaleForPass01(img, workBytes, workMime, pass01MaxSidePx)
 
 	// Pass 0: ultra-fast, zero-output-token Gemini Decision 2 triage & boundary planning.
-	triage, triageErr := g.TriageImage(ctx, workBytes, workMime, apiKey)
+	triage, triageErr := g.TriageImage(ctx, passBytes, passMime, apiKey)
 	if triageErr != nil {
+		if isNonRetryableVisionAuthErr(triageErr) {
+			return nil, triageErr
+		}
 		triage = nil
 	}
 
@@ -458,7 +529,7 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if !skipPass1 || len(bands) == 0 {
-		detectedBands, layoutErr := g.detectShelfBands(ctx, workBytes, workMime, apiKey, readerModel)
+		detectedBands, layoutErr := g.detectShelfBands(ctx, passBytes, passMime, apiKey, readerModel)
 		if layoutErr != nil || len(detectedBands) == 0 {
 			books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
 			if err != nil {
@@ -944,9 +1015,12 @@ func bilinearScale(src *image.RGBA, dstW, dstH int) *image.RGBA {
 	return dst
 }
 
-// decodeAndOrientImage decodes JPEG, PNG, GIF, or WebP bytes and applies JPEG EXIF auto-orientation
-// when an Orientation tag (2..8) is present.
+// decodeAndOrientImage checks header dimensions before decoding JPEG, PNG, GIF, or WebP bytes
+// and applies JPEG EXIF auto-orientation when an Orientation tag (2..8) is present.
 func decodeAndOrientImage(data []byte) (img image.Image, format string, oriented bool, err error) {
+	if _, _, bErr := ValidateImageBounds(data, MaxVisionImageDim, MaxVisionImagePixels); bErr != nil {
+		return nil, "", false, bErr
+	}
 	img, format, err = image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", false, err
@@ -1071,43 +1145,103 @@ func applyEXIFOrientation(src image.Image, orient int) image.Image {
 		return src
 	}
 
-	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
-
 	dstW, dstH := w, h
 	if orient >= 5 {
 		dstW, dstH = h, w
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	srcPix := rgba.Pix
 	dstPix := dst.Pix
-	srcStride := rgba.Stride
 	dstStride := dst.Stride
 
-	for sy := 0; sy < h; sy++ {
-		sRow := sy * srcStride
-		for sx := 0; sx < w; sx++ {
-			var dx, dy int
-			switch orient {
-			case 2: // Flip horizontal
-				dx, dy = w-1-sx, sy
-			case 3: // Rotate 180
-				dx, dy = w-1-sx, h-1-sy
-			case 4: // Flip vertical
-				dx, dy = sx, h-1-sy
-			case 5: // Transpose
-				dx, dy = sy, sx
-			case 6: // Rotate 90 CW
-				dx, dy = h-1-sy, sx
-			case 7: // Transverse
-				dx, dy = h-1-sy, w-1-sx
-			case 8: // Rotate 270 CW (90 CCW)
-				dx, dy = sy, w-1-sx
+	// Map destination coords directly from src without allocating an intermediate full-frame RGBA copy.
+	switch s := src.(type) {
+	case *image.RGBA:
+		srcPix := s.Pix
+		srcStride := s.Stride
+		for sy := 0; sy < h; sy++ {
+			sRow := (b.Min.Y-s.Rect.Min.Y+sy)*srcStride + (b.Min.X-s.Rect.Min.X)*4
+			for sx := 0; sx < w; sx++ {
+				dx, dy := orientedCoords(sx, sy, w, h, orient)
+				si := sRow + sx*4
+				di := dy*dstStride + dx*4
+				copy(dstPix[di:di+4], srcPix[si:si+4])
 			}
-			si := sRow + sx*4
-			di := dy*dstStride + dx*4
-			copy(dstPix[di:di+4], srcPix[si:si+4])
+		}
+	case *image.YCbCr:
+		for sy := 0; sy < h; sy++ {
+			py := b.Min.Y + sy
+			for sx := 0; sx < w; sx++ {
+				px := b.Min.X + sx
+				yOff := s.YOffset(px, py)
+				cOff := s.COffset(px, py)
+				r, g, bl := ycbcrToRGB(s.Y[yOff], s.Cb[cOff], s.Cr[cOff])
+				dx, dy := orientedCoords(sx, sy, w, h, orient)
+				di := dy*dstStride + dx*4
+				dstPix[di] = r
+				dstPix[di+1] = g
+				dstPix[di+2] = bl
+				dstPix[di+3] = 255
+			}
+		}
+	default:
+		for sy := 0; sy < h; sy++ {
+			py := b.Min.Y + sy
+			for sx := 0; sx < w; sx++ {
+				r, g, bl, a := src.At(b.Min.X+sx, py).RGBA()
+				dx, dy := orientedCoords(sx, sy, w, h, orient)
+				di := dy*dstStride + dx*4
+				dstPix[di] = uint8(r >> 8)
+				dstPix[di+1] = uint8(g >> 8)
+				dstPix[di+2] = uint8(bl >> 8)
+				dstPix[di+3] = uint8(a >> 8)
+			}
 		}
 	}
 	return dst
+}
+
+func orientedCoords(sx, sy, w, h, orient int) (int, int) {
+	switch orient {
+	case 2: // Flip horizontal
+		return w - 1 - sx, sy
+	case 3: // Rotate 180
+		return w - 1 - sx, h - 1 - sy
+	case 4: // Flip vertical
+		return sx, h - 1 - sy
+	case 5: // Transpose
+		return sy, sx
+	case 6: // Rotate 90 CW
+		return h - 1 - sy, sx
+	case 7: // Transverse
+		return h - 1 - sy, w - 1 - sx
+	case 8: // Rotate 270 CW (90 CCW)
+		return sy, w - 1 - sx
+	default:
+		return sx, sy
+	}
+}
+
+func ycbcrToRGB(y, cb, cr uint8) (uint8, uint8, uint8) {
+	yy := int32(y) * 0x10101
+	cb1 := int32(cb) - 128
+	cr1 := int32(cr) - 128
+	r := (yy + 91881*cr1) >> 16
+	g := (yy - 22554*cb1 - 46802*cr1) >> 16
+	b := (yy + 116130*cb1) >> 16
+	if r < 0 {
+		r = 0
+	} else if r > 255 {
+		r = 255
+	}
+	if g < 0 {
+		g = 0
+	} else if g > 255 {
+		g = 255
+	}
+	if b < 0 {
+		b = 0
+	} else if b > 255 {
+		b = 255
+	}
+	return uint8(r), uint8(g), uint8(b)
 }

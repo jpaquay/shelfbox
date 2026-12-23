@@ -1,5 +1,5 @@
 import { api, coverImgUrl, esc, toast, openItemDetail, isAbortError, withSubmitLock } from '../app.js';
-import { getLocale, t, tItemType, tReadingStatus } from '../i18n.js';
+import { getLocale, t, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
 const MAX_VOLUME_PILLS = 80;
 
@@ -73,30 +73,70 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   const totalMissingVols = allSeries.reduce((acc, s) => acc + (s.missing_volumes || []).length, 0);
 
   const qLower = seriesUiState.q.trim().toLowerCase();
-  let filtered = allSeries.filter((sr) => {
-    if (seriesUiState.filter === 'gaps' && (sr.missing_volumes || []).length === 0) return false;
-    if (seriesUiState.filter === 'complete' && (sr.missing_volumes || []).length > 0) return false;
-    if (qLower) {
-      const hay = `${sr.name} ${sr.publisher || ''}`.toLowerCase();
-      if (!hay.includes(qLower)) return false;
-    }
-    return true;
-  });
-
-  filtered.sort((a, b) => {
+  const computeFiltered = () => {
+    const list = allSeries.filter((sr) => {
+      if (seriesUiState.filter === 'gaps' && (sr.missing_volumes || []).length === 0) return false;
+      if (seriesUiState.filter === 'complete' && (sr.missing_volumes || []).length > 0) return false;
+      if (qLower || seriesUiState.q.trim()) {
+        const ql = seriesUiState.q.trim().toLowerCase();
+        const hay = `${sr.name} ${sr.publisher || ''}`.toLowerCase();
+        if (!hay.includes(ql)) return false;
+      }
+      return true;
+    });
     const loc = getLocale();
-    if (seriesUiState.sort === 'owned_desc') {
-      if (b.owned_count !== a.owned_count) return b.owned_count - a.owned_count;
+    list.sort((a, b) => {
+      if (seriesUiState.sort === 'owned_desc') {
+        if (b.owned_count !== a.owned_count) return b.owned_count - a.owned_count;
+        return a.name.localeCompare(b.name, loc);
+      }
+      if (seriesUiState.sort === 'missing_desc') {
+        const am = (a.missing_volumes || []).length;
+        const bm = (b.missing_volumes || []).length;
+        if (bm !== am) return bm - am;
+        return a.name.localeCompare(b.name, loc);
+      }
       return a.name.localeCompare(b.name, loc);
-    }
-    if (seriesUiState.sort === 'missing_desc') {
-      const am = (a.missing_volumes || []).length;
-      const bm = (b.missing_volumes || []).length;
-      if (bm !== am) return bm - am;
-      return a.name.localeCompare(b.name, loc);
-    }
-    return a.name.localeCompare(b.name, loc);
-  });
+    });
+    return list;
+  };
+
+  const renderGridHTML = (filtered) => (
+    filtered.length === 0
+      ? `<div class="panel empty-state"><p>${esc(t('series.empty'))}</p></div>`
+      : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:0.9rem;">
+          ${filtered.map((sr) => renderSeriesCard(sr)).join('')}
+        </div>`
+  );
+
+  const wireGridEvents = (scopeEl) => {
+    scopeEl.querySelectorAll('[data-open-series]').forEach((el) => {
+      el.addEventListener('click', () => {
+        window.location.hash = '#/series/' + el.dataset.openSeries;
+      });
+    });
+
+    scopeEl.querySelectorAll('[data-wishlist-vol]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.seriesId;
+        const vol = Number(btn.dataset.wishlistVol);
+        btn.disabled = true;
+        try {
+          await api(`/api/series/${encodeURIComponent(sid)}/wishlist-missing`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ volume: vol }),
+          });
+          toast(t('series.addedWishlistToast', { vol }));
+          renderSeries(container, selectedSeriesId, { signal: parentSignal });
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+  };
 
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.85rem;flex-wrap:wrap;gap:0.5rem;">
@@ -112,36 +152,76 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
 
     <div class="toolbar">
       <div class="search-box">
-        <input type="search" id="series-search" placeholder="${esc(t('series.searchPlaceholder'))}" value="${esc(seriesUiState.q)}">
+        <input type="search" id="series-search" aria-label="${esc(t('series.searchAria'))}" placeholder="${esc(t('series.searchPlaceholder'))}" value="${esc(seriesUiState.q)}">
+        <button type="button" class="search-clear-btn" id="btn-series-search-clear" aria-label="${esc(t('series.clearSearchAria'))}" ${seriesUiState.q ? '' : 'hidden'}>×</button>
       </div>
       <div class="pill-bar">
         <button type="button" class="pill ${seriesUiState.filter === 'all' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'all' ? 'true' : 'false'}" data-sfilter="all">${esc(t('series.filterAll', { count: allSeries.length }))}</button>
         <button type="button" class="pill ${seriesUiState.filter === 'gaps' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'gaps' ? 'true' : 'false'}" data-sfilter="gaps">${esc(t('series.filterGaps', { count: withGapsCount }))}</button>
         <button type="button" class="pill ${seriesUiState.filter === 'complete' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'complete' ? 'true' : 'false'}" data-sfilter="complete">${esc(t('series.filterComplete', { count: completeCount }))}</button>
       </div>
-      <select id="series-sort" style="width:auto;">
+      <select id="series-sort" style="width:auto;" aria-label="${esc(t('series.sortAria'))}">
         <option value="owned_desc" ${seriesUiState.sort === 'owned_desc' ? 'selected' : ''}>${esc(t('series.sortOwned'))}</option>
         <option value="missing_desc" ${seriesUiState.sort === 'missing_desc' ? 'selected' : ''}>${esc(t('series.sortMissing'))}</option>
         <option value="name_asc" ${seriesUiState.sort === 'name_asc' ? 'selected' : ''}>${esc(t('series.sortName'))}</option>
       </select>
     </div>
 
-    ${filtered.length === 0
-      ? `<div class="panel empty-state"><p>${esc(t('series.empty'))}</p></div>`
-      : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:0.9rem;">
-          ${filtered.map((sr) => renderSeriesCard(sr)).join('')}
-        </div>`
-    }
+    <div id="series-results" aria-live="polite">
+      ${renderGridHTML(computeFiltered())}
+    </div>
   `;
 
+  const resultsEl = document.getElementById('series-results');
+  const updateGridOnly = () => {
+    if (!resultsEl) return;
+    resultsEl.innerHTML = renderGridHTML(computeFiltered());
+    wireGridEvents(resultsEl);
+  };
+  if (resultsEl) wireGridEvents(resultsEl);
+
   const sInput = document.getElementById('series-search');
-  sInput?.addEventListener('input', () => {
+  const sClear = document.getElementById('btn-series-search-clear');
+  let isComposing = false;
+  sInput?.addEventListener('compositionstart', () => { isComposing = true; });
+  sInput?.addEventListener('compositionend', () => {
+    isComposing = false;
+    if (sClear) sClear.hidden = !sInput.value;
     clearTimeout(seriesDebounceTimer);
     seriesDebounceTimer = setTimeout(() => {
       seriesUiState.q = sInput.value;
-      renderSeries(container, selectedSeriesId, { signal: parentSignal, fromSearch: true });
-    }, 180);
+      updateGridOnly();
+    }, 150);
   });
+  sInput?.addEventListener('input', () => {
+    if (sClear) sClear.hidden = !sInput.value;
+    if (isComposing) return;
+    clearTimeout(seriesDebounceTimer);
+    seriesDebounceTimer = setTimeout(() => {
+      seriesUiState.q = sInput.value;
+      updateGridOnly();
+    }, 150);
+  });
+  sInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sInput.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearTimeout(seriesDebounceTimer);
+      sInput.value = '';
+      if (sClear) sClear.hidden = true;
+      seriesUiState.q = '';
+      updateGridOnly();
+    }
+  });
+  sClear?.addEventListener('click', () => {
+    clearTimeout(seriesDebounceTimer);
+    sInput.value = '';
+    sClear.hidden = true;
+    sInput.focus();
+    seriesUiState.q = '';
+    updateGridOnly();
+  });
+
   if (preserveSearchFocus && sInput) {
     sInput.focus();
     const posStart = savedSelStart !== null ? Math.min(savedSelStart, sInput.value.length) : sInput.value.length;
@@ -152,41 +232,23 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   container.querySelectorAll('[data-sfilter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       seriesUiState.filter = btn.dataset.sfilter;
-      renderSeries(container, selectedSeriesId, { signal: parentSignal });
+      container.querySelectorAll('[data-sfilter]').forEach((b) => {
+        const active = b.dataset.sfilter === seriesUiState.filter;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      updateGridOnly();
     });
   });
 
   document.getElementById('series-sort')?.addEventListener('change', (e) => {
     seriesUiState.sort = e.target.value;
-    renderSeries(container, selectedSeriesId, { signal: parentSignal });
+    updateGridOnly();
   });
 
-  container.querySelectorAll('[data-open-series]').forEach((el) => {
-    el.addEventListener('click', () => {
-      window.location.hash = '#/series/' + el.dataset.openSeries;
-    });
-  });
-
-  container.querySelectorAll('[data-wishlist-vol]').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const sid = btn.dataset.seriesId;
-      const vol = Number(btn.dataset.wishlistVol);
-      btn.disabled = true;
-      try {
-        await api(`/api/series/${encodeURIComponent(sid)}/wishlist-missing`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ volume: vol }),
-        });
-        toast(t('series.addedWishlistToast', { vol }));
-        renderSeries(container, selectedSeriesId, { signal: parentSignal });
-      } catch (err) {
-        toast(err.message, true);
-        btn.disabled = false;
-      }
-    });
-  });
+  if (detail) {
+    wireGridEvents(container);
+  }
 
   const editForm = document.getElementById('series-edit-form');
   if (editForm && detail) {
@@ -217,12 +279,11 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   }
 
   container.querySelectorAll('[data-item-id]').forEach((el) => {
-    el.addEventListener('click', () => openItemDetail(el.dataset.itemId));
-    el.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        openItemDetail(el.dataset.itemId);
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('button[data-item-id]') && el !== e.target.closest('button[data-item-id]')) {
+        return;
       }
+      openItemDetail(el.dataset.itemId);
     });
   });
 }
@@ -236,8 +297,8 @@ function renderSeriesCard(sr) {
       <div style="display:flex;gap:0.8rem;align-items:flex-start;">
         <div style="width:56px;height:82px;border-radius:6px;overflow:hidden;background:var(--surface-alt);flex-shrink:0;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;">
           ${sr.cover_url
-            ? `<img src="${esc(coverImgUrl(sr))}" alt="${esc(sr.name)}" style="width:100%;height:100%;object-fit:cover;">`
-            : `<span class="muted" style="font-size:0.7rem;">BD</span>`
+            ? `<img src="${esc(coverImgUrl(sr))}" alt="${esc(sr.name)}" width="56" height="82" loading="lazy" decoding="async" style="width:100%;height:100%;object-fit:cover;">`
+            : `<span class="muted" style="font-size:0.7rem;">${esc(tItemTypeShort(sr.item_type))}</span>`
           }
         </div>
         <div style="flex:1;min-width:0;">
@@ -321,16 +382,16 @@ function renderSeriesDetail(sr) {
 
       <div class="items-grid" style="margin-top:1rem;">
         ${(sr.items || []).map((it) => `
-          <article class="book-card" data-item-id="${esc(it.id)}" role="button" tabindex="0" aria-label="${esc(it.title)}">
+          <article class="book-card" data-item-id="${esc(it.id)}">
             <div class="cover-frame">
               ${it.cover_url
-                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}">`
+                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" loading="lazy" decoding="async">`
                 : `<div class="cover-placeholder"><strong>${esc(it.title)}</strong></div>`
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
             </div>
             <div class="book-card-body">
-              <div class="book-card-title">${esc(it.title)}</div>
+              <button type="button" class="book-card-btn" data-item-id="${esc(it.id)}">${esc(it.title)}</button>
               <div class="book-card-footer">
                 <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
               </div>

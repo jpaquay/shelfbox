@@ -1,20 +1,52 @@
-import { api, coverImgUrl, esc, safeHttpUrl, state, toast, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
-import { t, tItemType, tReadingStatus } from '../i18n.js';
+import { api, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
+import { t, tHtml, tItemType, tReadingStatus } from '../i18n.js';
 
 export async function openItemModal(itemId, onChanged) {
   const modal = document.getElementById('item-modal');
   const body = document.getElementById('item-modal-body');
+  const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const openerItemId = itemId;
 
   const item = await api('/api/items/' + encodeURIComponent(itemId));
+  let modalKeyHandler = null;
+
+  const restoreOpenerFocus = () => {
+    if (modalKeyHandler) {
+      document.removeEventListener('keydown', modalKeyHandler);
+      modalKeyHandler = null;
+    }
+    if (openerEl && openerEl.isConnected) {
+      openerEl.focus();
+      return;
+    }
+    const fallbackCard = document.querySelector(`[data-item-id="${CSS.escape(openerItemId)}"]`);
+    if (fallbackCard instanceof HTMLElement) {
+      fallbackCard.focus();
+    }
+  };
+
+  if (!modal.dataset.backdropBound) {
+    modal.dataset.backdropBound = '1';
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) modal.close();
+    });
+  }
+  modal.addEventListener('close', restoreOpenerFocus, { once: true });
+
   renderItemDetail(item);
   modal.showModal();
 
-  function renderItemDetail(it) {
+  function renderItemDetail(it, focusTargetId = 'btn-close-item-modal') {
+    if (modalKeyHandler) {
+      document.removeEventListener('keydown', modalKeyHandler);
+      modalKeyHandler = null;
+    }
     const labelSet = new Set((it.labels || []).map((l) => l.id));
     const list = state.lastItems || [];
     const curIdx = list.findIndex((x) => x.id === it.id);
     const prevId = curIdx > 0 ? list[curIdx - 1].id : '';
     const nextId = curIdx >= 0 && curIdx + 1 < list.length ? list[curIdx + 1].id : '';
+    const coverSrc = coverImgUrl(it);
 
     body.innerHTML = `
       <div class="modal-header">
@@ -30,8 +62,8 @@ export async function openItemModal(itemId, onChanged) {
       <div class="modal-content">
         <div class="detail-layout">
           <div>
-            ${it.cover_url
-              ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" class="detail-cover">`
+            ${coverSrc
+              ? `<img src="${esc(coverSrc)}" alt="${esc(it.title)}" class="detail-cover" decoding="async">`
               : `<div class="detail-cover cover-placeholder" style="display:flex;align-items:center;justify-content:center;"><strong>${esc(it.title)}</strong></div>`
             }
             <div style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.65rem;">
@@ -74,14 +106,14 @@ export async function openItemModal(itemId, onChanged) {
 
             <div style="padding:0.65rem;background:var(--surface-alt);border-radius:8px;margin-bottom:0.9rem;">
               ${it.loaned_to ? `
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-                  <span>${t('item.loanedToHtml', { name: esc(it.loaned_to) })}${it.loan_due_at ? esc(t('item.loanDue', { date: it.loan_due_at })) : ''}</span>
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
+                  <span>${tHtml('item.loanedToHtml', { name: it.loaned_to })}${it.loan_due_at ? esc(t('item.loanDue', { date: it.loan_due_at })) : ''}</span>
                   <button type="button" class="btn btn-sm btn-primary" id="btn-return-item">${esc(t('item.markReturned'))}</button>
                 </div>
               ` : `
                 <form id="loan-form" style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
-                  <input type="text" name="loaned_to" placeholder="${esc(t('item.loanPlaceholder'))}" style="flex:1 1 150px;" required>
-                  <input type="date" name="loan_due_at" style="width:auto;">
+                  <input type="text" name="loaned_to" aria-label="${esc(t('item.loanPlaceholder'))}" placeholder="${esc(t('item.loanPlaceholder'))}" style="flex:1 1 150px;" required>
+                  <input type="date" name="loan_due_at" aria-label="${esc(t('item.loanDueAria'))}" style="width:auto;">
                   <button type="submit" class="btn btn-sm">${esc(t('item.loanOut'))}</button>
                 </form>
               `}
@@ -141,7 +173,7 @@ export async function openItemModal(itemId, onChanged) {
                     ${state.labels.map((lb) => `
                       <label style="display:inline-flex;align-items:center;gap:0.3rem;padding:0.2rem 0.5rem;border:1px solid var(--border);border-radius:999px;font-size:0.8rem;cursor:pointer;">
                         <input type="checkbox" name="label_ids" value="${esc(lb.id)}" ${labelSet.has(lb.id) ? 'checked' : ''}>
-                        <span class="label-dot" style="background:${esc(lb.color)};margin:0;"></span>${esc(lb.name)}
+                        <span class="label-dot" style="background:${esc(safeColor(lb.color))};margin:0;"></span>${esc(lb.name)}
                       </label>
                     `).join('')}
                   </div>
@@ -153,7 +185,7 @@ export async function openItemModal(itemId, onChanged) {
               <label class="field full">${esc(t('item.fieldPersonalNotes'))}
                 <textarea name="notes">${esc(it.notes)}</textarea>
               </label>
-              <div class="full" style="display:flex;justify-content:space-between;align-items:center;margin-top:0.35rem;">
+              <div class="full" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-top:0.35rem;">
                 <button type="button" class="btn btn-danger" id="btn-delete-item">${esc(t('item.deleteItem'))}</button>
                 <button type="submit" class="btn btn-primary">${esc(t('item.saveChanges'))}</button>
               </div>
@@ -163,20 +195,55 @@ export async function openItemModal(itemId, onChanged) {
       </div>
     `;
 
+    const detailImg = body.querySelector('img.detail-cover');
+    detailImg?.addEventListener('error', () => {
+      const ph = document.createElement('div');
+      ph.className = 'detail-cover cover-placeholder';
+      ph.style.cssText = 'display:flex;align-items:center;justify-content:center;';
+      const strong = document.createElement('strong');
+      strong.textContent = it.title || '';
+      ph.appendChild(strong);
+      detailImg.replaceWith(ph);
+    }, { once: true });
+
     document.getElementById('btn-close-item-modal').addEventListener('click', () => modal.close());
 
     document.getElementById('link-item-series')?.addEventListener('click', () => modal.close());
 
-    document.getElementById('btn-prev-item')?.addEventListener('click', async () => {
+    const stepPrev = async () => {
       if (!prevId) return;
       const prev = await api('/api/items/' + encodeURIComponent(prevId));
-      renderItemDetail(prev);
-    });
-    document.getElementById('btn-next-item')?.addEventListener('click', async () => {
+      renderItemDetail(prev, 'btn-prev-item');
+    };
+    const stepNext = async () => {
       if (!nextId) return;
       const nxt = await api('/api/items/' + encodeURIComponent(nextId));
-      renderItemDetail(nxt);
-    });
+      renderItemDetail(nxt, 'btn-next-item');
+    };
+    document.getElementById('btn-prev-item')?.addEventListener('click', stepPrev);
+    document.getElementById('btn-next-item')?.addEventListener('click', stepNext);
+
+    modalKeyHandler = (e) => {
+      if (!modal.open || document.querySelector('#confirm-modal[open]')) return;
+      const tag = (e.target && e.target.tagName) || '';
+      const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(e.target?.isContentEditable);
+      if (inField) return;
+      if (e.key === 'ArrowLeft' && prevId) {
+        e.preventDefault();
+        stepPrev();
+      } else if (e.key === 'ArrowRight' && nextId) {
+        e.preventDefault();
+        stepNext();
+      }
+    };
+    document.addEventListener('keydown', modalKeyHandler);
+
+    const focusBtn = document.getElementById(focusTargetId);
+    if (focusBtn && !focusBtn.disabled) {
+      focusBtn.focus();
+    } else {
+      document.getElementById('btn-close-item-modal')?.focus();
+    }
 
     body.querySelectorAll('[data-star]').forEach((btn) => {
       btn.addEventListener('click', () => withSubmitLock(btn, async () => {
@@ -248,21 +315,25 @@ export async function openItemModal(itemId, onChanged) {
           <div class="cover-picker-grid">
             ${withCovers.map((m, idx) => `
               <button type="button" class="cover-pick-opt" data-pick-idx="${idx}" title="${esc(m.title)} (${esc(m.source)})">
-                <img src="${esc(safeHttpUrl(m.cover_url))}" alt="${esc(m.title)}">
+                <img src="${esc(safeHttpUrl(m.cover_url))}" alt="${esc(m.title)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">
                 <span class="badge">${esc(m.source)}</span>
               </button>
             `).join('')}
           </div>
         `;
+        box.querySelectorAll('img').forEach((img) => {
+          img.addEventListener('error', () => { img.hidden = true; }, { once: true });
+        });
         box.querySelectorAll('[data-pick-idx]').forEach((pickBtn) => {
           pickBtn.addEventListener('click', async () => {
             const chosen = withCovers[Number(pickBtn.dataset.pickIdx)];
+            const safeChosenCover = safeHttpUrl(chosen.cover_url);
             pickBtn.disabled = true;
             try {
               const updated = await api(`/api/items/${encodeURIComponent(it.id)}/enrich`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ cover_source_url: chosen.cover_url }),
+                body: JSON.stringify({ cover_source_url: safeChosenCover }),
               });
               toast(t('item.appliedCoverToast', { source: chosen.source }));
               renderItemDetail(updated);
@@ -438,6 +509,14 @@ export async function openItemModal(itemId, onChanged) {
 export function openAddItemModal(defaults = {}, onCreated) {
   const modal = document.getElementById('add-modal');
   const body = document.getElementById('add-modal-body');
+  const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  if (!modal.dataset.backdropBound) {
+    modal.dataset.backdropBound = '1';
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) modal.close();
+    });
+  }
 
   const supportsBarcode = typeof window !== 'undefined' && 'BarcodeDetector' in window && navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
 
@@ -604,6 +683,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
   modal.addEventListener('close', () => {
     stopBarcodeScanner();
     clearPendingCover();
+    if (openerEl && openerEl.isConnected) openerEl.focus();
   }, { once: true });
   document.getElementById('btn-close-add-modal').addEventListener('click', () => {
     stopBarcodeScanner();
@@ -668,7 +748,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
       const safeCover = safeHttpUrl(m.cover_url);
       return `
       <button type="button" class="match-card" data-qm-idx="${idx}">
-        ${safeCover ? `<img src="${esc(safeCover)}" alt="">` : ''}
+        ${safeCover ? `<img src="${esc(safeCover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
         <div class="match-card-info">
           <strong>${esc(m.title)}</strong>
           <small>${esc(m.authors || '')} ${m.publisher ? '· ' + esc(m.publisher) : ''} · <span class="badge">${esc(m.source)}</span></small>
@@ -676,6 +756,9 @@ export function openAddItemModal(defaults = {}, onCreated) {
       </button>
     `;
     }).join('');
+    box.querySelectorAll('img').forEach((img) => {
+      img.addEventListener('error', () => { img.hidden = true; }, { once: true });
+    });
     box.querySelectorAll('.match-card').forEach((btn) => {
       btn.addEventListener('click', () => {
         const m = matches[Number(btn.dataset.qmIdx)];
@@ -687,7 +770,8 @@ export function openAddItemModal(defaults = {}, onCreated) {
         else if (m.isbn10) f.isbn13.value = m.isbn10;
         if (m.language) f.language.value = m.language;
         if (m.summary) f.summary.value = m.summary;
-        if (m.cover_url) f.cover_source_url.value = m.cover_url;
+        const safeMatchCover = safeHttpUrl(m.cover_url);
+        if (safeMatchCover) f.cover_source_url.value = safeMatchCover;
         if (m.published_year) f.published_year.value = String(m.published_year);
         toast(t('item.populatedFromToast', { source: m.source }));
       });

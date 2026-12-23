@@ -18,14 +18,15 @@ import (
 	"strings"
 
 	"github.com/jpaquay/shelfbox/internal/blob"
+	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 )
 
 const (
 	maxCoverWidth  = 480
 	maxCoverHeight = 720
-	maxCoverDim    = 10000
-	maxCoverPixels = 40_000_000
+	maxCoverDim    = 4096
+	maxCoverPixels = 16_000_000
 )
 
 // ifNoneMatchMatches implements RFC 9110 §13.1.2 weak comparison for If-None-Match.
@@ -335,11 +336,28 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Base(strings.TrimPrefix(item.CoverPath, "shared:"))
 		hash := strings.TrimSuffix(name, filepath.Ext(name))
 		etag := fmt.Sprintf("\"%s\"", hash)
-		cacheControl := "public, max-age=31536000, immutable"
+		cacheControl := "private, no-cache"
+		if v := strings.TrimSpace(r.URL.Query().Get("v")); v != "" && (v == hash || (len(v) >= 8 && strings.HasPrefix(hash, v))) {
+			cacheControl = "private, max-age=31536000, immutable"
+		}
 		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 			w.Header().Set("ETag", etag)
 			w.Header().Set("Cache-Control", cacheControl)
 			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if ss, ok := s.Blobs.(blob.StreamStore); ok {
+			rc, meta, err := ss.OpenReader(r.Context(), blob.KindSharedCovers, name)
+			if err != nil {
+				writeError(w, http.StatusNotFound, "cover file missing")
+				return
+			}
+			defer rc.Close()
+			w.Header().Set("Content-Type", meta.ContentType)
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", cacheControl)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.Copy(w, rc)
 			return
 		}
 		data, ct, err := s.Blobs.Get(r.Context(), blob.KindSharedCovers, name)
@@ -354,7 +372,44 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 		return
 	}
-	data, ct, err := s.Blobs.Get(r.Context(), blob.KindCovers, filepath.Base(item.CoverPath))
+	filename := filepath.Base(item.CoverPath)
+	cacheControl := "private, no-cache"
+	if ss, ok := s.Blobs.(blob.StreamStore); ok {
+		meta, err := ss.Stat(r.Context(), blob.KindCovers, filename)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "cover file missing")
+			return
+		}
+		var etag string
+		if meta.ETag != "" {
+			etag = fmt.Sprintf("\"%s\"", meta.ETag)
+			if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+				w.Header().Set("ETag", etag)
+				w.Header().Set("Cache-Control", cacheControl)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		rc, rmeta, err := ss.OpenReader(r.Context(), blob.KindCovers, filename)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "cover file missing")
+			return
+		}
+		defer rc.Close()
+		ct := rmeta.ContentType
+		if ct == "" {
+			ct = meta.ContentType
+		}
+		w.Header().Set("Content-Type", ct)
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		w.Header().Set("Cache-Control", cacheControl)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, rc)
+		return
+	}
+	data, ct, err := s.Blobs.Get(r.Context(), blob.KindCovers, filename)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "cover file missing")
 		return
@@ -362,7 +417,6 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 	etag := fmt.Sprintf("\"%s\"", hash)
-	cacheControl := "private, no-cache"
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControl)
@@ -477,7 +531,7 @@ func (s *Server) handleEnrichItem(w http.ResponseWriter, r *http.Request) {
 	if src := strings.TrimSpace(body.CoverSourceURL); src != "" {
 		cp, err := s.Enrich.DownloadAndCacheCover(r.Context(), id, src)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "failed to download selected cover: "+err.Error())
+			writeError(w, http.StatusBadRequest, "failed to download selected cover: "+crypto.RedactSecrets(err.Error()))
 			return
 		}
 		if err := s.Store.SetItemCover(r.Context(), id, cp, src); err != nil {

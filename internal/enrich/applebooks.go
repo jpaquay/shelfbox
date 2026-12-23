@@ -13,10 +13,10 @@ import (
 )
 
 var (
-	htmlTagRe     = regexp.MustCompile(`<[^>]+>`)
-	copySuffixRe  = regexp.MustCompile(`(?i)\s*\((?:copy\s*\d+|partiel|partially obscured)\)\s*$`)
-	tomePrefixRe  = regexp.MustCompile(`(?i)\s*[-–:]\s*(?:tome|livre|acte|vol\.?)\s*\d+(?:\s*[-–:]\s*|\s*$)`)
-	appleArtSzRe  = regexp.MustCompile(`/\d+x\d+bb(\.[a-z]+)$`)
+	htmlTagRe    = regexp.MustCompile(`<[^>]+>`)
+	copySuffixRe = regexp.MustCompile(`(?i)\s*\((?:copy\s*\d+|partiel|partially obscured)\)\s*$`)
+	tomePrefixRe = regexp.MustCompile(`(?i)\s*[-–:]\s*(?:tome|livre|acte|vol\.?)\s*\d+(?:\s*[-–:]\s*|\s*$)`)
+	appleArtSzRe = regexp.MustCompile(`/\d+x\d+bb(\.[a-z]+)$`)
 )
 
 // AppleBooksClient queries the public iTunes / Apple Books Search API for book & BD metadata and artwork.
@@ -28,12 +28,12 @@ type AppleBooksClient struct {
 type appleSearchResponse struct {
 	ResultCount int `json:"resultCount"`
 	Results     []struct {
-		TrackName     string `json:"trackName"`
-		ArtistName    string `json:"artistName"`
-		Description   string `json:"description"`
-		ArtworkURL100 string `json:"artworkUrl100"`
-		ArtworkURL60  string `json:"artworkUrl60"`
-		ReleaseDate   string `json:"releaseDate"`
+		TrackName     string   `json:"trackName"`
+		ArtistName    string   `json:"artistName"`
+		Description   string   `json:"description"`
+		ArtworkURL100 string   `json:"artworkUrl100"`
+		ArtworkURL60  string   `json:"artworkUrl60"`
+		ReleaseDate   string   `json:"releaseDate"`
 		Genres        []string `json:"genres"`
 	} `json:"results"`
 }

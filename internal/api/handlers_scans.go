@@ -1,13 +1,11 @@
 package api
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -71,13 +69,16 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid scan_mode")
 		return
 	}
+	cfg, _, bErr := vision.ValidateImageBounds(imageBytes, vision.MaxVisionImageDim, vision.MaxVisionImagePixels)
+	if bErr != nil {
+		writeCodeError(w, http.StatusBadRequest, "IMAGE_TOO_LARGE", bErr.Error())
+		return
+	}
 	width, _ := strconv.Atoi(r.FormValue("width"))
 	height, _ := strconv.Atoi(r.FormValue("height"))
 	if width <= 0 || height <= 0 {
-		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(imageBytes)); decErr == nil {
-			width = cfg.Width
-			height = cfg.Height
-		}
+		width = cfg.Width
+		height = cfg.Height
 	}
 
 	uid := db.UserIDFromContext(r.Context())
@@ -232,13 +233,50 @@ func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "scan image not found")
 		return
 	}
-	data, ct, err := s.Blobs.Get(r.Context(), blob.KindScans, filepath.Base(sess.ImagePath))
+	filename := filepath.Base(sess.ImagePath)
+	cacheControl := "private, max-age=86400"
+	if ss, ok := s.Blobs.(blob.StreamStore); ok {
+		meta, err := ss.Stat(r.Context(), blob.KindScans, filename)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "scan image missing")
+			return
+		}
+		var etag string
+		if meta.ETag != "" {
+			etag = fmt.Sprintf("\"%s\"", meta.ETag)
+			if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+				w.Header().Set("ETag", etag)
+				w.Header().Set("Cache-Control", cacheControl)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		rc, rmeta, err := ss.OpenReader(r.Context(), blob.KindScans, filename)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "scan image missing")
+			return
+		}
+		defer rc.Close()
+		ct := rmeta.ContentType
+		if ct == "" {
+			ct = meta.ContentType
+		}
+		w.Header().Set("Content-Type", ct)
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		w.Header().Set("Cache-Control", cacheControl)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, rc)
+		return
+	}
+	data, ct, err := s.Blobs.Get(r.Context(), blob.KindScans, filename)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "scan image missing")
 		return
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -489,6 +527,7 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cand.ID, item.ID, in); err != nil {
+			_ = s.Store.DeleteItem(r.Context(), item.ID)
 			continue
 		}
 		if s.Enrich != nil {

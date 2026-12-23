@@ -18,16 +18,19 @@ import (
 //go:embed migrations/001_init.sql
 var migration001 string
 
-// SQLiteStore wraps the SQLite database connection and implements Store.
+// SQLiteStore wraps the SQLite database connection pools and implements Store.
 type SQLiteStore struct {
 	db     *sql.DB
+	readDB *sql.DB
 	dbPath string
 }
 
 // Open initializes the SQLite database, enables WAL & foreign keys, and applies migrations.
 func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create db dir: %w", err)
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
 	}
 
 	sqlDB, err := sql.Open("sqlite", dbPath)
@@ -35,7 +38,7 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	// SQLite handles concurrent readers best with a single writer connection in-process.
+	// Single writer connection prevents SQLITE_BUSY write-lock contention across goroutines.
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
@@ -44,6 +47,8 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA cache_size = -8000;",
 	}
 	for _, p := range pragmas {
 		if _, err := sqlDB.ExecContext(ctx, p); err != nil {
@@ -52,10 +57,24 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		}
 	}
 
-	store := &SQLiteStore{db: sqlDB, dbPath: dbPath}
+	store := &SQLiteStore{db: sqlDB, readDB: sqlDB, dbPath: dbPath}
 	if err := store.migrate(ctx); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
+	}
+
+	// Open a separate bounded read-only pool for concurrent WAL readers on file-backed DBs.
+	if dbPath != ":memory:" && !strings.Contains(dbPath, "mode=memory") && !strings.HasPrefix(dbPath, "file:") {
+		roDSN := dbPath + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
+		if roDB, roErr := sql.Open("sqlite", roDSN); roErr == nil {
+			roDB.SetMaxOpenConns(4)
+			roDB.SetMaxIdleConns(4)
+			if pingErr := roDB.PingContext(ctx); pingErr == nil {
+				store.readDB = roDB
+			} else {
+				_ = roDB.Close()
+			}
+		}
 	}
 
 	return store, nil
@@ -66,14 +85,24 @@ func (s *SQLiteStore) Backend() string {
 	return "sqlite"
 }
 
-// Close closes the underlying database connection.
+// Close closes the underlying database connections.
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	var err1, err2 error
+	if s.readDB != nil && s.readDB != s.db {
+		err1 = s.readDB.Close()
+	}
+	if s.db != nil {
+		err2 = s.db.Close()
+	}
+	if err2 != nil {
+		return err2
+	}
+	return err1
 }
 
 // Ping verifies database connectivity.
 func (s *SQLiteStore) Ping(ctx context.Context) error {
-	return s.db.PingContext(ctx)
+	return s.readDB.PingContext(ctx)
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
@@ -148,10 +177,28 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
 	return err
 }
 
+// StripSettingFromSQLiteFile removes sensitive keys from the settings table of an exported SQLite backup file.
+func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	tmpDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return err
+	}
+	defer tmpDB.Close()
+	for _, k := range keys {
+		if _, err := tmpDB.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetSetting retrieves a setting value by key.
 func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error) {
 	var val string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
+	err := s.readDB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -170,7 +217,7 @@ func (s *SQLiteStore) SetSetting(ctx context.Context, key, value string) error {
 // GetStats returns aggregate collection counters for the dashboard.
 func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 	var st Stats
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT
 			COUNT(*) AS total_items,
 			COALESCE(SUM(CASE WHEN item_type = 'book' AND reading_status != 'wishlist' THEN 1 ELSE 0 END), 0),
@@ -193,9 +240,9 @@ func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans)
+	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount)
+	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount)
+	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans)
 
 	return st, nil
 }

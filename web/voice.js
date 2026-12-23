@@ -735,6 +735,10 @@ export function toggleVoiceDock(forceOpen) {
   trigger?.setAttribute('aria-expanded', dockOpen ? 'true' : 'false');
   if (dockOpen) {
     refreshVoiceStatus();
+    const focusTarget = document.getElementById('voice-text-input') || document.getElementById('voice-mic-btn');
+    setTimeout(() => focusTarget?.focus(), 20);
+  } else if (trigger && document.activeElement && dock.contains(document.activeElement)) {
+    trigger.focus();
   }
 }
 

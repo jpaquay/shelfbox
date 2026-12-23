@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -77,7 +78,11 @@ func main() {
 		}
 		log.Printf("No server AI backend configured (users must connect their own Gemini API key in Settings)")
 	} else {
-		log.Printf("Using server AI backend: %s", serverTarget.Backend)
+		if serverTarget.IsVertex() {
+			log.Printf("Using server AI backend: %s (project=%s location=%s)", serverTarget.Backend, serverTarget.Project, serverTarget.Location)
+		} else {
+			log.Printf("Using server AI backend: %s", serverTarget.Backend)
+		}
 	}
 
 	analyzer := vision.NewGeminiAnalyzer(cfg.GeminiAPIKey, cfg.VisionModel)
@@ -115,6 +120,7 @@ func main() {
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           srv.Handler(),
+		BaseContext:       func(_ net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      240 * time.Second,
@@ -132,5 +138,7 @@ func main() {
 	log.Println("Shutting down ShelfBox...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpServer.Shutdown(shutdownCtx)
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("http server shutdown error: %v", err)
+	}
 }

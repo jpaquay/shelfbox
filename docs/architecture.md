@@ -24,21 +24,21 @@ ShelfBox programs against unified `db.Store` and `blob.Store` interfaces with te
 - **Cloud Firestore + Cloud Storage (`STORAGE_BACKEND=firestore`, `GCS_BUCKET=...`)**:
   - **Firestore Per-User Isolation & Snapshot Cache**: User library data is isolated under `users/{uid}/{items,series,locations,labels,scan_sessions,settings}` with a 60-second write-invalidated in-memory snapshot cache (`fsUserSnapshot`) for low-read single-pass hydration. Direct client Firestore SDK access is unconditionally denied in [`firestore.rules`](../firestore.rules).
   - **Shared Metadata Cache (`catalog_cache/{isbn13}_{lang}`)**: Global server-managed cache preventing redundant Google Books / Open Library / Gemini enrichment calls across users.
-  - **GCS Tenant Isolation, Shared Covers & 30d Scan Lifecycle**: Per-user custom covers live at `users/{uid}/covers/{file}`, content-addressed public covers (resized `<= 480×720` JPEG q82) live at `shared/covers/{sha256}.{ext}` (served with `ETag` + `If-None-Match` → `304` + immutable cache headers), and raw scan uploads live at `scans/{uid}/{file}` with a 30-day GCS lifecycle deletion rule ([`deploy/gcp/gcs-lifecycle.json`](../deploy/gcp/gcs-lifecycle.json)).
+  - **GCS Tenant Isolation, Shared Covers & 30d Scan Lifecycle**: Per-user custom covers live at `users/{uid}/covers/{file}`, content-addressed public covers (resized `<= 480×720` JPEG q82) live at `shared/covers/{sha256}.{ext}` (served on `/api/items/{id}/cover?v=<hash12>` with `ETag` + `If-None-Match` → `304` and `Cache-Control: private, max-age=31536000, immutable` when `?v=` matches, or `private, no-cache` unversioned), and raw scan uploads live at `scans/{uid}/{file}` with a 30-day GCS lifecycle deletion rule ([`deploy/gcp/gcs-lifecycle.json`](../deploy/gcp/gcs-lifecycle.json)).
 
 ## Authentication, BYOK Vault & Gemini Live 1 Voice (`internal/auth/`, `internal/crypto/`, `internal/voice/`)
 
-- **Firebase Auth (`AUTH_MODE=firebase`)**: Verifies Google Sign-In RS256 ID tokens against Google's X.509 certificates, mints `HttpOnly` HMAC-SHA256 `shelfbox_session` cookies, and enforces `Origin`/`Sec-Fetch-Site` CSRF guards.
+- **Firebase Auth (`AUTH_MODE=firebase`)**: Verifies Google Sign-In RS256 ID tokens against Google's X.509 certificates, mints `HttpOnly` HMAC-SHA256 `shelfbox_session` cookies with server-side `session_revoked_after` revocation support, and enforces `Origin`/`Sec-Fetch-Site` CSRF guards.
 - **BYOK Vault & Starter Quotas (`internal/crypto/vault.go`, `internal/api/quota.go`, `internal/vision/keycheck.go`)**:
-  - Encrypts user Google AI Studio keys at rest with AES-256-GCM (`enc:v1:...`) bound to `uid:gemini_api_key` AAD via `KEY_ENCRYPTION_SECRET`.
-  - Probes keys live via `POST /api/settings/test-key` (`gemini-4-hydrogen` vs. `gemini-4-neon`), auto-tunes Free Tier keys to `gemini-4-hydrogen`, never falls back silently to the shared server key (`428 USER_KEY_INVALID`), and bounds shared starter pack consumption per verified account and daily server cap.
+  - Encrypts user Google AI Studio keys at rest with AES-256-GCM (`enc:v1:` / `enc:v2:` / length-prefixed `enc:v3:` with transparent re-encryption) bound to `uid:gemini_api_key` AAD via `KEY_ENCRYPTION_SECRET`.
+  - Probes keys live via `POST /api/settings/test-key` (`gemini-4-hydrogen` vs. `gemini-4-neon`), auto-tunes Free Tier keys to `gemini-4-hydrogen`, never falls back silently to the shared server key (`428 USER_KEY_INVALID`), and bounds shared starter pack consumption per verified account and daily server cap (supporting both Vertex AI ADC via `GEMINI_SERVER_BACKEND=vertex` and shared `GEMINI_API_KEY`).
 - **Gemini Live 1 Voice (`GET /ws/voice`)**: Bidirectional WebSocket bridge (`gemini-live-1`) streaming 16kHz PCM mic audio and 24kHz PCM spoken responses, with real-time `toolCall` execution (`navigate_to`, `search_collection`, `open_item`, `get_library_stats`, `get_series_gaps`, `list_locations`, `set_theme`, `open_quick_add`, `update_reading_status`) that dispatches `UI_ACTION` updates directly to the web UI.
 
 ## REST & WebSocket API Endpoints (`internal/api/server.go`)
 
 | Group | Method & Path | Purpose |
 |---|---|---|
-| Health | `GET /healthz`, `GET /readyz` | Liveness and storage readiness probes |
+| Health | `GET /livez`, `GET /healthz`, `GET /readyz` | Public liveness (`/livez` for Cloud Run external checks, `/healthz` for container probes) and storage readiness (`/readyz`) |
 | Stats & BYOK Settings | `GET /api/stats`, `GET/PUT /api/settings`, `POST /api/settings/test-key`, `DELETE /api/settings/api-key`, `POST /api/enrich/missing` | KPIs, quota/BYOK vault state, live key probe, key deletion, bulk enrichment |
 | Items | `GET/POST /api/items`, `GET/PUT/DELETE /api/items/{id}` | CRUD + FTS5/in-memory search, location subtree, label, type, status, loaned, series filters |
 | Covers & Loans | `GET/POST/DELETE /api/items/{id}/cover`, `POST /api/items/{id}/enrich`, `POST /api/items/{id}/loan`, `POST /api/items/{id}/return` | Shared (`ETag` + `304`) & custom cover serving, SSRF-safe caching, enrich, loans |

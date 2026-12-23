@@ -1,10 +1,16 @@
 package api
 
 import (
+	"encoding/json"
+	"io"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jpaquay/shelfbox/internal/auth"
+	"github.com/jpaquay/shelfbox/internal/db"
 )
 
 func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
@@ -53,16 +59,22 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "firebase authentication is not enabled")
 		return
 	}
+	if s.AuthLimiter != nil && !s.AuthLimiter.Allow("auth:"+clientIPFromRequest(r)) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many authentication attempts. Please try again shortly.")
+		return
+	}
 	var body struct {
 		IDToken string `json:"id_token"`
 	}
-	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.IDToken) == "" {
+	limited := http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := json.NewDecoder(io.LimitReader(limited, 64<<10)).Decode(&body); err != nil || strings.TrimSpace(body.IDToken) == "" {
 		writeError(w, http.StatusBadRequest, "id_token is required")
 		return
 	}
 	user, err := s.Auth.Verifier.Verify(r.Context(), body.IDToken)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid Firebase ID token: "+err.Error())
+		log.Printf("auth session token verification failed: %v", err)
+		writeError(w, http.StatusUnauthorized, "invalid Firebase ID token")
 		return
 	}
 	if err := s.Auth.SetSessionCookie(w, r, *user); err != nil {
@@ -76,6 +88,18 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if s.Cfg.AuthMode == "firebase" && s.Store != nil {
+		user := auth.UserFromContext(r.Context())
+		if user == nil && s.Auth != nil {
+			if u, ok := s.Auth.UserFromRequest(r); ok {
+				user = u
+			}
+		}
+		if user != nil && user.UID != "" {
+			uCtx := db.WithUserID(r.Context(), user.UID)
+			_ = s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(time.Now().UnixNano(), 10))
+		}
+	}
 	if s.Auth != nil {
 		s.Auth.ClearSessionCookie(w, r)
 	}

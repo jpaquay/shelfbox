@@ -12,6 +12,7 @@ spec:
         autoscaling.knative.dev/maxScale: "2"
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/sessionAffinity: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
     spec:
       containerConcurrency: 80
       timeoutSeconds: 3600
@@ -48,14 +49,28 @@ spec:
               value: https://books.example.com
             - name: ALLOWED_ORIGINS
               value: books.example.com
+            - name: GEMINI_SERVER_BACKEND
+              value: vertex
+            - name: VERTEX_PROJECT_ID
+              value: YOUR_VERTEX_PROJECT_ID
+            - name: VERTEX_LOCATION
+              value: global
+            - name: ALLOW_SERVER_GEMINI_KEY
+              value: "true"
             - name: GEMINI_VISION_MODEL
-              value: gemini-4-helium
+              value: gemini-4-neon
             - name: GEMINI_SUMMARY_MODEL
               value: gemini-3.5-flash-lite
             - name: GEMINI_LIVE_MODEL
               value: gemini-live-1
             - name: GEMINI_LIVE_VOICE
               value: Puck
+            - name: ENABLE_GEMINI_SEARCH_GROUNDING
+              value: "false"
+            - name: GEMINI_SUMMARY_THINKING_LEVEL
+              value: minimal
+            - name: GEMINI_SUMMARY_MAX_OUTPUT_TOKENS
+              value: "256"
             - name: STARTER_SCAN_LIMIT
               value: "5"
             - name: STARTER_VOICE_LIMIT
@@ -64,6 +79,12 @@ spec:
               value: "25"
             - name: SERVER_DAILY_VOICE_CAP
               value: "25"
+            - name: SERVER_DAILY_ENRICH_CAP
+              value: "100"
+            - name: SERVER_DAILY_GROUNDING_CAP
+              value: "50"
+            - name: ENRICH_MISSING_BATCH_LIMIT
+              value: "200"
             - name: UNLIMITED_EMAILS
               value: ""
             - name: SESSION_SECRET
@@ -76,16 +97,17 @@ spec:
                 secretKeyRef:
                   name: shelfbox-key-encryption-secret
                   key: latest
-            - name: GEMINI_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: shelfbox-gemini-api-key
-                  key: latest
+            # Optional AI Studio fallback key (not required when GEMINI_SERVER_BACKEND=vertex uses ADC):
+            # - name: GEMINI_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: shelfbox-gemini-api-key
+            #       key: latest
           startupProbe:
             httpGet:
               path: /healthz
               port: 8080
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 8080

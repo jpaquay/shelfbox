@@ -9,7 +9,7 @@ import (
 
 // ListLabels returns all labels with attached item counts.
 func (s *SQLiteStore) ListLabels(ctx context.Context) ([]Label, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT lb.id, lb.name, lb.color, COUNT(il.item_id) AS item_count, lb.created_at
 		FROM labels lb
 		LEFT JOIN item_labels il ON il.label_id = lb.id
@@ -35,7 +35,7 @@ func (s *SQLiteStore) ListLabels(ctx context.Context) ([]Label, error) {
 // GetLabel fetches a label by ID.
 func (s *SQLiteStore) GetLabel(ctx context.Context, id string) (*Label, error) {
 	var lb Label
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT lb.id, lb.name, lb.color, COUNT(il.item_id) AS item_count, lb.created_at
 		FROM labels lb
 		LEFT JOIN item_labels il ON il.label_id = lb.id

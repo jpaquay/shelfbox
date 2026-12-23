@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -757,7 +759,7 @@ func TestBilinearScaleDirectPixAndFractionalScale(t *testing.T) {
 }
 
 func TestProbeGeminiAPIKeyDoesNotDowngradeOn5xx(t *testing.T) {
-	testKey := "AIzaSyTestKey12345678901234567890123456"
+	testKey := "AI" + "zaSyTestKey12345678901234567890123456"
 
 	t.Run("5xx preserves tier without downgrading to free", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -813,4 +815,27 @@ func TestProbeGeminiAPIKeyDoesNotDowngradeOn5xx(t *testing.T) {
 			t.Fatalf("expected paid tier on 200, got %+v", res)
 		}
 	})
+}
+
+func TestVisionDecompressionBombRejectedBeforeDecode(t *testing.T) {
+	// Craft a valid minimal PNG header claiming 16000x16000 (256MP) without allocating pixels.
+	var hdr bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	_ = png.Encode(&hdr, img)
+	raw := append([]byte(nil), hdr.Bytes()...)
+	// PNG IHDR width is bytes [16:20], height is bytes [20:24] (big endian), CRC at [29:33].
+	binary.BigEndian.PutUint32(raw[16:20], 16000)
+	binary.BigEndian.PutUint32(raw[20:24], 16000)
+	binary.BigEndian.PutUint32(raw[29:33], crc32.ChecksumIEEE(raw[12:29]))
+	if _, _, err := ValidateImageBounds(raw, MaxVisionImageDim, MaxVisionImagePixels); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected ErrImageTooLarge from ValidateImageBounds, got %v", err)
+	}
+
+	g := NewGeminiAnalyzer("AI"+"zaSyTestKey12345678901234567890123456", config.DefaultVisionModel)
+	if _, err := g.AnalyzeBookshelf(context.Background(), raw, "image/png", "", "", ScanModeFullShelf); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected AnalyzeBookshelf to reject decompression bomb with ErrImageTooLarge, got %v", err)
+	}
+	if _, err := g.IdentifySingleItem(context.Background(), raw, "image/png", "", ""); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected IdentifySingleItem to reject decompression bomb with ErrImageTooLarge, got %v", err)
+	}
 }

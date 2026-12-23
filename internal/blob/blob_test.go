@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/jpaquay/shelfbox/internal/db"
@@ -85,5 +87,45 @@ func TestGCSObjectKeyScoping(t *testing.T) {
 	}
 	if keyShared != "shared/covers/abc123.jpg" {
 		t.Fatalf("expected shared/covers/abc123.jpg, got %q", keyShared)
+	}
+}
+
+func TestLocalStoreStreamAndConcurrentPut(t *testing.T) {
+	ctx := context.Background()
+	st := NewLocalStore(t.TempDir())
+	defer st.Close()
+
+	payload := bytes.Repeat([]byte("B"), 2048)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := st.Put(ctx, KindCovers, "race.bin", payload, "application/octet-stream"); err != nil {
+				t.Errorf("concurrent Put failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	meta, err := st.Stat(ctx, KindCovers, "race.bin")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if meta.Size != int64(len(payload)) || meta.ETag == "" {
+		t.Fatalf("unexpected meta: %+v", meta)
+	}
+
+	rc, rmeta, err := st.OpenReader(ctx, KindCovers, "race.bin")
+	if err != nil {
+		t.Fatalf("OpenReader: %v", err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, payload) || rmeta.Size != meta.Size {
+		t.Fatalf("streamed payload mismatch: len=%d meta=%+v", len(got), rmeta)
 	}
 }

@@ -1,6 +1,10 @@
 /* ShelfBox Read-Only Offline Service Worker */
-const SHELL_CACHE = 'shelfbox-shell-v1';
-const DATA_CACHE = 'shelfbox-data-v1';
+const SHELL_CACHE = 'shelfbox-shell-v2';
+const DATA_CACHE_PREFIX = 'shelfbox-data-';
+const DATA_CACHE = `${DATA_CACHE_PREFIX}v2`;
+const SHELL_FETCH_TIMEOUT_MS = 2800;
+
+let dataCacheGeneration = 0;
 
 const SHELL_ASSETS = [
   './',
@@ -42,7 +46,7 @@ function isReadOnlyLibraryApi(pathname) {
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then((cache) => cache.addAll(SHELL_ASSETS.map((asset) => new Request(asset, { cache: 'reload' }))))
       .then(() => self.skipWaiting()),
   );
 });
@@ -61,9 +65,25 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'CLEAR_USER_CACHE') {
-    event.waitUntil(caches.delete(DATA_CACHE));
+    dataCacheGeneration += 1;
+    event.waitUntil(
+      caches.keys().then((keys) => Promise.all(
+        keys
+          .filter((k) => k.startsWith(DATA_CACHE_PREFIX))
+          .map((k) => caches.delete(k)),
+      )),
+    );
   }
 });
+
+function fetchWithTimeout(request, timeoutMs) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(request);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(request, { signal: controller.signal }).finally(() => clearTimeout(timer));
+}
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
@@ -79,12 +99,19 @@ self.addEventListener('fetch', (event) => {
   if (pathname.includes('/api/')) {
     if (!isReadOnlyLibraryApi(pathname)) return;
 
+    const reqGen = dataCacheGeneration;
     event.respondWith(
       fetch(request)
         .then((res) => {
-          if (res.ok) {
+          if (res.ok && reqGen === dataCacheGeneration) {
             const copy = res.clone();
-            caches.open(DATA_CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
+            caches.open(DATA_CACHE)
+              .then((cache) => {
+                if (reqGen === dataCacheGeneration) {
+                  return cache.put(request, copy);
+                }
+              })
+              .catch(() => {});
           }
           return res;
         })
@@ -100,9 +127,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static app shell: network-first with shell cache fallback for offline reads.
+  // Static app shell: network-first with bounded timeout and shell cache fallback for offline reads.
   event.respondWith(
-    fetch(request)
+    fetchWithTimeout(request, SHELL_FETCH_TIMEOUT_MS)
       .then((res) => {
         if (res.ok && res.type === 'basic') {
           const copy = res.clone();

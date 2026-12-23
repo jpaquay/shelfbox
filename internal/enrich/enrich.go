@@ -29,13 +29,19 @@ import (
 	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/aiclient"
+	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/db"
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
 
-const userAgent = "ShelfBox/1.0 (+https://github.com/jpaquay/shelfbox)"
+const (
+	userAgent         = "ShelfBox/1.0 (+https://github.com/jpaquay/shelfbox)"
+	maxCoverSrcDim    = 4096
+	maxCoverSrcPixels = 16_000_000
+)
 
 // SearchQuery describes a book or comic to look up across internet sources.
 type SearchQuery struct {
@@ -66,6 +72,7 @@ type MetadataCandidate struct {
 
 type enrichJob struct {
 	UserID string
+	User   *auth.User
 	ItemID string
 }
 
@@ -88,6 +95,10 @@ type Service struct {
 	stopCh      chan struct{}
 	wg          sync.WaitGroup
 	droppedJobs atomic.Int64
+
+	dailyMu    sync.Mutex
+	dailyUsed  int
+	dailyReset time.Time
 }
 
 // NewService constructs an enrichment Service with safe HTTP clients and a background worker channel.
@@ -115,7 +126,16 @@ func NewServiceWithTarget(store db.Store, coversDir string, serverTarget aiclien
 	if mdl == "" {
 		mdl = config.DefaultSummaryModel
 	}
-	apiClient := &http.Client{Timeout: 6 * time.Second}
+	apiTransport := &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+	apiClient := &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: apiTransport,
+	}
 	return &Service{
 		Store:        store,
 		Blobs:        blobStore,
@@ -144,9 +164,33 @@ func (s *Service) DroppedJobs() int64 {
 	return s.droppedJobs.Load()
 }
 
-// Start launches 5 concurrent background enrichment worker goroutines.
+// ReserveDailyBulk reserves up to requested slots within a 24-hour window capped at cap.
+// If cap <= 0, no daily cap is applied.
+func (s *Service) ReserveDailyBulk(cap, requested int) int {
+	if s == nil || cap <= 0 || requested <= 0 {
+		return requested
+	}
+	now := time.Now()
+	s.dailyMu.Lock()
+	defer s.dailyMu.Unlock()
+	if s.dailyReset.IsZero() || now.After(s.dailyReset) {
+		s.dailyUsed = 0
+		s.dailyReset = now.Add(24 * time.Hour)
+	}
+	rem := cap - s.dailyUsed
+	if rem <= 0 {
+		return 0
+	}
+	if requested > rem {
+		requested = rem
+	}
+	s.dailyUsed += requested
+	return requested
+}
+
+// Start launches 3 concurrent background enrichment worker goroutines.
 func (s *Service) Start(ctx context.Context) {
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 3; i++ {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -160,6 +204,9 @@ func (s *Service) Start(ctx context.Context) {
 					jobCtx := ctx
 					if job.UserID != "" {
 						jobCtx = db.WithUserID(jobCtx, job.UserID)
+					}
+					if job.User != nil {
+						jobCtx = auth.WithUser(jobCtx, job.User)
 					}
 					enrichCtx, cancel := context.WithTimeout(jobCtx, 30*time.Second)
 					_ = s.EnrichItem(enrichCtx, job.ItemID)
@@ -176,7 +223,7 @@ func (s *Service) Stop() {
 	s.wg.Wait()
 }
 
-// Enqueue schedules an item ID for asynchronous cover/summary enrichment, preserving tenant context.
+// Enqueue schedules an item ID for asynchronous cover/summary enrichment, preserving tenant and auth context.
 func (s *Service) Enqueue(ctx context.Context, itemID string) {
 	if strings.TrimSpace(itemID) == "" {
 		return
@@ -185,8 +232,9 @@ func (s *Service) Enqueue(ctx context.Context, itemID string) {
 	if uid == "" {
 		uid = db.DefaultUserID
 	}
+	user := auth.UserFromContext(ctx)
 	select {
-	case s.queue <- enrichJob{UserID: uid, ItemID: itemID}:
+	case s.queue <- enrichJob{UserID: uid, User: user, ItemID: itemID}:
 	default:
 		dropped := s.droppedJobs.Add(1)
 		log.Printf("enrich: background queue full (cap=%d), dropped item=%s user=%s (total_dropped=%d)", cap(s.queue), itemID, uid, dropped)
@@ -195,11 +243,17 @@ func (s *Service) Enqueue(ctx context.Context, itemID string) {
 
 // SearchMatches queries Google Books, Open Library, Apple Books, and Wikipedia concurrently and returns ranked candidates.
 func (s *Service) SearchMatches(ctx context.Context, q SearchQuery) []MetadataCandidate {
+	cands, _ := s.searchMatchesWithStatus(ctx, q)
+	return cands
+}
+
+func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([]MetadataCandidate, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
 
 	type result struct {
 		cands []MetadataCandidate
+		err   error
 	}
 	ch := make(chan result, 4)
 
@@ -207,27 +261,27 @@ func (s *Service) SearchMatches(ctx context.Context, q SearchQuery) []MetadataCa
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		c, _ := s.GoogleBooks.Search(ctx, q)
-		ch <- result{cands: c}
+		c, err := s.GoogleBooks.Search(ctx, q)
+		ch <- result{cands: c, err: err}
 	}()
 	go func() {
 		defer wg.Done()
-		c, _ := s.OpenLibrary.Search(ctx, q)
-		ch <- result{cands: c}
+		c, err := s.OpenLibrary.Search(ctx, q)
+		ch <- result{cands: c, err: err}
 	}()
 	go func() {
 		defer wg.Done()
 		if s.AppleBooks != nil {
-			c, _ := s.AppleBooks.Search(ctx, q)
-			ch <- result{cands: c}
+			c, err := s.AppleBooks.Search(ctx, q)
+			ch <- result{cands: c, err: err}
 			return
 		}
 		ch <- result{}
 	}()
 	go func() {
 		defer wg.Done()
-		c, _ := s.Wikipedia.Search(ctx, q)
-		ch <- result{cands: c}
+		c, err := s.Wikipedia.Search(ctx, q)
+		ch <- result{cands: c, err: err}
 	}()
 
 	go func() {
@@ -236,11 +290,15 @@ func (s *Service) SearchMatches(ctx context.Context, q SearchQuery) []MetadataCa
 	}()
 
 	var all []MetadataCandidate
+	hadTransientErr := false
 	for res := range ch {
 		all = append(all, res.cands...)
+		if res.err != nil {
+			hadTransientErr = true
+		}
 	}
 
-	return rankAndDedup(q, all)
+	return rankAndDedup(q, all), hadTransientErr
 }
 
 // EnrichItem fetches metadata, cover image, and summary for a stored item and persists the result.
@@ -311,6 +369,7 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 		}
 	}
 
+	hadTransientErr := false
 	if coverPath == "" || summary == "" {
 		isbn := it.ISBN13
 		if isbn == "" {
@@ -324,7 +383,10 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			Author:       it.Authors,
 			Language:     it.Language,
 		}
-		matches := s.SearchMatches(ctx, q)
+		matches, searchErr := s.searchMatchesWithStatus(ctx, q)
+		if searchErr {
+			hadTransientErr = true
+		}
 		for _, m := range matches {
 			if summary == "" && m.Summary != "" {
 				summary = m.Summary
@@ -364,6 +426,8 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 				target, sumModel := s.ResolveGeminiTarget(ctx)
 				if genSum, genErr := s.GeminiSummary.FetchSummaryForTarget(ctx, q, target, sumModel); genErr == nil && genSum != "" {
 					summary = genSum
+				} else if genErr != nil {
+					hadTransientErr = true
 				}
 			} else {
 				var apiKey, sumModel string
@@ -375,6 +439,8 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 				}
 				if genSum, genErr := s.GeminiSummary.FetchSummary(ctx, q, apiKey, sumModel); genErr == nil && genSum != "" {
 					summary = genSum
+				} else if genErr != nil {
+					hadTransientErr = true
 				}
 			}
 		}
@@ -383,8 +449,13 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 	status := "enriched"
 	errMsg := ""
 	if coverPath == "" && summary == "" {
-		status = "failed"
-		errMsg = "no cover or summary found online"
+		if hadTransientErr {
+			status = "pending"
+			errMsg = "temporary enrichment error; will retry"
+		} else {
+			status = "failed"
+			errMsg = "no cover or summary found online"
+		}
 	} else if isbn13 != "" {
 		// Never store private per-item cover filenames in cross-tenant catalog_cache,
 		// and never overwrite an existing shared:... cover with a private or empty path.
@@ -438,13 +509,17 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 		return "", fmt.Errorf("blocked cover host")
 	}
 
+	client := s.CoverClient
+	if client == nil {
+		client = newSSRFSafeClient(10 * time.Second)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := s.CoverClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -480,6 +555,9 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 		return "", fmt.Errorf("unsupported cover content-type: %s", mimeType)
 	}
 
+	if err := validateCoverSrcBounds(data); err != nil {
+		return "", err
+	}
 	data, ext, mimeType = compressCoverIfLarge(data, ext, mimeType)
 
 	sum := sha256.Sum256(data)
@@ -514,9 +592,23 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 	return filename, nil
 }
 
+func validateCoverSrcBounds(data []byte) error {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("invalid cover image header: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxCoverSrcDim || cfg.Height > maxCoverSrcDim || int64(cfg.Width)*int64(cfg.Height) > maxCoverSrcPixels {
+		return fmt.Errorf("cover image dimensions out of bounds (%dx%d)", cfg.Width, cfg.Height)
+	}
+	return nil
+}
+
 func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, string) {
 	// Skip GIF to preserve animations.
 	if ext == ".gif" {
+		return data, ext, mimeType
+	}
+	if err := validateCoverSrcBounds(data); err != nil {
 		return data, ext, mimeType
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -536,12 +628,14 @@ func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, st
 	nw := max(1, int(float64(w)*scale+0.5))
 	nh := max(1, int(float64(h)*scale+0.5))
 
-	// Composite onto opaque white before downscaling so PNG/WebP transparency never turns black in JPEG.
-	flat := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(flat, flat.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
-	draw.Draw(flat, flat.Bounds(), img, b.Min, draw.Over)
+	// Scale directly into target dimensions first, then composite onto opaque white
+	// so large PNG/WebP covers never allocate a full-resolution RGBA buffer.
+	scaled := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	xdraw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), img, b, xdraw.Src, nil)
 
-	dst := bilinearScaleOpaque(flat, nw, nh)
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.Draw(dst, dst.Bounds(), scaled, image.Point{}, draw.Over)
 
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 82}); err != nil {
@@ -553,72 +647,14 @@ func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, st
 	return out.Bytes(), ".jpg", "image/jpeg"
 }
 
-func bilinearScaleOpaque(src *image.RGBA, dstW, dstH int) *image.RGBA {
-	srcW := src.Bounds().Dx()
-	srcH := src.Bounds().Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
-		return dst
-	}
-
-	xRatio := float64(srcW-1) / float64(max(1, dstW-1))
-	yRatio := float64(srcH-1) / float64(max(1, dstH-1))
-
-	x0Off := make([]int, dstW)
-	x1Off := make([]int, dstW)
-	wxArr := make([]float64, dstW)
-	for x := 0; x < dstW; x++ {
-		fx := float64(x) * xRatio
-		x0 := int(fx)
-		x1 := min(x0+1, srcW-1)
-		x0Off[x] = x0 * 4
-		x1Off[x] = x1 * 4
-		wxArr[x] = fx - float64(x0)
-	}
-
-	srcPix := src.Pix
-	srcStride := src.Stride
-	dstPix := dst.Pix
-	dstStride := dst.Stride
-
-	for y := 0; y < dstH; y++ {
-		fy := float64(y) * yRatio
-		y0 := int(fy)
-		y1 := min(y0+1, srcH-1)
-		wy := fy - float64(y0)
-		wyInv := 1.0 - wy
-
-		row0 := y0 * srcStride
-		row1 := y1 * srcStride
-		dstRow := y * dstStride
-
-		for x := 0; x < dstW; x++ {
-			wx := wxArr[x]
-			wxInv := 1.0 - wx
-
-			w00 := wxInv * wyInv
-			w10 := wx * wyInv
-			w01 := wxInv * wy
-			w11 := wx * wy
-
-			i00 := row0 + x0Off[x]
-			i10 := row0 + x1Off[x]
-			i01 := row1 + x0Off[x]
-			i11 := row1 + x1Off[x]
-
-			di := dstRow + x*4
-			dstPix[di] = uint8(w00*float64(srcPix[i00]) + w10*float64(srcPix[i10]) + w01*float64(srcPix[i01]) + w11*float64(srcPix[i11]) + 0.5)
-			dstPix[di+1] = uint8(w00*float64(srcPix[i00+1]) + w10*float64(srcPix[i10+1]) + w01*float64(srcPix[i01+1]) + w11*float64(srcPix[i11+1]) + 0.5)
-			dstPix[di+2] = uint8(w00*float64(srcPix[i00+2]) + w10*float64(srcPix[i10+2]) + w01*float64(srcPix[i01+2]) + w11*float64(srcPix[i11+2]) + 0.5)
-			dstPix[di+3] = 255
-		}
-	}
-	return dst
-}
-
 func newSSRFSafeClient(timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -633,7 +669,7 @@ func newSSRFSafeClient(timeout time.Duration) *http.Client {
 			}
 			for _, ipAddr := range ips {
 				if isBlockedIP(ipAddr.IP) {
-					return nil, fmt.Errorf("blocked non-public IP %s", ipAddr.IP.String())
+					return nil, errors.New("blocked non-public IP")
 				}
 			}
 			for _, ipAddr := range ips {
@@ -675,13 +711,21 @@ var (
 	_, coverReserved4Net, _  = net.ParseCIDR("240.0.0.0/4")
 	_, coverULA6Net, _       = net.ParseCIDR("fc00::/7")
 	_, coverNAT64Net, _      = net.ParseCIDR("64:ff9b::/96")
+	_, coverIPv4Compat6, _   = net.ParseCIDR("::/96")
+	_, cover6to4Net, _       = net.ParseCIDR("2002::/16")
+	_, coverTeredoNet, _     = net.ParseCIDR("2001::/32")
+	_, coverSiteLocal6, _    = net.ParseCIDR("fec0::/10")
+	_, coverDiscard6, _      = net.ParseCIDR("100::/64")
+	_, coverDoc6Net, _       = net.ParseCIDR("2001:db8::/32")
 )
 
 func isBlockedHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
-		h == "metadata" || h == "metadata.google.internal" {
+		strings.HasSuffix(h, ".localdomain") || strings.HasSuffix(h, ".corp") ||
+		strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".home") ||
+		h == "metadata" || h == "metadata.google.internal" || h == "metadata.goog" {
 		return true
 	}
 	return false
@@ -708,7 +752,13 @@ func isBlockedIP(ip net.IP) bool {
 		coverBenchmark4Net.Contains(ip) ||
 		coverReserved4Net.Contains(ip) ||
 		coverULA6Net.Contains(ip) ||
-		coverNAT64Net.Contains(ip)
+		coverNAT64Net.Contains(ip) ||
+		coverIPv4Compat6.Contains(ip) ||
+		cover6to4Net.Contains(ip) ||
+		coverTeredoNet.Contains(ip) ||
+		coverSiteLocal6.Contains(ip) ||
+		coverDiscard6.Contains(ip) ||
+		coverDoc6Net.Contains(ip)
 }
 
 func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate {

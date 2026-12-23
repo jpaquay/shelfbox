@@ -1,4 +1,4 @@
-import { api, esc, state, toast, refreshRefs, confirmDialog, withSubmitLock } from '../app.js';
+import { api, esc, safeColor, state, toast, refreshRefs, confirmDialog, withSubmitLock } from '../app.js';
 import { t } from '../i18n.js';
 
 let editingLocId = '';
@@ -154,7 +154,7 @@ export async function renderLocations(container, signal) {
                 }
                 return `
                   <tr>
-                    <td><span class="label-dot" style="background:${esc(lb.color)};"></span><strong>${esc(lb.name)}</strong></td>
+                    <td><span class="label-dot" style="background:${esc(safeColor(lb.color))};"></span><strong>${esc(lb.name)}</strong></td>
                     <td>${lb.item_count}</td>
                     <td style="text-align:right;white-space:nowrap;">
                       <div class="row-actions" style="justify-content:flex-end;">

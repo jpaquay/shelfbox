@@ -26,6 +26,9 @@ node --test tests/firestore-rules/firestore.rules.test.mjs
 # Live smoke auditor unit tests
 node --test scripts/audit_live_site.test.mjs
 
+# Embedded JS syntax validation
+for f in web/*.js web/views/*.js web/locales/*.js; do [ -f "$f" ] && node --check "$f"; done
+
 # Secret scanning (must exit 0 with zero findings)
 trivy fs --scanners secret --exit-code 1 .
 ```
@@ -36,6 +39,7 @@ trivy fs --scanners secret --exit-code 1 .
 - [ ] `SESSION_SECRET` and `KEY_ENCRYPTION_SECRET` are provisioned in Google Cloud Secret Manager and mounted into Cloud Run (ShelfBox fails fast at startup if `KEY_ENCRYPTION_SECRET` is missing in production modes).
 - [ ] `PUBLIC_BASE_URL` and `ALLOWED_ORIGINS` match the exact HTTPS production origin(s) — no wildcards (`*`).
 - [ ] `FIREBASE_PROJECT_ID`, `FIREBASE_WEB_API_KEY`, `FIREBASE_AUTH_DOMAIN`, and `FIREBASE_APP_ID` match the target Firebase project.
+- [ ] Vertex AI ADC (`GEMINI_SERVER_BACKEND=vertex`, `VERTEX_PROJECT_ID`, `VERTEX_LOCATION=global`) or `GEMINI_API_KEY` secret is configured for shared starter-pack vision/voice.
 - [ ] Any VPC Service Controls perimeter changes remain in **`DRY_RUN`** mode until audit logs confirm zero unintended denials.
 
 ---
@@ -73,13 +77,13 @@ Before deploying rules:
 
 - [ ] Build and push the container image via Cloud Build (`deploy/gcp/cloudbuild.yaml`) or `deploy/gcp/deploy-cloudrun.sh`.
 - [ ] Confirm the container runs as non-root (`65532:65532`).
-- [ ] Route traffic gradually or verify the new revision's health probes (`/healthz`, `/readyz`) before shifting 100% traffic.
+- [ ] Route traffic gradually or verify the new revision's health probes (`/livez`, `/healthz` inside cluster/container, and `/readyz`) before shifting 100% traffic.
 
 ---
 
 ## 4. Post-Deploy Live Smoke Audit
 
-Run the zero-dependency read-only live smoke auditor immediately after traffic cutover:
+Run the zero-dependency read-only live smoke auditor immediately after traffic cutover (defaults to `--liveness-path /livez` because Cloud Run GFE intercepts `/healthz`; pass `--liveness-path /healthz` for local or K8s Ingress audits):
 
 ```bash
 # Human-readable output
@@ -96,13 +100,18 @@ node scripts/audit_live_site.mjs --base-url https://<your-shelfbox-domain> --jso
 
 | Check ID | Expected Result |
 | :--- | :--- |
-| `healthz` | `GET /healthz` returns HTTP `200` JSON `{"status":"ok"}` within bounded timeout |
+| `livez` | `GET /livez` returns HTTP `200` JSON `{"status":"ok"}` within bounded timeout |
 | `readyz` | `GET /readyz` returns HTTP `200` JSON `{"status":"ready"}` (Firestore connectivity OK) |
 | `header-hsts` | `Strict-Transport-Security` present with `max-age >= 31536000` on HTTPS |
 | `header-nosniff` | `X-Content-Type-Options: nosniff` |
-| `header-csp` | `Content-Security-Policy` present with `default-src` and `frame-ancestors` |
-| `header-frame-protection` | `X-Frame-Options: DENY` or CSP `frame-ancestors` enforced |
+| `header-csp` | `Content-Security-Policy` present with `default-src`, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, and `form-action 'self'` |
+| `header-frame-protection` | Both `X-Frame-Options: DENY` and CSP `frame-ancestors 'none'` enforced |
 | `header-referrer-policy` | Strict `Referrer-Policy` (`same-origin`, `no-referrer`, or `strict-origin*`) |
+| `header-permissions-policy` | `Permissions-Policy` present with `geolocation=()` and no wildcard `*` allowances |
+| `header-coop` | `Cross-Origin-Opener-Policy` set to `same-origin-allow-popups` or `same-origin` |
+| `header-corp` | `Cross-Origin-Resource-Policy: same-origin` |
+| `spa-root-cache` | `GET /` returns HTTP `200` `text/html` with `Cache-Control: no-cache` |
+| `sw-js-cache` | `GET /sw.js` returns HTTP `200` JavaScript with `Cache-Control: no-cache` |
 | `api-items-unauth-401` | Unauthenticated `GET /api/items` fails closed with HTTP `401` and `Cache-Control: no-store` |
 
 ### Manual Post-Deploy Spot Checks

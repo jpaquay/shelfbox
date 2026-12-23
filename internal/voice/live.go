@@ -28,6 +28,8 @@ const (
 	vertexCloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 	defaultOutMediaCap       = 256
 	defaultReconnectBackoff  = 100 * time.Millisecond
+	defaultWSPingInterval    = 25 * time.Second
+	defaultWSPingTimeout     = 8 * time.Second
 )
 
 var CuratedVoices = []string{
@@ -55,6 +57,8 @@ type Config struct {
 	ReserveTarget         func(ctx context.Context, r *http.Request) (target aiclient.Target, keySource string, commit func(), release func(), httpStatus int, errCode, errMsg string)
 	OnUpstreamError       func(ctx context.Context, keySource string, err error)
 	VertexTokenSource     func(ctx context.Context) (string, error)
+	PingInterval          time.Duration
+	PingTimeout           time.Duration
 }
 
 // NormalizeVoice returns a curated Gemini Live prebuilt voice name, falling back to DefaultVoice.
@@ -427,7 +431,42 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	bridge := newLiveBridge(r.Context(), s.cfg, s.store, target, keySource, outCh)
+
+	pingInterval := s.cfg.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultWSPingInterval
+	}
+	pingTimeout := s.cfg.PingTimeout
+	if pingTimeout <= 0 {
+		pingTimeout = defaultWSPingTimeout
+	}
+	pingStop := make(chan struct{})
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-pingStop:
+				return
+			case <-ticker.C:
+				pCtx, cancel := context.WithTimeout(r.Context(), pingTimeout)
+				err := clientConn.Ping(pCtx)
+				cancel()
+				if err != nil {
+					_ = clientConn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
 	defer func() {
+		close(pingStop)
+		<-pingDone
 		bridge.Close()
 		outCh.Close()
 		<-writerDone
@@ -435,6 +474,7 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	bridge.sendStatus("idle", "")
 	committed := false
+	startedOnce := false
 
 	for {
 		msgType, raw, err := clientConn.Read(r.Context())
@@ -458,9 +498,12 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 		case "PING":
 			bridge.sendJSON(map[string]string{"type": "PONG"})
 		case "START":
-			// Re-check starter quota on subsequent START cycles over a single WebSocket so
-			// STOP -> START looping cannot bypass StarterVoiceLimit when using the server key.
-			if committed && (keySource == "env" || keySource == "vertex") && (s.cfg.ReserveTarget != nil || s.cfg.ReserveSession != nil) {
+			// Re-validate starter quota & BYOK key state on every subsequent START over an open WebSocket.
+			if startedOnce && (s.cfg.ReserveTarget != nil || s.cfg.ReserveSession != nil || s.cfg.ResolveTarget != nil || s.cfg.ResolveKey != nil) {
+				if releaseFn != nil {
+					releaseFn()
+					releaseFn = nil
+				}
 				newTarget, newSrc, newCommit, newRelease, st, code, msg := s.reserveTarget(r.Context(), r)
 				if st != 0 {
 					bridge.sendErrorCode(code, crypto.RedactSecrets(msg))
@@ -470,6 +513,7 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 				bridge.SetTarget(target, keySource)
 				committed = false
 			}
+			startedOnce = true
 			voice := s.cfg.Voice
 			if strings.TrimSpace(cmd.Voice) != "" {
 				voice = NormalizeVoice(cmd.Voice)
@@ -636,15 +680,23 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	}
 
 	b.sendStatus("connecting", "")
-	newConn, err := b.dialAndSetup(ctx, target, voice, route, resumeHandle)
+	newConn, err := b.dialAndSetup(sessionCtx, target, voice, route, resumeHandle)
 	if err != nil {
+		sessionCancel()
+		b.mu.Lock()
+		if b.epoch == startEpoch {
+			b.sessionCtx = nil
+			b.sessionCancel = nil
+		}
+		b.mu.Unlock()
 		b.sendStatus("idle", "")
 		return err
 	}
 
 	b.mu.Lock()
-	if b.closed || ctx.Err() != nil || b.epoch != startEpoch {
+	if b.closed || ctx.Err() != nil || sessionCtx.Err() != nil || b.epoch != startEpoch {
 		b.mu.Unlock()
+		sessionCancel()
 		_ = newConn.Close(websocket.StatusNormalClosure, "closed")
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -658,7 +710,7 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	b.wg.Add(1)
 	b.mu.Unlock()
 
-	go b.readUpstreamLoop(newConn, epoch)
+	go b.readUpstreamLoop(newConn, epoch, sessionCtx)
 	b.sendStatus("ready", voice)
 	return nil
 }
@@ -724,7 +776,9 @@ func (b *liveBridge) writeUpstreamJSON(ctx context.Context, payload any) error {
 }
 
 func (b *liveBridge) SendAudio(ctx context.Context, pcm []byte) error {
-	return b.writeUpstreamJSON(ctx, map[string]any{
+	wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return b.writeUpstreamJSON(wCtx, map[string]any{
 		"realtimeInput": map[string]any{
 			"audio": map[string]any{
 				"data":     base64.StdEncoding.EncodeToString(pcm),
@@ -995,16 +1049,22 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	b.wg.Add(1)
 	b.mu.Unlock()
 
-	go b.readUpstreamLoop(newConn, newEpoch)
+	go b.readUpstreamLoop(newConn, newEpoch, ctx)
 	if oldConn != nil {
 		_ = oldConn.Close(websocket.StatusNormalClosure, "goaway reconnect")
 	}
 	b.sendStatus("ready", voice)
 }
 
-func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
+func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessionCtx context.Context) {
 	defer b.wg.Done()
-	ctx := context.Background()
+	ctx := sessionCtx
+	if ctx == nil {
+		ctx = b.userCtx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
 		_, raw, err := conn.Read(ctx)
 		if err != nil {
@@ -1042,28 +1102,45 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		}
 
 		if msg.ToolCall != nil && len(msg.ToolCall.FunctionCalls) > 0 {
-			var responses []map[string]any
-			for _, fc := range msg.ToolCall.FunctionCalls {
-				res, uiAction := ExecuteTool(b.userCtx, b.store, fc.Name, fc.Args)
-				if uiAction != nil {
-					b.sendPriorityJSON(map[string]any{
-						"type":    "UI_ACTION",
-						"action":  uiAction.Action,
-						"payload": uiAction.Payload,
+			calls := msg.ToolCall.FunctionCalls
+			b.wg.Add(1)
+			go func() {
+				defer b.wg.Done()
+				var responses []map[string]any
+				for _, fc := range calls {
+					if ctx.Err() != nil {
+						return
+					}
+					res, uiAction := ExecuteTool(ctx, b.store, fc.Name, fc.Args)
+					if ctx.Err() != nil {
+						return
+					}
+					if uiAction != nil {
+						b.sendPriorityJSON(map[string]any{
+							"type":    "UI_ACTION",
+							"action":  uiAction.Action,
+							"payload": uiAction.Payload,
+						})
+					}
+					responses = append(responses, map[string]any{
+						"id":       fc.ID,
+						"name":     fc.Name,
+						"response": res,
 					})
 				}
-				responses = append(responses, map[string]any{
-					"id":       fc.ID,
-					"name":     fc.Name,
-					"response": res,
-				})
-			}
-			toolResp := map[string]any{
-				"toolResponse": map[string]any{
-					"functionResponses": responses,
-				},
-			}
-			_ = b.writeConnJSON(ctx, conn, toolResp)
+				b.mu.Lock()
+				stillCurrent := !b.closed && b.conn == conn && b.epoch == epoch
+				b.mu.Unlock()
+				if !stillCurrent || ctx.Err() != nil {
+					return
+				}
+				toolResp := map[string]any{
+					"toolResponse": map[string]any{
+						"functionResponses": responses,
+					},
+				}
+				_ = b.writeConnJSON(ctx, conn, toolResp)
+			}()
 		}
 
 		if sc := msg.ServerContent; sc != nil {

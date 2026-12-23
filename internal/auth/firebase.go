@@ -63,12 +63,12 @@ func UserFromContext(ctx context.Context) *User {
 	return nil
 }
 
-// IsEmailVerified reports whether the authenticated user has a verified email
-// (always true when no user is attached in single-user mode).
+// IsEmailVerified reports whether the authenticated user has a verified email.
+// Fails closed (returns false) when no user is attached in context.
 func IsEmailVerified(ctx context.Context) bool {
 	u := UserFromContext(ctx)
 	if u == nil {
-		return true
+		return false
 	}
 	return u.EmailVerified
 }
@@ -229,7 +229,7 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 	}
 
 	if err := v.refreshKeysCoalesced(ctx, fetchedAt); err != nil {
-		if key != nil {
+		if key != nil && now.Sub(v.expiresAt) <= time.Hour {
 			return key, nil
 		}
 		return nil, err
@@ -323,6 +323,7 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 		return fmt.Errorf("decode firebase certs: %w", err)
 	}
 
+	now := v.now()
 	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
 	for kid, pemStr := range rawMap {
 		block, _ := pem.Decode([]byte(pemStr))
@@ -331,6 +332,9 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
+			continue
+		}
+		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
 			continue
 		}
 		if pub, ok := cert.PublicKey.(*rsa.PublicKey); ok {
@@ -346,7 +350,6 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 		maxAge = time.Hour
 	}
 
-	now := v.now()
 	v.mu.Lock()
 	v.keys = parsed
 	v.fetchedAt = now
@@ -369,16 +372,19 @@ func parseMaxAge(cc string) time.Duration {
 
 // SessionManager issues and verifies HMAC-SHA256 session cookies backed by Firebase Auth.
 type SessionManager struct {
-	AuthMode  string // "none" or "firebase"
-	Verifier  *FirebaseVerifier
-	secret    []byte
-	TTL       time.Duration
-	configErr error
+	AuthMode          string // "none" or "firebase"
+	Verifier          *FirebaseVerifier
+	ForceSecureCookie bool
+	IsSessionRevoked  func(ctx context.Context, uid string, issuedAtNano int64) bool
+	secret            []byte
+	TTL               time.Duration
+	configErr         error
 }
 
 type sessionPayload struct {
 	User
-	Exp int64 `json:"exp"`
+	Exp     int64 `json:"exp"`
+	IatNano int64 `json:"iat_ns,omitempty"`
 }
 
 // ValidateSessionSecret checks whether secret satisfies the minimum length requirement for authMode.
@@ -453,9 +459,11 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
+	now := time.Now()
 	payload, err := json.Marshal(sessionPayload{
-		User: user,
-		Exp:  time.Now().Add(ttl).Unix(),
+		User:    user,
+		Exp:     now.Add(ttl).Unix(),
+		IatNano: now.UnixNano(),
 	})
 	if err != nil {
 		return "", err
@@ -467,36 +475,42 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 
 // VerifyToken validates a signed session cookie value and returns the User.
 func (m *SessionManager) VerifyToken(tok string) (*User, error) {
+	u, _, err := m.VerifyTokenWithIssuedAt(tok)
+	return u, err
+}
+
+// VerifyTokenWithIssuedAt validates a signed session cookie value and returns the User and issuance timestamp (nanoseconds).
+func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, error) {
 	if m == nil {
-		return nil, errors.New("session manager not configured")
+		return nil, 0, errors.New("session manager not configured")
 	}
 	if m.configErr != nil {
-		return nil, m.configErr
+		return nil, 0, m.configErr
 	}
 	if m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes {
-		return nil, ErrInvalidSessionSecret
+		return nil, 0, ErrInvalidSessionSecret
 	}
 	parts := strings.Split(strings.TrimSpace(tok), ".")
 	if len(parts) != 2 {
-		return nil, errors.New("malformed session token")
+		return nil, 0, errors.New("malformed session token")
 	}
 	expected := m.signString(parts[0])
 	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
-		return nil, errors.New("invalid session signature")
+		return nil, 0, errors.New("invalid session signature")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return nil, errors.New("invalid session encoding")
+		return nil, 0, errors.New("invalid session encoding")
 	}
 	var sp sessionPayload
 	if err := json.Unmarshal(raw, &sp); err != nil {
-		return nil, errors.New("invalid session payload")
+		return nil, 0, errors.New("invalid session payload")
 	}
 	if sp.UID == "" || time.Now().Unix() >= sp.Exp {
-		return nil, errors.New("session expired")
+		return nil, 0, errors.New("session expired")
 	}
 	u := sp.User
-	return &u, nil
+	return &u, sp.IatNano, nil
 }
 
 func (m *SessionManager) signString(s string) string {
@@ -505,7 +519,8 @@ func (m *SessionManager) signString(s string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func isHTTPS(r *http.Request) bool {
+// IsRequestHTTPS reports whether r arrived over TLS or via an HTTPS-terminating proxy.
+func IsRequestHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
@@ -514,6 +529,17 @@ func isHTTPS(r *http.Request) bool {
 		proto = strings.TrimSpace(proto[:idx])
 	}
 	return strings.EqualFold(proto, "https")
+}
+
+func isHTTPS(r *http.Request) bool {
+	return IsRequestHTTPS(r)
+}
+
+func (m *SessionManager) cookieSecure(r *http.Request) bool {
+	if m != nil && m.ForceSecureCookie {
+		return true
+	}
+	return isHTTPS(r)
 }
 
 // SetSessionCookie writes the HttpOnly signed session cookie onto w.
@@ -532,7 +558,7 @@ func (m *SessionManager) SetSessionCookie(w http.ResponseWriter, r *http.Request
 		Path:     "/",
 		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
-		Secure:   isHTTPS(r),
+		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	return nil
@@ -546,30 +572,41 @@ func (m *SessionManager) ClearSessionCookie(w http.ResponseWriter, r *http.Reque
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   isHTTPS(r),
+		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 // UserFromRequest resolves the authenticated User from cookie or Authorization Bearer ID token.
 func (m *SessionManager) UserFromRequest(r *http.Request) (*User, bool) {
+	u, _, ok := m.UserFromRequestWithSource(r)
+	return u, ok
+}
+
+// UserFromRequestWithSource resolves the authenticated User and reports whether authentication
+// came from a verified Authorization Bearer ID token (vs a session cookie).
+func (m *SessionManager) UserFromRequestWithSource(r *http.Request) (user *User, fromBearer bool, ok bool) {
 	if m == nil || m.configErr != nil {
-		return nil, false
+		return nil, false, false
 	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
-		if u, vErr := m.VerifyToken(c.Value); vErr == nil {
-			return u, true
+		if u, iatNano, vErr := m.VerifyTokenWithIssuedAt(c.Value); vErr == nil {
+			if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNano) {
+				// Revoked cookie; fall through in case a fresh Bearer token was supplied.
+			} else {
+				return u, false, true
+			}
 		}
 	}
 	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
 		raw := strings.TrimSpace(authHdr[7:])
 		if raw != "" && m.Verifier != nil {
 			if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
-				return u, true
+				return u, true, true
 			}
 		}
 	}
-	return nil, false
+	return nil, false, false
 }
 
 // Middleware enforces authentication on protected API/WS routes when AuthMode == "firebase"
@@ -617,7 +654,7 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 
 func isPublicRoute(rawPath string) bool {
 	cleanPath := path.Clean("/" + rawPath)
-	if cleanPath == "/healthz" || cleanPath == "/readyz" || strings.HasPrefix(cleanPath, "/api/auth/") {
+	if cleanPath == "/healthz" || cleanPath == "/livez" || cleanPath == "/readyz" || strings.HasPrefix(cleanPath, "/api/auth/") {
 		return true
 	}
 	if strings.HasPrefix(cleanPath, "/api/") || cleanPath == "/api" || strings.HasPrefix(cleanPath, "/ws/") || cleanPath == "/ws" {

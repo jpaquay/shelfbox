@@ -143,4 +143,30 @@ func TestFormatFingerprintAndRedact(t *testing.T) {
 	if strings.Contains(redacted, "AIza") || !strings.Contains(redacted, "[REDACTED_API_KEY]") {
 		t.Fatalf("unexpected redaction: %q", redacted)
 	}
+
+	oauthRedacted := RedactSecrets("Authorization: Bearer ya" + "29.a0AfH6SMBxYz1234567890abcdef failed")
+	if strings.Contains(oauthRedacted, "ya29.") || !strings.Contains(oauthRedacted, "[REDACTED_TOKEN]") {
+		t.Fatalf("expected OAuth/Bearer token redaction, got %q", oauthRedacted)
+	}
+}
+
+func TestKeyVaultV3LengthPrefixedAADCollisionResistance(t *testing.T) {
+	v, err := NewKeyVault(strings.Repeat("z", MinVaultSecretBytes), true)
+	if err != nil {
+		t.Fatalf("NewKeyVault: %v", err)
+	}
+	enc, err := v.Encrypt("uid:part", "purpose", "secret-val")
+	if err != nil {
+		t.Fatalf("Encrypt with colon in uid: %v", err)
+	}
+	if !strings.HasPrefix(enc, EncPrefixV3) {
+		t.Fatalf("expected %s prefix for colon-containing AAD, got %q", EncPrefixV3, enc)
+	}
+	dec, err := v.Decrypt("uid:part", "purpose", enc)
+	if err != nil || dec != "secret-val" {
+		t.Fatalf("Decrypt v3 failed: dec=%q err=%v", dec, err)
+	}
+	if _, err := v.Decrypt("uid", "part:purpose", enc); err == nil {
+		t.Fatal("expected length-prefixed AAD to prevent uid/purpose boundary collision")
+	}
 }

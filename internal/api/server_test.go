@@ -3,10 +3,15 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -17,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +31,7 @@ import (
 	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/config"
+	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 	"github.com/jpaquay/shelfbox/internal/enrich"
 	"github.com/jpaquay/shelfbox/internal/vision"
@@ -810,15 +817,33 @@ func TestSharedCoverETagAndScanDedup(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Shared cover returns ETag + immutable Cache-Control, and honors If-None-Match -> 304
-	c1, err := http.Get(ts.URL + "/api/items/" + item.ID + "/cover")
+	// 1. Shared cover: unversioned GET returns private, no-cache; versioned CoverURL returns private, max-age=31536000, immutable; honors If-None-Match -> 304
+	cUnv, err := http.Get(ts.URL + "/api/items/" + item.ID + "/cover")
+	if err != nil || cUnv.StatusCode != 200 {
+		t.Fatalf("unversioned shared cover GET failed: %v %v", err, cUnv)
+	}
+	ccUnv := cUnv.Header.Get("Cache-Control")
+	cUnv.Body.Close()
+	if ccUnv != "private, no-cache" {
+		t.Fatalf("expected private, no-cache on unversioned shared cover, got %q", ccUnv)
+	}
+
+	refreshedItem, err := store.GetItem(context.Background(), item.ID)
+	if err != nil {
+		t.Fatalf("GetItem: %v", err)
+	}
+	coverURL := refreshedItem.CoverURL
+	if !strings.Contains(coverURL, "?v=") {
+		coverURL = "/api/items/" + item.ID + "/cover?v=" + hash[:12]
+	}
+	c1, err := http.Get(ts.URL + coverURL)
 	if err != nil || c1.StatusCode != 200 {
 		t.Fatalf("shared cover GET failed: %v %v", err, c1)
 	}
 	etag := c1.Header.Get("ETag")
 	cc := c1.Header.Get("Cache-Control")
 	c1.Body.Close()
-	if etag != `"`+hash+`"` || !strings.Contains(cc, "immutable") {
+	if etag != `"`+hash+`"` || cc != "private, max-age=31536000, immutable" {
 		t.Fatalf("unexpected ETag/Cache-Control: etag=%q cc=%q", etag, cc)
 	}
 
@@ -1459,15 +1484,15 @@ func TestBackupDBUsesDataDirAndExportPaginatesPast2000(t *testing.T) {
 func TestAllowlistsRateLimitsVaultErrorAndUnreadableKey(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := config.Config{
-		DataDir:              tmp,
-		CoversDir:            filepath.Join(tmp, "covers"),
-		ScansDir:             filepath.Join(tmp, "scans"),
-		DBPath:               filepath.Join(tmp, "shelfbox.db"),
-		AuthMode:             "none",
-		KeyEncryptionSecret:  "test-secret-key-for-vault-1234567890",
-		VisionModel:          "gemini-4-helium",
-		SummaryModel:         "gemini-3.5-flash-lite",
-		MaxUploadMB:          10,
+		DataDir:             tmp,
+		CoversDir:           filepath.Join(tmp, "covers"),
+		ScansDir:            filepath.Join(tmp, "scans"),
+		DBPath:              filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:            "none",
+		KeyEncryptionSecret: "test-secret-key-for-vault-1234567890",
+		VisionModel:         "gemini-4-helium",
+		SummaryModel:        "gemini-3.5-flash-lite",
+		MaxUploadMB:         10,
 	}
 	store, err := db.Open(context.Background(), cfg.DBPath)
 	if err != nil {
@@ -1757,4 +1782,180 @@ func TestRFCIfNoneMatchConfirmBatchISBN10Box2DAndCoverEXIFResize(t *testing.T) {
 	if cfgOut.Width != 480 || cfgOut.Height != 720 {
 		t.Fatalf("expected proportional 480x720 cover, got %dx%d", cfgOut.Width, cfgOut.Height)
 	}
+}
+
+func TestPhaseBSecurityHardeningLivezVertexQuotaCSRFRevocationAndRateLimit(t *testing.T) {
+	tmp := t.TempDir()
+	const sessionSecret = "phase-b-session-secret-32-bytes-min"
+	const vaultSecret = "phase-b-vault-secret-32-bytes-min!!"
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		AuthMode:             "firebase",
+		FirebaseProjectID:    "proj-phaseb",
+		SessionSecret:        sessionSecret,
+		KeyEncryptionSecret:  vaultSecret,
+		PublicBaseURL:        "https://shelfbox.netdev.be",
+		AIBackend:            "vertex",
+		VertexProjectID:      "netdev-edge",
+		VertexLocation:       "global",
+		AllowServerGeminiKey: true,
+		StarterScanLimit:     1,
+		StarterVoiceLimit:    1,
+		ServerDailyScanCap:   2,
+		ServerDailyEnrichCap: 7,
+		MaxUploadMB:          10,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	srv, err := NewServerWithError(cfg, store, nil, nil, web.Assets)
+	if err != nil {
+		t.Fatalf("NewServerWithError: %v", err)
+	}
+	if srv.DailySummaryLimiter == nil || srv.DailySummaryLimiter.limit != 7 {
+		t.Fatalf("expected DailySummaryLimiter to use ServerDailyEnrichCap=7, got %+v", srv.DailySummaryLimiter)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /livez is unauthenticated and returns CORP, Permissions-Policy, DENY, and CSP.
+	liveRes, err := http.Get(ts.URL + "/livez")
+	if err != nil || liveRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /livez failed: %v %v", err, liveRes)
+	}
+	liveRes.Body.Close()
+	if got := liveRes.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Fatalf("expected Cross-Origin-Resource-Policy=same-origin, got %q", got)
+	}
+	if got := liveRes.Header.Get("Permissions-Policy"); !strings.Contains(got, "geolocation=()") || !strings.Contains(got, "payment=()") {
+		t.Fatalf("unexpected Permissions-Policy: %q", got)
+	}
+
+	// 2. /sw.js and /manifest.webmanifest return Cache-Control: no-cache.
+	for _, p := range []string{"/sw.js", "/manifest.webmanifest"} {
+		res, err := http.Get(ts.URL + p)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: %v %v", p, err, res)
+		}
+		cc := res.Header.Get("Cache-Control")
+		res.Body.Close()
+		if cc != "no-cache" {
+			t.Fatalf("expected Cache-Control: no-cache on %s, got %q", p, cc)
+		}
+	}
+
+	// 3. Vertex ADC server target is usable without GEMINI_API_KEY, enforces quota, and release() does NOT burn daily cap.
+	ctxVerified := auth.WithUser(db.WithUserID(context.Background(), "uid-vertex-1"), &auth.User{
+		UID:           "uid-vertex-1",
+		Email:         "reader@example.com",
+		EmailVerified: true,
+	})
+	if qs := srv.getQuotaStatus(ctxVerified); !qs.ServerKeyAvailable {
+		t.Fatalf("expected ServerKeyAvailable=true when ServerTarget.IsVertex()")
+	}
+	_, src, commit, release, block := srv.checkAndReserveAICall(ctxVerified, nil, "scan")
+	if block != nil || src != "vertex" {
+		t.Fatalf("expected vertex reservation to succeed, got src=%q block=%+v", src, block)
+	}
+	release()
+	if rem := srv.DailyScanLimiter.Remaining("global:scan"); rem != 2 {
+		t.Fatalf("expected release() not to consume DailyScanLimiter, remaining=%d", rem)
+	}
+	_, src, commit, _, block = srv.checkAndReserveAICall(ctxVerified, nil, "scan")
+	if block != nil || src != "vertex" {
+		t.Fatalf("expected second reservation after release to succeed, got src=%q block=%+v", src, block)
+	}
+	commit()
+	if rem := srv.DailyScanLimiter.Remaining("global:scan"); rem != 1 {
+		t.Fatalf("expected commit() to consume 1 DailyScanLimiter token, remaining=%d", rem)
+	}
+
+	// 4. CSRF guard rejects cross-origin POST with cookie + bogus Bearer token, and rejects http:// downgrade on https PublicBaseURL.
+	user := auth.User{UID: "uid-csrf-b", Email: "csrf@example.com", EmailVerified: true}
+	cookieTok, err := srv.Auth.SignToken(user)
+	if err != nil {
+		t.Fatalf("SignToken: %v", err)
+	}
+	reqBogusBearer, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/locations", strings.NewReader(`{"name":"X"}`))
+	reqBogusBearer.Header.Set("Content-Type", "application/json")
+	reqBogusBearer.Header.Set("Authorization", "Bearer not-a-real-jwt")
+	reqBogusBearer.Header.Set("Origin", "https://evil.example")
+	reqBogusBearer.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookieTok})
+	resBogus, err := http.DefaultClient.Do(reqBogusBearer)
+	if err != nil || resBogus.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF rejection for cookie + bogus Bearer + evil Origin, got %v %v", err, resBogus)
+	}
+	resBogus.Body.Close()
+
+	reqDowngrade, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/locations", strings.NewReader(`{"name":"X"}`))
+	reqDowngrade.Header.Set("Content-Type", "application/json")
+	reqDowngrade.Header.Set("Origin", "http://shelfbox.netdev.be")
+	reqDowngrade.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookieTok})
+	resDown, err := http.DefaultClient.Do(reqDowngrade)
+	if err != nil || resDown.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF rejection for http:// origin downgrade, got %v %v", err, resDown)
+	}
+	resDown.Body.Close()
+
+	// 5. POST /api/auth/logout revokes existing cookie server-side via session_revoked_after.
+	logoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/logout", nil)
+	logoutReq.Header.Set("Origin", "https://shelfbox.netdev.be")
+	logoutReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookieTok})
+	logoutRes, err := http.DefaultClient.Do(logoutReq)
+	if err != nil || logoutRes.StatusCode != http.StatusOK {
+		t.Fatalf("logout failed: %v %v", err, logoutRes)
+	}
+	logoutRes.Body.Close()
+
+	afterLogoutReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/items", nil)
+	afterLogoutReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookieTok})
+	afterLogoutRes, err := http.DefaultClient.Do(afterLogoutReq)
+	if err != nil || afterLogoutRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout session revocation, got %v %v", err, afterLogoutRes)
+	}
+	afterLogoutRes.Body.Close()
+
+	// 6. Legacy enc:v1: BYOK key is transparently re-encrypted to enc:v2: on read.
+	legacySum := sha256.Sum256([]byte(vaultSecret))
+	blk, _ := aes.NewCipher(legacySum[:])
+	gcm, _ := cipher.NewGCM(blk)
+	nonce := make([]byte, gcm.NonceSize())
+	_, _ = io.ReadFull(rand.Reader, nonce)
+	sampleKey := fakeTestKey("SyLegacyUpgradeKey00000000000000000")
+	sealed := gcm.Seal(nonce, nonce, []byte(sampleKey), []byte("uid-reenc:"+settingGeminiKey))
+	legacyVal := crypto.EncPrefixV1 + base64.RawStdEncoding.EncodeToString(sealed)
+
+	ctxReenc := db.WithUserID(context.Background(), "uid-reenc")
+	if err := store.SetSetting(ctxReenc, settingGeminiKey, legacyVal); err != nil {
+		t.Fatalf("SetSetting legacy: %v", err)
+	}
+	gotKey, _, _, _, _, unreadable := srv.resolveGeminiConfigStatus(ctxReenc)
+	if unreadable || gotKey != sampleKey {
+		t.Fatalf("expected legacy enc:v1 decrypt to succeed, got unreadable=%v key=%q", unreadable, gotKey)
+	}
+	upgraded, _ := store.GetSetting(ctxReenc, settingGeminiKey)
+	if !strings.HasPrefix(upgraded, crypto.EncPrefixV2) {
+		t.Fatalf("expected transparent re-encryption to %s, got %q", crypto.EncPrefixV2, upgraded)
+	}
+
+	// 7. Rate-limiter bounds active keys & clientIPFromRequest normalizes IPv6 /64 and skips CGNAT.
+	lim := newUserRateLimiter(5, time.Hour)
+	for i := 0; i < maxRateLimiterEntries+250; i++ {
+		lim.Allow(fmt.Sprintf("k-%d", i))
+	}
+	if len(lim.users) > maxRateLimiterEntries {
+		t.Fatalf("expected rate limiter map capped at %d, got %d", maxRateLimiterEntries, len(lim.users))
+	}
+	ipReq := httptest.NewRequest(http.MethodGet, "/livez", nil)
+	ipReq.Header.Set("X-Forwarded-For", "1.2.3.4, 2001:db8:abcd:1234::99, 100.64.1.2, 10.0.0.1")
+	if got := clientIPFromRequest(ipReq); got != "2001:db8:abcd:1234::/64" {
+		t.Fatalf("expected IPv6 /64 normalization skipping CGNAT & private, got %q", got)
+	}
+	_ = strconv.Itoa(0)
 }

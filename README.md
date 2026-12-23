@@ -23,7 +23,7 @@
 - 🔎 **Guided & Batch Scan Confirmation**: Review detected spines card-by-card with a rotated spine crop bar and live internet metadata match picker (`Enter` to confirm & advance, `S` to skip), or confirm batches in bulk with **count-aware cross-photo duplicate skipping** (preserving genuine side-by-side copies in one photo while skipping overlapping bay shots).
 - 📚 **Async Enrichment & Content-Addressed Cover Pool**:
   - 3 background workers query **Google Books**, **Open Library**, **Apple Books**, and **Wikipedia** (`fr`, `en`, `nl`) concurrently, with optional **Gemini 4 Hydrogen + Google Search** summary fallback and shared `catalog_cache` in Firestore.
-  - SSRF-safe cover downloading resizes large images (`<= 480×720` JPEG q82) and deduplicates identical artwork globally under `shared/covers/{sha256}.{ext}` with immutable `ETag` / `304` HTTP caching.
+  - SSRF-safe cover downloading resizes large images (`<= 480×720` JPEG q82) and deduplicates identical artwork globally under `shared/covers/{sha256}.{ext}` with versioned (`?v=<hash12>`) `private` `ETag` / `304` HTTP caching.
 - 🗂️ **Franco-Belgian Comics (BD) & Series Gap Tracking**: Automatically groups series, parses Roman numerals & `Intégrale` runs, flags missing volumes (`#1, #2, #4` → highlights `+ #3`), and adds missing albums to your wishlist in one click.
 - 📱 **Mobile-First Zero-Build UI & Theme Switcher**: Native `<dialog>` swipeable navigation drawer, frosted bottom tab bar, unified SVG icon cues across all menus and sidebar filters, FOUC-free Light/Dark/System icon switcher, progressive `BarcodeDetector` camera scanner, full-text search, hierarchical Locations (`Room › Bay › Shelf`), Labels, and friend Loans.
 - 🎙️ **Gemini Live 1 Voice Controls & Navigation**: Real-time bidirectional voice assistant (`GET /ws/voice` → `gemini-live-1`) with 16kHz mic streaming, 24kHz PCM playback, barge-in interruption, and live tool-calling to search your catalog, inspect series gaps, open items, switch themes, and navigate pages hands-free.
@@ -176,9 +176,9 @@ docker compose up -d
 | `GEMINI_VISION_MODEL` | `gemini-4-helium` | Default Pass 2 shelf reader (`gemini-4-helium`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) |
 | `GEMINI_SUMMARY_MODEL` | `gemini-3.5-flash-lite` | Fallback summary model when public APIs lack a synopsis |
 | `GEMINI_LIVE_MODEL` | `gemini-live-1` | Bidirectional voice navigation model (`gemini-live-1`) |
-| `AI_BACKEND` | `auto` | Execution backend: `auto`, `aistudio`, or `vertex` (BYOK user keys always pin to AI Studio) |
-| `VERTEX_AI_PROJECT` | *(empty)* | GCP project for Vertex AI ADC mode (falls back to `GOOGLE_CLOUD_PROJECT`) |
-| `VERTEX_LOCATION` | `us-central1` | Vertex AI region for vision/enrichment/live endpoints |
+| `GEMINI_SERVER_BACKEND` | `auto` | Execution backend: `auto`, `aistudio`, or `vertex` (alias `AI_BACKEND`; BYOK user keys always pin to AI Studio) |
+| `VERTEX_PROJECT_ID` | *(empty)* | GCP project for Vertex AI ADC mode (alias `VERTEX_AI_PROJECT`, falls back to `GOOGLE_CLOUD_PROJECT`) |
+| `VERTEX_LOCATION` | `us-central1` | Vertex AI region for vision/enrichment/live endpoints (alias `VERTEX_AI_LOCATION`) |
 | `ENABLE_GEMINI_SEARCH_GROUNDING` | `false` | Opt-in Google Search grounding during enrichment summaries |
 | `GEMINI_SUMMARY_THINKING_LEVEL` | `minimal` | Summary thinking budget (`minimal`, `low`, `medium`, `high`) |
 | `GEMINI_SUMMARY_MAX_OUTPUT_TOKENS` | `256` | Hard output token cap per enrichment summary |
@@ -198,8 +198,10 @@ docker compose up -d
 # Unit & race tests (offline, mocked HTTP/WebSocket dependencies)
 go vet ./... && go test -count=1 -race -v ./...
 
-# Validate zero-build vanilla ES modules
-for f in web/*.js web/views/*.js; do node --check "$f"; done
+# Validate zero-build vanilla ES modules, Firestore rules, and live smoke auditor tests
+for f in web/*.js web/views/*.js web/locales/*.js; do node --check "$f"; done
+node --test tests/firestore-rules/firestore.rules.test.mjs
+node --test scripts/audit_live_site.test.mjs
 
 # Optional live vision benchmark against a custom image manifest
 SHELFBOX_EVAL_MANIFEST=/path/to/manifest.json \

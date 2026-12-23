@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -94,6 +96,9 @@ func TestSharedHelpersLocationSeriesSearchSort(t *testing.T) {
 	if !matchesSearchTokens(Item{Title: "La Magicienne trahie", Authors: "Jean Van Hamme"}, "magicienne hamme") {
 		t.Fatal("expected multi-token search match")
 	}
+	if !matchesSearchTokens(Item{Title: "Astérix le Gaulois"}, "asterix - gaulois") {
+		t.Fatal("expected accent-folded + punctuation-tolerant search match")
+	}
 	if matchesSearchTokens(Item{Title: "La Magicienne trahie"}, "asterix") {
 		t.Fatal("unexpected search match")
 	}
@@ -154,5 +159,81 @@ func TestFirestoreDenormalizedScanSessionCounts(t *testing.T) {
 		ss.TotalCandidates != 5 || ss.PendingCount != 2 || ss.ConfirmedCount != 2 || ss.SkippedCount != 1 ||
 		string(ss.Triage) != `{"route":"fast"}` {
 		t.Fatalf("unexpected denormalized ScanSession: %+v", ss)
+	}
+}
+
+func TestFirestoreSingleflightAndEpochInvalidation(t *testing.T) {
+	ctx := WithUserID(context.Background(), "user-sf")
+
+	// 1. Concurrent cold-cache reads collapse into 1 loader call via singleflight.
+	var loads atomic.Int32
+	gate := make(chan struct{})
+	fsStore := &FirestoreStore{
+		cache: make(map[string]*fsUserSnapshot),
+		snapshotLoader: func(_ context.Context, _ string) (*fsUserSnapshot, error) {
+			loads.Add(1)
+			<-gate
+			return &fsUserSnapshot{
+				items: []fsItemDoc{{ID: "i1", Title: "Thorgal", ItemType: "comic"}},
+			}, nil
+		},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := fsStore.GetStats(ctx)
+			if err != nil || st.TotalItems != 1 {
+				t.Errorf("unexpected GetStats result: st=%+v err=%v", st, err)
+			}
+		}()
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("expected singleflight to collapse 8 concurrent loads into 1, got %d", got)
+	}
+
+	// 2. If invalidateUser runs while a snapshot load is in flight, stale data must not poison cache.
+	fsStore.invalidateUser(ctx)
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	fsStore.snapshotLoader = func(_ context.Context, _ string) (*fsUserSnapshot, error) {
+		close(started)
+		<-finish
+		return &fsUserSnapshot{
+			items: []fsItemDoc{{ID: "stale", Title: "Stale"}},
+		}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := fsStore.getUserSnapshot(ctx)
+		done <- err
+	}()
+	<-started
+	fsStore.invalidateUser(ctx)
+	close(finish)
+	if err := <-done; err != nil {
+		t.Fatalf("unexpected getUserSnapshot err: %v", err)
+	}
+
+	fsStore.cacheMu.RLock()
+	_, poisoned := fsStore.cache["user-sf"]
+	fsStore.cacheMu.RUnlock()
+	if poisoned {
+		t.Fatal("stale in-flight snapshot poisoned cache after invalidateUser")
+	}
+
+	// 3. CoverURLForItem appends ?v= hash for shared covers only.
+	if got := CoverURLForItem("id1", "shared:abcdef0123456789.jpg"); got != "/api/items/id1/cover?v=abcdef012345" {
+		t.Fatalf("unexpected shared CoverURL: %q", got)
+	}
+	if got := CoverURLForItem("id1", "id1.jpg"); got != "/api/items/id1/cover" {
+		t.Fatalf("unexpected private CoverURL: %q", got)
 	}
 }

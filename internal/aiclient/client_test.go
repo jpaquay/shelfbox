@@ -130,15 +130,15 @@ func TestResolvePrecedenceAndErrors(t *testing.T) {
 
 func TestResolveServerModes(t *testing.T) {
 	tests := []struct {
-		name        string
-		mode        string
-		apiKey      string
-		proj        string
-		loc         string
-		wantVertex  bool
-		wantStudio  bool
-		wantErr     bool
-		wantLoc     string
+		name       string
+		mode       string
+		apiKey     string
+		proj       string
+		loc        string
+		wantVertex bool
+		wantStudio bool
+		wantErr    bool
+		wantLoc    string
 	}{
 		{name: "explicit vertex", mode: "vertex", apiKey: "AIzaIgnored", proj: "p1", loc: "", wantVertex: true, wantLoc: DefaultVertexLocation},
 		{name: "explicit vertexai", mode: "vertexai", proj: "p1", loc: "global", wantVertex: true, wantLoc: "global"},

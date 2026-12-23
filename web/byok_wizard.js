@@ -1,5 +1,5 @@
 import { api, esc, state, toast } from './app.js';
-import { t } from './i18n.js';
+import { t, tHtml } from './i18n.js';
 
 function getReasonCopy(reason) {
   switch (reason) {
@@ -14,6 +14,18 @@ function getReasonCopy(reason) {
         tone: 'danger',
         title: t('byok.reasonInvalidTitle'),
         body: t('byok.reasonInvalidBody'),
+      };
+    case 'USER_KEY_UNREADABLE':
+      return {
+        tone: 'danger',
+        title: t('byok.reasonKeyUnreadableTitle'),
+        body: t('byok.reasonKeyUnreadableBody'),
+      };
+    case 'SERVER_DAILY_CAP_REACHED':
+      return {
+        tone: 'warn',
+        title: t('byok.reasonDailyCapTitle'),
+        body: t('byok.reasonDailyCapBody'),
       };
     case 'GEMINI_KEY_REQUIRED':
       return {
@@ -62,7 +74,8 @@ export function openByokWizard(opts = {}) {
 
   const reason = opts.reason || '';
   const onConnected = typeof opts.onConnected === 'function' ? opts.onConnected : null;
-  let step = reason === 'USER_KEY_INVALID' ? 2 : 1;
+  const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let step = (reason === 'USER_KEY_INVALID' || reason === 'USER_KEY_UNREADABLE') ? 2 : 1;
   let connectedResult = null;
   let saving = false;
 
@@ -71,6 +84,10 @@ export function openByokWizard(opts = {}) {
       if (modal.open) modal.close();
     } catch {}
   };
+
+  modal.addEventListener('close', () => {
+    if (openerEl && openerEl.isConnected) openerEl.focus();
+  }, { once: true });
 
   if (!modal.dataset.backdropBound) {
     modal.dataset.backdropBound = '1';
@@ -251,7 +268,7 @@ export function openByokWizard(opts = {}) {
             ${tierBadge}
           </div>
           <p class="muted" style="margin:0;font-size:0.84rem;">
-            ${t('byok.s3SummaryHtml', { model: esc(res.vision_model || 'gemini-4-helium') })}
+            ${tHtml('byok.s3SummaryHtml', { model: res.vision_model || 'gemini-4-helium' })}
           </p>
         </div>
         ${res.tier === 'free' ? `

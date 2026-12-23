@@ -63,22 +63,27 @@ jobs:
       - name: Check web JS syntax
         run: for f in web/*.js web/views/*.js web/locales/*.js; do [ -f "$f" ] && node --check "$f"; done
 
+      - name: Run Firestore security rules & live audit unit tests
+        run: |
+          node --test tests/firestore-rules/firestore.rules.test.mjs
+          node --test scripts/audit_live_site.test.mjs
+
       - name: Run govulncheck (advisory)
         continue-on-error: true
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-      - name: Build container image and smoke test /healthz
+      - name: Build container image and smoke test /healthz and /livez
         run: |
           docker build -t shelfbox:ci .
           trap 'docker rm -f shelfbox-smoke >/dev/null 2>&1 || true' EXIT
           docker run -d --name shelfbox-smoke -p 18080:8080 -e AUTH_MODE=none shelfbox:ci
           for i in $(seq 1 15); do
-            if curl -sf http://127.0.0.1:18080/healthz; then
+            if curl -sf http://127.0.0.1:18080/healthz && curl -sf http://127.0.0.1:18080/livez && curl -sf http://127.0.0.1:18080/readyz; then
               echo ""
               exit 0
             fi
             sleep 1
           done
-          echo "ERROR: shelfbox container failed /healthz smoke test"
+          echo "ERROR: shelfbox container failed /healthz + /livez + /readyz smoke test"
           docker logs shelfbox-smoke || true
           exit 1

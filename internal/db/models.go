@@ -33,23 +33,23 @@ type Label struct {
 }
 
 type Series struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	ItemType        string  `json:"item_type"`
-	Publisher       string  `json:"publisher"`
-	ExpectedTotal   *int    `json:"expected_total,omitempty"`
-	Notes           string  `json:"notes"`
-	OwnedCount      int     `json:"owned_count"`
-	WishlistCount   int     `json:"wishlist_count"`
-	OwnedVolumes    []int   `json:"owned_volumes"`
-	WishlistVolumes []int   `json:"wishlist_volumes"`
-	MissingVolumes  []int   `json:"missing_volumes"`
-	MaxVolume       int     `json:"max_volume"`
-	CoverItemID     string  `json:"cover_item_id,omitempty"`
-	CoverURL        string  `json:"cover_url,omitempty"`
-	Items           []Item  `json:"items,omitempty"`
-	CreatedAt       string  `json:"created_at"`
-	UpdatedAt       string  `json:"updated_at"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	ItemType        string `json:"item_type"`
+	Publisher       string `json:"publisher"`
+	ExpectedTotal   *int   `json:"expected_total,omitempty"`
+	Notes           string `json:"notes"`
+	OwnedCount      int    `json:"owned_count"`
+	WishlistCount   int    `json:"wishlist_count"`
+	OwnedVolumes    []int  `json:"owned_volumes"`
+	WishlistVolumes []int  `json:"wishlist_volumes"`
+	MissingVolumes  []int  `json:"missing_volumes"`
+	MaxVolume       int    `json:"max_volume"`
+	CoverItemID     string `json:"cover_item_id,omitempty"`
+	CoverURL        string `json:"cover_url,omitempty"`
+	Items           []Item `json:"items,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 type Item struct {

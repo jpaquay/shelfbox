@@ -1,4 +1,4 @@
-import { api, esc, safeHttpUrl, url, state, toast, navigate, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, esc, safeColor, safeHttpUrl, url, state, toast, navigate, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { t, tItemType, tConfidence, tScanStatus } from '../i18n.js';
 
@@ -246,7 +246,7 @@ async function renderUploadView(container, signal) {
           </label>
         </div>
 
-        <div id="scan-dropzone" class="dropzone" tabindex="0">
+        <div id="scan-dropzone" class="dropzone" role="button" tabindex="0" aria-label="${esc(t('scan.dropzoneAria'))}">
           <p style="margin:0 0 0.45rem;font-weight:700;">${esc(t('scan.dropTitle'))}</p>
           <p class="muted" style="margin:0 0 0.95rem;font-size:0.82rem;">${esc(t('scan.dropSubtitle'))}</p>
           <div class="row-actions" style="justify-content:center;">
@@ -264,6 +264,7 @@ async function renderUploadView(container, signal) {
         <div id="scan-progress" role="status" aria-live="polite" style="display:none;margin-top:0.9rem;padding:0.85rem;border-radius:10px;background:var(--primary-soft);color:var(--primary);font-weight:600;">
           ${esc(t('scan.progressInit'))}
         </div>
+        <div id="scan-error-box" class="byok-banner danger" role="alert" hidden style="margin-top:0.9rem;margin-bottom:0;"></div>
       </section>
 
       <section class="panel">
@@ -271,7 +272,7 @@ async function renderUploadView(container, signal) {
         ${scans.length === 0 ? `<p class="muted">${esc(t('scan.noScans'))}</p>` : `
           <div style="display:flex;flex-direction:column;gap:0.6rem;">
             ${scans.map((sc) => `
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.6rem;padding:0.6rem;border:1px solid var(--border);border-radius:10px;">
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;padding:0.6rem;border:1px solid var(--border);border-radius:10px;">
                 <div style="min-width:0;">
                   <div style="font-weight:700;font-size:0.88rem;">
                     ${esc(t('scan.recentDetected', { count: sc.total_candidates }))} · <span class="badge">${esc(tScanStatus(sc.status))}</span>
@@ -306,6 +307,11 @@ async function renderUploadView(container, signal) {
     const maxDim = scanMode === 'full_shelf' ? 3400 : 2560;
     const locationID = document.getElementById('scan-loc-select').value;
     const prog = document.getElementById('scan-progress');
+    const errBox = document.getElementById('scan-error-box');
+    if (errBox) {
+      errBox.hidden = true;
+      errBox.textContent = '';
+    }
     prog.style.display = 'block';
 
     const createdSessions = [];
@@ -345,6 +351,10 @@ async function renderUploadView(container, signal) {
       navigate('#/scan/' + first.id);
     } catch (err) {
       prog.style.display = 'none';
+      if (errBox) {
+        errBox.hidden = false;
+        errBox.textContent = err?.message || t('app.requestFailed');
+      }
       handleAIError(err, () => renderUploadView(container));
     }
   };
@@ -360,6 +370,12 @@ async function renderUploadView(container, signal) {
 
   cameraInput.addEventListener('change', (e) => submitFiles(e.target.files));
   batchInput.addEventListener('change', (e) => submitFiles(e.target.files));
+  dz.addEventListener('keydown', (e) => {
+    if (e.target === dz && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      batchInput.click();
+    }
+  });
   dz.addEventListener('dragover', (e) => {
     e.preventDefault();
     dz.classList.add('dragover');
@@ -471,7 +487,7 @@ function renderReviewWorkspace(container, sess) {
     <div class="scan-workspace">
       <div class="panel" style="padding:0.75rem;">
         <div class="shelf-stage">
-          <img id="shelf-photo-img" src="${esc(url(sess.image_url))}" alt="${esc(t('scan.stageAlt'))}">
+          <img id="shelf-photo-img" src="${esc(url(sess.image_url))}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" style="aspect-ratio:${Number(sess.image_width)}/${Number(sess.image_height)};"` : ''} decoding="async">
           <svg class="shelf-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="${esc(t('scan.stageAlt'))}">
             ${cands.map((c, idx) => {
               const x = c.box_xmin;
@@ -856,7 +872,7 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
             ${state.labels.map((lb) => `
               <label style="display:inline-flex;align-items:center;gap:0.3rem;padding:0.18rem 0.5rem;border:1px solid var(--border);border-radius:999px;font-size:0.78rem;cursor:pointer;">
                 <input type="checkbox" name="label_ids" value="${esc(lb.id)}">
-                <span class="label-dot" style="background:${esc(lb.color)};margin:0;"></span>${esc(lb.name)}
+                <span class="label-dot" style="background:${esc(safeColor(lb.color))};margin:0;"></span>${esc(lb.name)}
               </label>
             `).join('')}
           </div>
@@ -1032,7 +1048,7 @@ function renderMatchCards(box, matches) {
     const safeCover = safeHttpUrl(m.cover_url);
     return `
     <button type="button" class="match-card" data-match-idx="${idx}" aria-pressed="false">
-      ${safeCover ? `<img src="${esc(safeCover)}" alt="">` : `<div style="width:48px;height:70px;background:var(--surface-alt);border-radius:4px;flex-shrink:0;"></div>`}
+      ${safeCover ? `<img src="${esc(safeCover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : `<div style="width:48px;height:70px;background:var(--surface-alt);border-radius:4px;flex-shrink:0;"></div>`}
       <div class="match-card-info">
         <strong>${esc(m.title)}</strong>
         <small>${esc(m.authors || '')} ${m.publisher ? '· ' + esc(m.publisher) : ''} ${m.published_year ? '(' + m.published_year + ')' : ''} · <span class="badge">${esc(m.source)}</span></small>
@@ -1041,6 +1057,10 @@ function renderMatchCards(box, matches) {
     </button>
   `;
   }).join('');
+
+  box.querySelectorAll('img').forEach((img) => {
+    img.addEventListener('error', () => { img.hidden = true; }, { once: true });
+  });
 
   box.querySelectorAll('.match-card').forEach((card) => {
     card.addEventListener('click', () => {
@@ -1059,7 +1079,8 @@ function renderMatchCards(box, matches) {
       else if (m.isbn10 && !form.isbn13.value) form.isbn13.value = m.isbn10;
       if (m.language && !form.language.value) form.language.value = m.language;
       if (m.summary) form.summary.value = m.summary;
-      if (m.cover_url) form.cover_source_url.value = m.cover_url;
+      const safeMatchCover = safeHttpUrl(m.cover_url);
+      if (safeMatchCover) form.cover_source_url.value = safeMatchCover;
       if (m.published_year) form.published_year.value = String(m.published_year);
       toast(t('scan.appliedMatchToast'));
     });

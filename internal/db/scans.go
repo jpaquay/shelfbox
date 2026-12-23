@@ -178,7 +178,7 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT
 			ss.id, ss.image_path, ss.image_mime, ss.image_width, ss.image_height,
 			COALESCE(ss.default_location_id, ''), ss.status, ss.error_message, ss.model_used,
@@ -225,7 +225,7 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSession, error) {
 	var ss ScanSession
 	var triageRaw string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT
 			id, image_path, image_mime, image_width, image_height,
 			COALESCE(default_location_id, ''), status, error_message, model_used,
@@ -249,7 +249,7 @@ func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSessi
 	}
 	ss.ImageURL = "/api/scans/" + ss.ID + "/image"
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT
 			id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
 			raw_spine_text, title, subtitle, series_name, volume_number,
@@ -292,7 +292,7 @@ func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSessi
 // GetScanCandidate fetches a single candidate inside a session.
 func (s *SQLiteStore) GetScanCandidate(ctx context.Context, sessionID, candidateID string) (*ScanCandidate, error) {
 	var c ScanCandidate
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT
 			id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
 			raw_spine_text, title, subtitle, series_name, volume_number,
@@ -424,7 +424,7 @@ type ItemSignature struct {
 
 // ListItemSignatures returns identity fields for all non-wishlist items in the catalog.
 func (s *SQLiteStore) ListItemSignatures(ctx context.Context) ([]ItemSignature, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT title, series_name, volume_number, authors, isbn10, isbn13
 		FROM items
 		WHERE reading_status != 'wishlist'

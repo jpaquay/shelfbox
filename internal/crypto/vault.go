@@ -19,6 +19,8 @@ const (
 	EncPrefixV1 = "enc:v1:"
 	// EncPrefixV2 is the HKDF-SHA256 derived AES-256-GCM ciphertext prefix (default for Encrypt).
 	EncPrefixV2 = "enc:v2:"
+	// EncPrefixV3 is the HKDF-SHA256 ciphertext prefix using length-prefixed AAD (for inputs containing ':').
+	EncPrefixV3 = "enc:v3:"
 
 	encPrefix = EncPrefixV2
 
@@ -30,8 +32,10 @@ const (
 )
 
 var (
-	geminiKeyFormatRe = regexp.MustCompile(`^AIza[A-Za-z0-9_-]{26,60}$`)
-	geminiKeyRedactRe = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
+	geminiKeyFormatRe  = regexp.MustCompile(`^AIza[A-Za-z0-9_-]{26,60}$`)
+	geminiKeyRedactRe  = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
+	oauthTokenRedactRe = regexp.MustCompile(`ya29\.[A-Za-z0-9_.-]{16,}`)
+	bearerRedactRe     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*`)
 )
 
 // KeyVault encrypts and decrypts per-user secrets (e.g. Gemini API keys) using
@@ -82,7 +86,8 @@ func NeedsReencrypt(stored string) bool {
 	return strings.HasPrefix(strings.TrimSpace(stored), EncPrefixV1)
 }
 
-// Encrypt encrypts plaintext bound to uid and purpose using HKDF-SHA256 (enc:v2:).
+// Encrypt encrypts plaintext bound to uid and purpose using HKDF-SHA256 (enc:v2: by default,
+// or enc:v3: with length-prefixed AAD when uid/purpose contains ':').
 // If !Required and no secret is configured (local single-user SQLite), it returns plaintext unchanged.
 func (v *KeyVault) Encrypt(uid, purpose, plaintext string) (string, error) {
 	plaintext = strings.TrimSpace(plaintext)
@@ -108,36 +113,59 @@ func (v *KeyVault) Encrypt(uid, purpose, plaintext string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	aad := []byte(strings.TrimSpace(uid) + ":" + strings.TrimSpace(purpose))
+	u := strings.TrimSpace(uid)
+	p := strings.TrimSpace(purpose)
+	prefix := EncPrefixV2
+	aad := []byte(u + ":" + p)
+	if strings.Contains(u, ":") || strings.Contains(p, ":") {
+		prefix = EncPrefixV3
+		aad = lengthPrefixedAAD(u, p)
+	}
 	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
-	return EncPrefixV2 + base64.RawStdEncoding.EncodeToString(sealed), nil
+	return prefix + base64.RawStdEncoding.EncodeToString(sealed), nil
+}
+
+func lengthPrefixedAAD(uid, purpose string) []byte {
+	return []byte(fmt.Sprintf("%d:%s:%d:%s", len(uid), uid, len(purpose), purpose))
 }
 
 // Decrypt decrypts a vault ciphertext bound to uid and purpose.
-// Supports both current "enc:v2:" (HKDF-SHA256) and legacy "enc:v1:" (SHA-256) envelopes.
+// Supports "enc:v3:" (HKDF-SHA256 + length-prefixed AAD), "enc:v2:" (HKDF-SHA256), and legacy "enc:v1:" (SHA-256).
 func (v *KeyVault) Decrypt(uid, purpose, stored string) (string, error) {
 	stored = strings.TrimSpace(stored)
 	if stored == "" {
 		return "", nil
 	}
 
+	u := strings.TrimSpace(uid)
+	p := strings.TrimSpace(purpose)
 	var (
 		encoded string
 		key     []byte
+		aad     []byte
 	)
 	switch {
+	case strings.HasPrefix(stored, EncPrefixV3):
+		if v == nil || !v.hasKey {
+			return "", errors.New("cannot decrypt secret without KEY_ENCRYPTION_SECRET")
+		}
+		encoded = strings.TrimPrefix(stored, EncPrefixV3)
+		key = v.keyV2[:]
+		aad = lengthPrefixedAAD(u, p)
 	case strings.HasPrefix(stored, EncPrefixV2):
 		if v == nil || !v.hasKey {
 			return "", errors.New("cannot decrypt secret without KEY_ENCRYPTION_SECRET")
 		}
 		encoded = strings.TrimPrefix(stored, EncPrefixV2)
 		key = v.keyV2[:]
+		aad = []byte(u + ":" + p)
 	case strings.HasPrefix(stored, EncPrefixV1):
 		if v == nil || !v.hasKey {
 			return "", errors.New("cannot decrypt secret without KEY_ENCRYPTION_SECRET")
 		}
 		encoded = strings.TrimPrefix(stored, EncPrefixV1)
 		key = v.keyV1[:]
+		aad = []byte(u + ":" + p)
 	default:
 		if v != nil && v.Required {
 			return "", errors.New("stored secret is not encrypted")
@@ -161,7 +189,6 @@ func (v *KeyVault) Decrypt(uid, purpose, stored string) (string, error) {
 	if len(raw) <= ns {
 		return "", errors.New("corrupt encrypted secret length")
 	}
-	aad := []byte(strings.TrimSpace(uid) + ":" + strings.TrimSpace(purpose))
 	plain, err := gcm.Open(nil, raw[:ns], raw[ns:], aad)
 	if err != nil {
 		return "", errors.New("failed to authenticate encrypted secret")
@@ -187,10 +214,13 @@ func Fingerprint(apiKey string) string {
 	return apiKey[:4] + "…" + apiKey[len(apiKey)-4:]
 }
 
-// RedactSecrets strips any Google API key substrings from error messages and logs.
+// RedactSecrets strips Google API keys and OAuth bearer/access tokens from error messages and logs.
 func RedactSecrets(s string) string {
 	if s == "" {
 		return ""
 	}
-	return geminiKeyRedactRe.ReplaceAllString(s, "[REDACTED_API_KEY]")
+	s = geminiKeyRedactRe.ReplaceAllString(s, "[REDACTED_API_KEY]")
+	s = oauthTokenRedactRe.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	s = bearerRedactRe.ReplaceAllString(s, "Bearer [REDACTED_TOKEN]")
+	return s
 }

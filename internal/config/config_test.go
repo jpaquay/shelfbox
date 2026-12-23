@@ -13,7 +13,8 @@ func clearConfigEnv(t *testing.T) {
 		"STORAGE_BACKEND", "FIRESTORE_PROJECT_ID", "FIRESTORE_DATABASE_ID", "GOOGLE_CLOUD_PROJECT",
 		"GCS_BUCKET", "AUTH_MODE", "FIREBASE_PROJECT_ID", "FIREBASE_API_KEY", "FIREBASE_AUTH_DOMAIN", "FIREBASE_APP_ID",
 		"SESSION_SECRET", "KEY_ENCRYPTION_SECRET", "PUBLIC_BASE_URL", "ALLOWED_ORIGINS",
-		"AI_BACKEND", "GOOGLE_GENAI_USE_VERTEXAI", "VERTEX_AI_PROJECT", "VERTEX_AI_LOCATION",
+		"AI_BACKEND", "GEMINI_SERVER_BACKEND", "GOOGLE_GENAI_USE_VERTEXAI",
+		"VERTEX_AI_PROJECT", "VERTEX_PROJECT_ID", "VERTEX_AI_LOCATION", "VERTEX_LOCATION",
 		"GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION",
 		"GEMINI_API_KEY", "ALLOW_SERVER_GEMINI_KEY",
 		"STARTER_SCAN_LIMIT", "STARTER_VOICE_LIMIT",
@@ -218,5 +219,26 @@ func TestModelAllowlistHelpers(t *testing.T) {
 	}
 	if NormalizeThinkingLevel("HIGH") != "high" || NormalizeThinkingLevel("bogus") != DefaultGeminiSummaryThinkingLevel {
 		t.Fatal("unexpected NormalizeThinkingLevel behavior")
+	}
+}
+
+func TestProdVertexEnvAliasesAndPrecedence(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("AI_BACKEND", "aistudio")
+	t.Setenv("VERTEX_AI_PROJECT", "legacy-proj")
+	t.Setenv("VERTEX_AI_LOCATION", "us-central1")
+	t.Setenv("GEMINI_SERVER_BACKEND", "vertex")
+	t.Setenv("VERTEX_PROJECT_ID", "netdev-edge")
+	t.Setenv("VERTEX_LOCATION", "global")
+
+	cfg := Load()
+	if cfg.AIBackend != "vertex" {
+		t.Fatalf("expected GEMINI_SERVER_BACKEND=vertex to override AI_BACKEND, got %q", cfg.AIBackend)
+	}
+	if cfg.VertexProjectID != "netdev-edge" {
+		t.Fatalf("expected VERTEX_PROJECT_ID=netdev-edge to override VERTEX_AI_PROJECT, got %q", cfg.VertexProjectID)
+	}
+	if cfg.VertexLocation != "global" {
+		t.Fatalf("expected VERTEX_LOCATION=global to override VERTEX_AI_LOCATION, got %q", cfg.VertexLocation)
 	}
 }

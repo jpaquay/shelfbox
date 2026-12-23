@@ -3,7 +3,9 @@ package enrich
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -20,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/aiclient"
+	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/db"
 	"google.golang.org/genai"
@@ -686,5 +689,77 @@ func TestOpenLibraryParallelWorkFetches(t *testing.T) {
 	}
 	if len(cands) != 2 || cands[0].Summary != "Summary for OL1W" || cands[1].Summary != "Summary for OL2W" {
 		t.Fatalf("unexpected candidates/summaries: %+v", cands)
+	}
+}
+
+func TestSSRFIPv6EdgeRangesAndCoverDecompressionBomb(t *testing.T) {
+	for _, raw := range []string{
+		"::127.0.0.1",
+		"::169.254.169.254",
+		"2002:7f00:1::1",
+		"2001:0::1",
+		"fec0::1",
+		"100::1",
+		"2001:db8::1",
+	} {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("net.ParseIP(%q) failed", raw)
+		}
+		if !isBlockedIP(ip) {
+			t.Fatalf("expected isBlockedIP(%q) == true", raw)
+		}
+	}
+
+	// Decompression bomb cover image (8000x8000 PNG header) must be rejected before decode.
+	var hdr bytes.Buffer
+	_ = png.Encode(&hdr, image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	bomb := append([]byte(nil), hdr.Bytes()...)
+	binary.BigEndian.PutUint32(bomb[16:20], 8000)
+	binary.BigEndian.PutUint32(bomb[20:24], 8000)
+	binary.BigEndian.PutUint32(bomb[29:33], crc32.ChecksumIEEE(bomb[12:29]))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(bomb)
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	st, err := db.Open(context.Background(), filepath.Join(tmp, "bomb.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, filepath.Join(tmp, "covers"), "", "")
+	svc.CoverClient = srv.Client()
+
+	if _, err := svc.DownloadAndCacheCover(context.Background(), "item1", srv.URL+"/bomb.png"); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+		t.Fatalf("expected out-of-bounds error for cover decompression bomb, got %v", err)
+	}
+}
+
+func TestEnqueuePreservesAuthUserAndDailyBulkCap(t *testing.T) {
+	svc := &Service{
+		queue:  make(chan enrichJob, 4),
+		stopCh: make(chan struct{}),
+	}
+	u := &auth.User{UID: "u-1", Email: "u@example.com", EmailVerified: false}
+	ctx := auth.WithUser(db.WithUserID(context.Background(), "u-1"), u)
+	svc.Enqueue(ctx, "item-1")
+
+	job := <-svc.queue
+	if job.User == nil || job.User.UID != "u-1" || job.User.EmailVerified {
+		t.Fatalf("expected preserved auth.User on enrichJob, got %+v", job.User)
+	}
+
+	if got := svc.ReserveDailyBulk(5, 3); got != 3 {
+		t.Fatalf("expected 3 reserved, got %d", got)
+	}
+	if got := svc.ReserveDailyBulk(5, 4); got != 2 {
+		t.Fatalf("expected remaining 2 reserved, got %d", got)
+	}
+	if got := svc.ReserveDailyBulk(5, 1); got != 0 {
+		t.Fatalf("expected 0 when cap reached, got %d", got)
 	}
 }

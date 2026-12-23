@@ -223,12 +223,12 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			if err != nil {
 				return map[string]any{"error": err.Error()}, nil
 			}
-			lower := strings.ToLower(locName)
+			lower := foldLatin(locName)
 			var exactMatches, partialMatches []db.Location
 			for _, l := range locs {
-				if strings.EqualFold(l.Name, locName) || strings.EqualFold(l.Path, locName) {
+				if foldLatin(l.Name) == lower || foldLatin(l.Path) == lower {
 					exactMatches = append(exactMatches, l)
-				} else if strings.Contains(strings.ToLower(l.Path), lower) || strings.Contains(strings.ToLower(l.Name), lower) {
+				} else if strings.Contains(foldLatin(l.Path), lower) || strings.Contains(foldLatin(l.Name), lower) {
 					partialMatches = append(partialMatches, l)
 				}
 			}
@@ -295,14 +295,14 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 		}
 		return map[string]any{
-				"total":             total,
-				"returned":          len(summaries),
-				"resolved_location": resolvedLocationName,
-				"items":             summaries,
-			}, &UIAction{
-				Action:  "filter_collection",
-				Payload: uiFilter,
-			}
+			"total":             total,
+			"returned":          len(summaries),
+			"resolved_location": resolvedLocationName,
+			"items":             summaries,
+		}, &UIAction{
+			Action:  "filter_collection",
+			Payload: uiFilter,
+		}
 
 	case "open_item":
 		itemID := strArg(args, "item_id")
@@ -344,21 +344,21 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 		}
 		return map[string]any{
-				"found":          true,
-				"id":             item.ID,
-				"title":          item.Title,
-				"series_name":    item.SeriesName,
-				"volume_number":  item.VolumeNumber,
-				"authors":        item.Authors,
-				"publisher":      item.Publisher,
-				"location":       item.LocationPath,
-				"reading_status": item.ReadingStatus,
-				"loaned_to":      item.LoanedTo,
-				"summary":        item.Summary,
-			}, &UIAction{
-				Action:  "open_item",
-				Payload: map[string]any{"item_id": item.ID},
-			}
+			"found":          true,
+			"id":             item.ID,
+			"title":          item.Title,
+			"series_name":    item.SeriesName,
+			"volume_number":  item.VolumeNumber,
+			"authors":        item.Authors,
+			"publisher":      item.Publisher,
+			"location":       item.LocationPath,
+			"reading_status": item.ReadingStatus,
+			"loaned_to":      item.LoanedTo,
+			"summary":        item.Summary,
+		}, &UIAction{
+			Action:  "open_item",
+			Payload: map[string]any{"item_id": item.ID},
+		}
 
 	case "get_library_stats":
 		st, err := store.GetStats(ctx)
@@ -384,7 +384,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			return map[string]any{"error": err.Error()}, nil
 		}
 		rawQ := strArg(args, "series_name")
-		q := strings.ToLower(rawQ)
+		q := foldLatin(rawQ)
 		var matches []map[string]any
 		var exactSeriesIDs []string
 		var firstSeriesID string
@@ -393,13 +393,14 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 				continue
 			}
 			if q != "" {
-				if !strings.Contains(strings.ToLower(sr.Name), q) {
+				srFold := foldLatin(sr.Name)
+				if !strings.Contains(srFold, q) {
 					continue
 				}
 				if firstSeriesID == "" {
 					firstSeriesID = sr.ID
 				}
-				if strings.EqualFold(sr.Name, rawQ) {
+				if srFold == q {
 					exactSeriesIDs = append(exactSeriesIDs, sr.ID)
 				}
 			} else if len(sr.MissingVolumes) == 0 {
@@ -571,14 +572,14 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			return map[string]any{"error": err.Error()}, nil
 		}
 		return map[string]any{
-				"updated":        true,
-				"id":             updated.ID,
-				"title":          updated.Title,
-				"reading_status": updated.ReadingStatus,
-			}, &UIAction{
-				Action:  "refresh",
-				Payload: map[string]any{"item_id": updated.ID},
-			}
+			"updated":        true,
+			"id":             updated.ID,
+			"title":          updated.Title,
+			"reading_status": updated.ReadingStatus,
+		}, &UIAction{
+			Action:  "refresh",
+			Payload: map[string]any{"item_id": updated.ID},
+		}
 
 	default:
 		return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil
@@ -664,6 +665,40 @@ func itemCandidates(items []db.Item) []map[string]any {
 		})
 	}
 	return out
+}
+
+func foldLatin(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		switch r {
+		case 'à', 'á', 'â', 'ã', 'ä', 'å':
+			b.WriteByte('a')
+		case 'æ':
+			b.WriteString("ae")
+		case 'ç':
+			b.WriteByte('c')
+		case 'è', 'é', 'ê', 'ë':
+			b.WriteByte('e')
+		case 'ì', 'í', 'î', 'ï':
+			b.WriteByte('i')
+		case 'ñ':
+			b.WriteByte('n')
+		case 'ò', 'ó', 'ô', 'õ', 'ö', 'ø':
+			b.WriteByte('o')
+		case 'œ':
+			b.WriteString("oe")
+		case 'ù', 'ú', 'û', 'ü':
+			b.WriteByte('u')
+		case 'ý', 'ÿ':
+			b.WriteByte('y')
+		case 'ß':
+			b.WriteString("ss")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func locationCandidates(locs []db.Location) []map[string]any {

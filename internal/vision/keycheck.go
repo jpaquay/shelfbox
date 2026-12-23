@@ -15,6 +15,8 @@ import (
 
 const DefaultGeminiRESTBaseURL = "https://generativelanguage.googleapis.com"
 
+var probeHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 // KeyProbeResult describes the live validation outcome and detected billing tier of an AI Studio API key.
 type KeyProbeResult struct {
 	Valid                  bool   `json:"valid"`
@@ -42,7 +44,7 @@ func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) Ke
 		host = strings.TrimRight(strings.TrimSpace(baseURL[0]), "/")
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := probeHTTPClient
 	fp := crypto.Fingerprint(apiKey)
 
 	statusH, bodyH, errH := probeModel(ctx, client, host, apiKey, config.DefaultVisionModel)

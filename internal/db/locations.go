@@ -10,7 +10,7 @@ import (
 
 // ListLocations returns all locations enriched with breadcrumb paths and direct/recursive item counts.
 func (s *SQLiteStore) ListLocations(ctx context.Context) ([]Location, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT l.id, l.name, l.description, COALESCE(l.parent_id, ''), l.created_at, l.updated_at,
 		       COUNT(i.id) AS direct_count
 		FROM locations l
@@ -196,8 +196,53 @@ func (s *SQLiteStore) DeleteLocation(ctx context.Context, id string) error {
 	return nil
 }
 
+// locationPathsMap resolves location IDs to breadcrumb paths without joining the items table.
+func (s *SQLiteStore) locationPathsMap(ctx context.Context) (map[string]string, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT id, name, COALESCE(parent_id, '') FROM locations`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type node struct {
+		name     string
+		parentID string
+	}
+	nodes := make(map[string]node)
+	for rows.Next() {
+		var id, name, parentID string
+		if err := rows.Scan(&id, &name, &parentID); err != nil {
+			return nil, err
+		}
+		nodes[id] = node{name: name, parentID: parentID}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	paths := make(map[string]string, len(nodes))
+	for id := range nodes {
+		var parts []string
+		cur := id
+		seen := make(map[string]bool)
+		for cur != "" && !seen[cur] {
+			seen[cur] = true
+			n, ok := nodes[cur]
+			if !ok {
+				break
+			}
+			parts = append(parts, n.name)
+			cur = n.parentID
+		}
+		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+			parts[i], parts[j] = parts[j], parts[i]
+		}
+		paths[id] = strings.Join(parts, " › ")
+	}
+	return paths, nil
+}
+
 func (s *SQLiteStore) locationSubtreeIDs(ctx context.Context, rootID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(parent_id, '') FROM locations`)
+	rows, err := s.readDB.QueryContext(ctx, `SELECT id, COALESCE(parent_id, '') FROM locations`)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 	"github.com/jpaquay/shelfbox/internal/enrich"
@@ -208,8 +209,6 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 	s.handleGetSettings(w, r)
 }
 
-const maxBulkEnrichBatch = 100
-
 func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	if s.Enrich == nil {
 		writeError(w, http.StatusServiceUnavailable, "enrichment disabled")
@@ -225,7 +224,10 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	limit := maxBulkEnrichBatch
+	limit := s.Cfg.EnrichMissingBatchLimit
+	if limit <= 0 {
+		limit = config.DefaultEnrichMissingBatchLimit
+	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n < limit {
 			limit = n
@@ -236,12 +238,25 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	_, keySource, _, _, _ := s.resolveGeminiConfig(r.Context())
+	capped := len(ids) >= limit
+	if keySource != "settings" && s.Cfg.ServerDailyEnrichCap > 0 && len(ids) > 0 {
+		allowed := s.Enrich.ReserveDailyBulk(s.Cfg.ServerDailyEnrichCap, len(ids))
+		if allowed == 0 {
+			writeCodeError(w, http.StatusTooManyRequests, "SERVER_DAILY_CAP_REACHED", "Daily server bulk enrichment cap reached. Connect your own Gemini API key in Settings or try again tomorrow.")
+			return
+		}
+		if allowed < len(ids) {
+			ids = ids[:allowed]
+			capped = true
+		}
+	}
 	for _, id := range ids {
 		s.Enrich.Enqueue(r.Context(), id)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"queued": len(ids),
-		"capped": len(ids) >= limit,
+		"capped": capped,
 	})
 }
 
@@ -398,6 +413,10 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unsupported image format")
 		return
 	}
+	if _, _, bErr := vision.ValidateImageBounds(imageBytes, vision.MaxVisionImageDim, vision.MaxVisionImagePixels); bErr != nil {
+		writeCodeError(w, http.StatusBadRequest, "IMAGE_TOO_LARGE", bErr.Error())
+		return
+	}
 
 	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "scan")
 	if block != nil {
@@ -551,6 +570,10 @@ func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.Store.BackupTo(r.Context(), tmpFile); err != nil {
 		writeStoreError(w, err)
+		return
+	}
+	if err := db.StripSettingFromSQLiteFile(r.Context(), tmpFile, settingGeminiKey, settingGeminiFingerprint, settingGeminiTier, settingGeminiKeyStatus); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to sanitize database backup")
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-sqlite3")

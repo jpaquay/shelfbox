@@ -101,16 +101,26 @@ func pickCandidateISBN(edited ItemInput) string {
 }
 
 func sanitizeFTSQuery(q string) string {
-	q = strings.TrimSpace(q)
-	if q == "" {
+	var cleaned strings.Builder
+	cleaned.Grow(len(q))
+	for _, r := range q {
+		if r == '"' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			cleaned.WriteByte(' ')
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	fields := strings.Fields(cleaned.String())
+	if len(fields) == 0 {
 		return ""
 	}
-	fields := strings.Fields(q)
 	var terms []string
 	for _, f := range fields {
-		f = strings.ReplaceAll(f, `"`, "")
 		f = strings.TrimSpace(f)
-		if f != "" {
+		if f != "" && hasAlnum(f) {
 			terms = append(terms, `"`+f+`"*`)
 		}
 	}
@@ -378,7 +388,7 @@ func (s *SQLiteStore) DeleteItem(ctx context.Context, id string) error {
 
 // SetItemEnrichment updates cover/summary enrichment fields without touching user fields unless empty.
 func (s *SQLiteStore) SetItemEnrichment(ctx context.Context, id, coverPath, coverSourceURL, summary, isbn10, isbn13, publisher string, year, pageCount *int, status, errMsg string) error {
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE items SET
 			cover_path = CASE WHEN ? != '' THEN ? ELSE cover_path END,
 			cover_source_url = CASE WHEN ? != '' THEN ? ELSE cover_source_url END,
@@ -403,7 +413,14 @@ func (s *SQLiteStore) SetItemEnrichment(ctx context.Context, id, coverPath, cove
 		pageCount, pageCount,
 		status, errMsg, nowRFC3339(), id,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetItemCover explicitly sets an item's local cover path.
@@ -586,7 +603,7 @@ func (s *SQLiteStore) ListItemsNeedingEnrichment(ctx context.Context, limit int)
 	if limit <= 0 {
 		limit = 2000
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id FROM items
 		WHERE reading_status != 'wishlist' AND enrich_status != 'failed' AND (cover_path = '' OR summary = '')
 		ORDER BY CASE WHEN isbn13 != '' OR isbn10 != '' THEN 0 ELSE 1 END, updated_at DESC
@@ -610,7 +627,7 @@ func (s *SQLiteStore) ListItemsNeedingEnrichment(ctx context.Context, limit int)
 func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []any, orderSQL string, limit, offset int) ([]Item, int, error) {
 	var total int
 	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM items i %s`, whereSQL)
-	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -632,7 +649,7 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 		LIMIT ? OFFSET ?
 	`, whereSQL, orderSQL)
 
-	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+	rows, err := s.readDB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -669,7 +686,7 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 			it.PageCount = &v
 		}
 		if it.CoverPath != "" {
-			it.CoverURL = "/api/items/" + it.ID + "/cover"
+			it.CoverURL = CoverURLForItem(it.ID, it.CoverPath)
 		}
 		it.Labels = []Label{}
 		items = append(items, it)
@@ -683,12 +700,7 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 		return []Item{}, total, nil
 	}
 
-	locPaths := make(map[string]string)
-	if locs, err := s.ListLocations(ctx); err == nil {
-		for _, l := range locs {
-			locPaths[l.ID] = l.Path
-		}
-	}
+	locPaths, _ := s.locationPathsMap(ctx)
 
 	labelsByItem, err := s.fetchLabelsForItems(ctx, itemIDs)
 	if err != nil {
@@ -696,7 +708,7 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 	}
 
 	for i := range items {
-		if items[i].LocationID != "" {
+		if items[i].LocationID != "" && locPaths != nil {
 			items[i].LocationPath = locPaths[items[i].LocationID]
 		}
 		if lbs, ok := labelsByItem[items[i].ID]; ok {
@@ -725,7 +737,7 @@ func (s *SQLiteStore) fetchLabelsForItems(ctx context.Context, itemIDs []string)
 		WHERE il.item_id IN (%s)
 		ORDER BY lb.name COLLATE NOCASE ASC
 	`, strings.Join(placeholders, ","))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -743,7 +755,7 @@ func (s *SQLiteStore) fetchLabelsForItems(ctx context.Context, itemIDs []string)
 
 // ListSeries returns all series with owned, wishlist, and missing volume gap analysis.
 func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, name, item_type, publisher, expected_total, notes, created_at, updated_at
 		FROM series
 		ORDER BY name COLLATE NOCASE ASC
@@ -777,7 +789,7 @@ func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
 		return []Series{}, nil
 	}
 
-	itemRows, err := s.db.QueryContext(ctx, `
+	itemRows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, series_id, series_name, title, volume_num_sort, reading_status, cover_path
 		FROM items
 		WHERE series_id IS NOT NULL AND series_id != ''
@@ -800,7 +812,7 @@ func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
 			it.VolumeNumSort = &v
 		}
 		if it.CoverPath != "" {
-			it.CoverURL = "/api/items/" + it.ID + "/cover"
+			it.CoverURL = CoverURLForItem(it.ID, it.CoverPath)
 		}
 		bySeries[it.SeriesID] = append(bySeries[it.SeriesID], it)
 	}
@@ -818,7 +830,7 @@ func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
 func (s *SQLiteStore) GetSeries(ctx context.Context, id string) (*Series, error) {
 	var sr Series
 	var exp sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, name, item_type, publisher, expected_total, notes, created_at, updated_at
 		FROM series WHERE id = ?
 	`, id).Scan(&sr.ID, &sr.Name, &sr.ItemType, &sr.Publisher, &exp, &sr.Notes, &sr.CreatedAt, &sr.UpdatedAt)

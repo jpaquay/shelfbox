@@ -191,11 +191,12 @@ func Load() Config {
 
 	firestoreProj := getEnv("FIRESTORE_PROJECT_ID", getEnv("GOOGLE_CLOUD_PROJECT", ""))
 	firebaseProj := getEnv("FIREBASE_PROJECT_ID", firestoreProj)
-	vertexProj := getEnv("VERTEX_AI_PROJECT", getEnv("GOOGLE_CLOUD_PROJECT", firestoreProj))
-	vertexLoc := getEnv("VERTEX_AI_LOCATION", getEnv("GOOGLE_CLOUD_LOCATION", getEnv("GOOGLE_CLOUD_REGION", DefaultVertexLocation)))
+	vertexProj := getEnv("VERTEX_PROJECT_ID", getEnv("VERTEX_AI_PROJECT", getEnv("GOOGLE_CLOUD_PROJECT", firestoreProj)))
+	vertexLoc := getEnv("VERTEX_LOCATION", getEnv("VERTEX_AI_LOCATION", getEnv("GOOGLE_CLOUD_LOCATION", getEnv("GOOGLE_CLOUD_REGION", DefaultVertexLocation))))
 
-	aiBackend := normalizeAIBackend(os.Getenv("AI_BACKEND"))
-	if strings.TrimSpace(os.Getenv("AI_BACKEND")) == "" && getEnvBool("GOOGLE_GENAI_USE_VERTEXAI", false) {
+	rawBackend := getEnv("GEMINI_SERVER_BACKEND", os.Getenv("AI_BACKEND"))
+	aiBackend := normalizeAIBackend(rawBackend)
+	if strings.TrimSpace(rawBackend) == "" && getEnvBool("GOOGLE_GENAI_USE_VERTEXAI", false) {
 		aiBackend = "vertex"
 	}
 

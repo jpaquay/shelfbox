@@ -1,12 +1,15 @@
 package blob
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"cloud.google.com/go/storage"
@@ -87,15 +90,81 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 	}
 	defer r.Close()
 
-	data, err := io.ReadAll(io.LimitReader(r, 25<<20))
+	data, err := io.ReadAll(io.LimitReader(r, maxBlobReadBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) > maxBlobReadBytes {
+		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", filename, maxBlobReadBytes)
 	}
 	ct := r.Attrs.ContentType
 	if ct == "" {
 		ct = http.DetectContentType(data)
 	}
 	return data, ct, nil
+}
+
+// Stat returns GCS object metadata and ETag without downloading the object payload.
+func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, error) {
+	key, err := g.objectKey(ctx, kind, filename)
+	if err != nil {
+		return BlobMeta{}, err
+	}
+	attrs, err := g.client.Bucket(g.bucket).Object(key).Attrs(ctx)
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return BlobMeta{}, os.ErrNotExist
+		}
+		return BlobMeta{}, err
+	}
+	etag := ""
+	if len(attrs.MD5) > 0 {
+		etag = hex.EncodeToString(attrs.MD5)
+	} else if attrs.Etag != "" {
+		etag = strings.Trim(attrs.Etag, `"`)
+	} else if attrs.Generation != 0 {
+		etag = strconv.FormatInt(attrs.Generation, 10)
+	}
+	return BlobMeta{
+		ContentType: attrs.ContentType,
+		Size:        attrs.Size,
+		ETag:        etag,
+	}, nil
+}
+
+// OpenReader opens a streaming reader for the GCS object without buffering its entire payload.
+func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.ReadCloser, BlobMeta, error) {
+	key, err := g.objectKey(ctx, kind, filename)
+	if err != nil {
+		return nil, BlobMeta{}, err
+	}
+	r, err := g.client.Bucket(g.bucket).Object(key).NewReader(ctx)
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return nil, BlobMeta{}, os.ErrNotExist
+		}
+		return nil, BlobMeta{}, err
+	}
+	ct := r.Attrs.ContentType
+	size := r.Attrs.Size
+	if ct != "" {
+		return r, BlobMeta{ContentType: ct, Size: size}, nil
+	}
+	var hdr [512]byte
+	n, readErr := io.ReadFull(r, hdr[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		_ = r.Close()
+		return nil, BlobMeta{}, readErr
+	}
+	ct = http.DetectContentType(hdr[:n])
+	rc := struct {
+		io.Reader
+		io.Closer
+	}{
+		Reader: io.MultiReader(bytes.NewReader(hdr[:n]), r),
+		Closer: r,
+	}
+	return rc, BlobMeta{ContentType: ct, Size: size}, nil
 }
 
 // Exists reports whether the object exists in GCS.

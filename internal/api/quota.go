@@ -23,6 +23,7 @@ const (
 	settingVisionModel         = "vision_model"
 	settingSummaryModel        = "summary_model"
 	settingPreferredLanguage   = "preferred_language"
+	settingSessionRevokedAfter = "session_revoked_after"
 )
 
 // QuotaStatus summarizes the user's starter pack allowance and BYOK key state (never returning raw keys).
@@ -100,10 +101,24 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 		UserKeyFingerprint: fp,
 		UserKeyTier:        tier,
 		UserKeyStatus:      status,
-		ServerKeyAvailable: s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "",
+		ServerKeyAvailable: (s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "") || s.ServerTarget.IsVertex(),
 		Unlimited:          s.isUnlimitedUser(ctx),
 		QuotaEnforced:      s.Cfg.AuthMode == "firebase",
 	}
+}
+
+func (s *Server) userQuotaLock(uid string) *sync.Mutex {
+	s.userQuotaMu.Lock()
+	defer s.userQuotaMu.Unlock()
+	if s.userQuotaLocks == nil {
+		s.userQuotaLocks = make(map[string]*sync.Mutex)
+	}
+	mu := s.userQuotaLocks[uid]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.userQuotaLocks[uid] = mu
+	}
+	return mu
 }
 
 func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kind string) (apiKey string, keySource string, commit func(), release func(), block *quotaBlockError) {
@@ -117,7 +132,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 			Message:    "Your saved Gemini API key could not be decrypted. Please re-enter or remove it in Settings.",
 		}
 	}
-	if strings.TrimSpace(apiKey) == "" {
+	if strings.TrimSpace(apiKey) == "" && keySource != "vertex" {
 		return "", "", noop, noop, &quotaBlockError{
 			HTTPStatus: http.StatusPreconditionRequired,
 			Code:       "GEMINI_KEY_REQUIRED",
@@ -136,7 +151,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		return apiKey, keySource, noop, noop, nil
 	}
 
-	// Server-hosted key path ("env")
+	// Server-hosted key / Vertex ADC path ("env" or "vertex")
 	if s.Cfg.AuthMode != "firebase" {
 		return apiKey, keySource, noop, noop, nil
 	}
@@ -181,24 +196,32 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		capMsg = "Shared starter voice capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
 	}
 
-	// Atomically check persisted usage + in-flight reservations to prevent concurrent TOCTOU bypasses.
+	// Per-UID lock serializes store read+write without blocking unrelated users across Firestore RPCs.
+	uidMu := s.userQuotaLock(uid)
+	uidMu.Lock()
+	used := s.getIntSetting(ctx, settingKey)
+
 	slotKey := uid + ":" + kind
 	s.quotaMu.Lock()
 	if s.inFlightStarter == nil {
 		s.inFlightStarter = make(map[string]int)
 	}
-	used := s.getIntSetting(ctx, settingKey)
+	if s.inFlightDaily == nil {
+		s.inFlightDaily = make(map[string]int)
+	}
 	inFlight := s.inFlightStarter[slotKey]
 	if limit > 0 && used+inFlight >= limit {
 		s.quotaMu.Unlock()
+		uidMu.Unlock()
 		return "", "", noop, noop, &quotaBlockError{
 			HTTPStatus: http.StatusPaymentRequired,
 			Code:       "STARTER_QUOTA_EXCEEDED",
 			Message:    exceededMsg,
 		}
 	}
-	if dailyLimiter != nil && !dailyLimiter.Allow(dailyKey) {
+	if dailyLimiter != nil && dailyLimiter.Remaining(dailyKey) <= s.inFlightDaily[dailyKey] {
 		s.quotaMu.Unlock()
+		uidMu.Unlock()
 		return "", "", noop, noop, &quotaBlockError{
 			HTTPStatus: http.StatusServiceUnavailable,
 			Code:       "SERVER_DAILY_CAP_REACHED",
@@ -206,22 +229,38 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		}
 	}
 	s.inFlightStarter[slotKey] = inFlight + 1
+	if dailyLimiter != nil {
+		s.inFlightDaily[dailyKey]++
+	}
 	s.quotaMu.Unlock()
+	uidMu.Unlock()
 
 	var finalizeOnce sync.Once
 	releaseSlot := func(persist bool) {
 		finalizeOnce.Do(func() {
-			s.quotaMu.Lock()
-			defer s.quotaMu.Unlock()
 			if persist {
+				uidMu.Lock()
 				cur := s.getIntSetting(ctx, settingKey)
 				_ = s.Store.SetSetting(ctx, settingKey, strconv.Itoa(cur+1))
+				uidMu.Unlock()
+			}
+			s.quotaMu.Lock()
+			if persist && dailyLimiter != nil {
+				dailyLimiter.Allow(dailyKey)
+			}
+			if dailyLimiter != nil {
+				if d := s.inFlightDaily[dailyKey]; d <= 1 {
+					delete(s.inFlightDaily, dailyKey)
+				} else {
+					s.inFlightDaily[dailyKey] = d - 1
+				}
 			}
 			if n := s.inFlightStarter[slotKey]; n <= 1 {
 				delete(s.inFlightStarter, slotKey)
 			} else {
 				s.inFlightStarter[slotKey] = n - 1
 			}
+			s.quotaMu.Unlock()
 		})
 	}
 	commit = func() { releaseSlot(true) }

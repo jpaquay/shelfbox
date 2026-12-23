@@ -40,7 +40,7 @@ export function getLocale() {
   return currentLocale;
 }
 
-export function t(key, vars = {}) {
+export function t(key, vars = {}, { escapeHtmlVars = false } = {}) {
   const dict = DICTIONARIES[currentLocale] || DICTIONARIES.en;
   let str = Object.prototype.hasOwnProperty.call(dict, key)
     ? dict[key]
@@ -48,10 +48,23 @@ export function t(key, vars = {}) {
 
   if (vars && typeof vars === 'object') {
     for (const [k, v] of Object.entries(vars)) {
-      str = str.replaceAll(`{${k}}`, v === null || v === undefined ? '' : String(v));
+      let val = v === null || v === undefined ? '' : String(v);
+      if (escapeHtmlVars) {
+        val = val
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;')
+          .replaceAll("'", '&#39;');
+      }
+      str = str.replaceAll(`{${k}}`, val);
     }
   }
   return str;
+}
+
+export function tHtml(key, vars = {}) {
+  return t(key, vars, { escapeHtmlVars: true });
 }
 
 export function applyStaticTranslations(root = document) {

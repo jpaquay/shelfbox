@@ -40,11 +40,11 @@ func TestLocationsTreeAndSubtreeFilter(t *testing.T) {
 	}
 
 	_, err = st.CreateItem(ctx, ItemInput{
-		Title:      "Le Secret de l'Espadon",
-		SeriesName: "Blake et Mortimer",
+		Title:        "Le Secret de l'Espadon",
+		SeriesName:   "Blake et Mortimer",
 		VolumeNumber: "1",
-		ItemType:   "comic",
-		LocationID: shelf1.ID,
+		ItemType:     "comic",
+		LocationID:   shelf1.ID,
 	})
 	if err != nil {
 		t.Fatalf("CreateItem: %v", err)
@@ -436,6 +436,45 @@ func TestConfirmScanCandidatePreservesISBN10(t *testing.T) {
 	}
 	if got.ISBN != "2205000969" {
 		t.Fatalf("expected preserved ISBN10 2205000969, got %q", got.ISBN)
+	}
+}
+
+func TestFTSSpecialCharactersNULAndPunctuation(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	item, err := st.CreateItem(ctx, ItemInput{
+		Title:        "Astérix - Le Gaulois: Tome 1",
+		SeriesName:   "Astérix",
+		VolumeNumber: "1",
+		Authors:      "René Goscinny",
+		ItemType:     "comic",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Punctuation tokens like "-", "*", ":" or NUL bytes must never crash or zero out results.
+	for _, q := range []string{
+		"Asterix - Le Gaulois",
+		"Asterix * :",
+		`Tome: "1"`,
+		"Asterix\x00Le",
+	} {
+		items, total, err := st.ListItems(ctx, ItemFilter{Query: q})
+		if err != nil {
+			t.Fatalf("ListItems(%q) unexpected error: %v", q, err)
+		}
+		if total != 1 || len(items) != 1 || items[0].ID != item.ID {
+			t.Fatalf("ListItems(%q) = total=%d len=%d, want 1 match (%s)", q, total, len(items), item.ID)
+		}
+	}
+
+	// Pure NUL or pure punctuation queries must not error.
+	for _, q := range []string{"\x00", "---", "***", `"""`} {
+		if _, _, err := st.ListItems(ctx, ItemFilter{Query: q}); err != nil {
+			t.Fatalf("ListItems(%q) unexpected error: %v", q, err)
+		}
 	}
 }
 

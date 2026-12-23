@@ -3,7 +3,7 @@
  * ShelfBox Read-Only Live Smoke Auditor (zero dependencies).
  *
  * Usage:
- *   node scripts/audit_live_site.mjs --base-url https://shelfbox.example.com [--json|--markdown] [--timeout-ms 8000]
+ *   node scripts/audit_live_site.mjs --base-url https://shelfbox.example.com [--liveness-path /livez] [--json|--markdown] [--timeout-ms 8000]
  */
 
 import { pathToFileURL } from 'node:url';
@@ -11,9 +11,19 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_TIMEOUT_MS = 8000;
 const MIN_TIMEOUT_MS = 500;
 const MAX_TIMEOUT_MS = 30000;
+const DEFAULT_LIVENESS_PATH = '/livez';
+
+function normalizePath(rawPath, flagName) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed || /\s/.test(trimmed) || trimmed.includes('..') || trimmed.includes('://')) {
+    throw new Error(`Invalid ${flagName}: ${rawPath}`);
+  }
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
 
 export function parseArgs(argv) {
   let baseUrl = '';
+  let livenessPath = DEFAULT_LIVENESS_PATH;
   let format = 'text';
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let help = false;
@@ -27,6 +37,11 @@ export function parseArgs(argv) {
       i += 1;
     } else if (arg.startsWith('--base-url=')) {
       baseUrl = arg.slice('--base-url='.length);
+    } else if (arg === '--liveness-path') {
+      livenessPath = normalizePath(argv[i + 1] ?? '', '--liveness-path');
+      i += 1;
+    } else if (arg.startsWith('--liveness-path=')) {
+      livenessPath = normalizePath(arg.slice('--liveness-path='.length), '--liveness-path');
     } else if (arg === '--json') {
       format = 'json';
     } else if (arg === '--markdown' || arg === '--md') {
@@ -42,7 +57,7 @@ export function parseArgs(argv) {
   }
 
   if (help) {
-    return { help: true, baseUrl: '', format, timeoutMs };
+    return { help: true, baseUrl: '', livenessPath, format, timeoutMs };
   }
 
   if (!baseUrl) {
@@ -66,7 +81,7 @@ export function parseArgs(argv) {
   }
 
   const normalizedBaseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
-  return { help: false, baseUrl: normalizedBaseUrl, format, timeoutMs };
+  return { help: false, baseUrl: normalizedBaseUrl, livenessPath, format, timeoutMs };
 }
 
 function getHeader(headers, name) {
@@ -83,7 +98,7 @@ function getHeader(headers, name) {
   return '';
 }
 
-async function boundedGet(url, timeoutMs, fetchImpl) {
+async function boundedGet(url, timeoutMs, fetchImpl, accept = 'application/json') {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
   const startedAt = Date.now();
@@ -92,7 +107,7 @@ async function boundedGet(url, timeoutMs, fetchImpl) {
       method: 'GET',
       redirect: 'manual',
       headers: {
-        Accept: 'application/json',
+        Accept: accept,
         'User-Agent': 'shelfbox-live-smoke-auditor/1.0',
       },
       signal: controller.signal,
@@ -121,90 +136,151 @@ function parseHstsMaxAge(headerVal) {
   return match ? Number(match[1]) : -1;
 }
 
+function parseCSP(headerVal) {
+  const directives = new Map();
+  for (const part of String(headerVal || '').split(';')) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    directives.set(tokens[0].toLowerCase(), tokens.slice(1).map((t) => t.toLowerCase()));
+  }
+  return directives;
+}
+
+function isStrictNoCache(cacheControlHeader) {
+  const directives = String(cacheControlHeader || '')
+    .split(',')
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  if (directives.length === 0) return false;
+  const hasRevalidate = directives.includes('no-cache') || directives.includes('no-store');
+  if (!hasRevalidate || directives.includes('immutable')) return false;
+  for (const d of directives) {
+    const maxAgeMatch = d.match(/^max-age=(\d+)$/);
+    if (maxAgeMatch && Number(maxAgeMatch[1]) > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isJsonStatusResponse(res, expectedStatusValue) {
+  if (!res || !res.ok || res.status !== 200) return false;
+  const ct = getHeader(res.headers, 'content-type').toLowerCase();
+  if (!ct.includes('application/json')) return false;
+  try {
+    const body = JSON.parse(res.text);
+    return body !== null && body.status === expectedStatusValue;
+  } catch {
+    return false;
+  }
+}
+
+function evaluateJsonProbe(id, res, expectedStatusValue) {
+  if (!res.ok) {
+    return {
+      id,
+      passed: false,
+      detail: `Request failed: ${res.error}`,
+      latencyMs: res.latencyMs,
+    };
+  }
+  const ct = getHeader(res.headers, 'content-type').toLowerCase();
+  const ok = isJsonStatusResponse(res, expectedStatusValue);
+  return {
+    id,
+    passed: ok,
+    status: res.status,
+    detail: ok
+      ? `HTTP 200 JSON {"status":"${expectedStatusValue}"}`
+      : `Expected HTTP 200 JSON {"status":"${expectedStatusValue}"}, got HTTP ${res.status} (${ct || 'no content-type'})`,
+    latencyMs: res.latencyMs,
+  };
+}
+
+function evaluateNoCacheAsset(id, res, expectedMimeFragment, label) {
+  if (!res.ok) {
+    return {
+      id,
+      passed: false,
+      detail: `Request failed: ${res.error}`,
+      latencyMs: res.latencyMs,
+    };
+  }
+  const ct = getHeader(res.headers, 'content-type').toLowerCase();
+  const cc = getHeader(res.headers, 'cache-control');
+  const ok = res.status === 200 && ct.includes(expectedMimeFragment) && isStrictNoCache(cc);
+  return {
+    id,
+    passed: ok,
+    status: res.status,
+    detail: ok
+      ? `${label}: HTTP 200 (${ct}) with Cache-Control: ${cc}`
+      : `${label}: expected HTTP 200 (${expectedMimeFragment}) with Cache-Control: no-cache, got HTTP ${res.status} (${ct || 'no content-type'}, Cache-Control: "${cc || 'absent'}")`,
+    latencyMs: res.latencyMs,
+  };
+}
+
+function selectHeaderSource(candidates) {
+  for (const cand of candidates) {
+    if (cand.res && cand.res.ok && cand.res.status === 200 && cand.validType) {
+      return { headers: cand.res.headers, label: cand.label };
+    }
+  }
+  for (const cand of candidates) {
+    if (cand.res && cand.res.ok && cand.res.status !== 404) {
+      return { headers: cand.res.headers, label: cand.label };
+    }
+  }
+  return { headers: null, label: 'none (all endpoints returned 404 or failed)' };
+}
+
 export async function runAudit({
   baseUrl,
+  livenessPath = DEFAULT_LIVENESS_PATH,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
 }) {
   const parsedBase = new URL(baseUrl);
   const normalizedBase = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, '')}`;
+  const cleanLivenessPath = normalizePath(livenessPath, '--liveness-path');
+  const livenessId = cleanLivenessPath.replace(/^\/+/, '') || 'livez';
   const isHttps = parsedBase.protocol === 'https:';
   const checks = [];
 
-  // 1. GET /healthz
-  const healthRes = await boundedGet(`${normalizedBase}/healthz`, timeoutMs, fetchImpl);
-  if (!healthRes.ok) {
-    checks.push({
-      id: 'healthz',
-      passed: false,
-      detail: `Request failed: ${healthRes.error}`,
-      latencyMs: healthRes.latencyMs,
-    });
-  } else {
-    let body = null;
-    try {
-      body = JSON.parse(healthRes.text);
-    } catch {
-      body = null;
-    }
-    const ct = getHeader(healthRes.headers, 'content-type').toLowerCase();
-    const ok =
-      healthRes.status === 200 &&
-      ct.includes('application/json') &&
-      body !== null &&
-      body.status === 'ok';
-    checks.push({
-      id: 'healthz',
-      passed: ok,
-      status: healthRes.status,
-      detail: ok
-        ? 'HTTP 200 JSON {"status":"ok"}'
-        : `Expected HTTP 200 JSON {"status":"ok"}, got HTTP ${healthRes.status} (${ct || 'no content-type'})`,
-      latencyMs: healthRes.latencyMs,
-    });
-  }
+  // 1. Liveness & readiness probes (run concurrently with SPA/SW/API probes)
+  const [liveRes, readyRes, rootRes, swRes, itemsRes] = await Promise.all([
+    boundedGet(`${normalizedBase}${cleanLivenessPath}`, timeoutMs, fetchImpl, 'application/json'),
+    boundedGet(`${normalizedBase}/readyz`, timeoutMs, fetchImpl, 'application/json'),
+    boundedGet(`${normalizedBase}/`, timeoutMs, fetchImpl, 'text/html,application/xhtml+xml'),
+    boundedGet(`${normalizedBase}/sw.js`, timeoutMs, fetchImpl, 'application/javascript,*/*'),
+    boundedGet(`${normalizedBase}/api/items`, timeoutMs, fetchImpl, 'application/json'),
+  ]);
 
-  // 2. GET /readyz
-  const readyRes = await boundedGet(`${normalizedBase}/readyz`, timeoutMs, fetchImpl);
-  if (!readyRes.ok) {
-    checks.push({
-      id: 'readyz',
-      passed: false,
-      detail: `Request failed: ${readyRes.error}`,
-      latencyMs: readyRes.latencyMs,
-    });
-  } else {
-    let body = null;
-    try {
-      body = JSON.parse(readyRes.text);
-    } catch {
-      body = null;
-    }
-    const ct = getHeader(readyRes.headers, 'content-type').toLowerCase();
-    const ok =
-      readyRes.status === 200 &&
-      ct.includes('application/json') &&
-      body !== null &&
-      body.status === 'ready';
-    checks.push({
-      id: 'readyz',
-      passed: ok,
-      status: readyRes.status,
-      detail: ok
-        ? 'HTTP 200 JSON {"status":"ready"}'
-        : `Expected HTTP 200 JSON {"status":"ready"}, got HTTP ${readyRes.status} (${ct || 'no content-type'})`,
-      latencyMs: readyRes.latencyMs,
-    });
-  }
+  checks.push(evaluateJsonProbe(livenessId, liveRes, 'ok'));
+  checks.push(evaluateJsonProbe('readyz', readyRes, 'ready'));
 
-  // 3. Security headers (evaluated from /healthz response)
-  const hdrs = healthRes.ok ? healthRes.headers : null;
+  // 2. Security headers (evaluated from an app-served endpoint, never a GFE 404)
+  const { headers: hdrs, label: hdrSourceLabel } = selectHeaderSource([
+    { label: cleanLivenessPath, res: liveRes, validType: isJsonStatusResponse(liveRes, 'ok') },
+    { label: '/readyz', res: readyRes, validType: isJsonStatusResponse(readyRes, 'ready') },
+    {
+      label: '/',
+      res: rootRes,
+      validType: rootRes.ok && getHeader(rootRes.headers, 'content-type').toLowerCase().includes('text/html'),
+    },
+    {
+      label: '/sw.js',
+      res: swRes,
+      validType: swRes.ok && getHeader(swRes.headers, 'content-type').toLowerCase().includes('javascript'),
+    },
+    { label: '/api/items', res: itemsRes, validType: itemsRes.ok && itemsRes.status === 401 },
+  ]);
 
-  // 3a. HSTS
+  // 2a. HSTS
   const hsts = getHeader(hdrs, 'strict-transport-security');
   const hstsMaxAge = parseHstsMaxAge(hsts);
   if (!hdrs) {
-    checks.push({ id: 'header-hsts', passed: false, detail: 'No response headers available from /healthz' });
+    checks.push({ id: 'header-hsts', passed: false, detail: `No app response headers available (${hdrSourceLabel})` });
   } else if (!isHttps) {
     checks.push({
       id: 'header-hsts',
@@ -217,47 +293,54 @@ export async function runAudit({
       id: 'header-hsts',
       passed: ok,
       detail: ok
-        ? `Strict-Transport-Security: ${hsts}`
-        : `Missing or weak Strict-Transport-Security (got "${hsts || 'absent'}")`,
+        ? `Strict-Transport-Security (${hdrSourceLabel}): ${hsts}`
+        : `Missing or weak Strict-Transport-Security on ${hdrSourceLabel} (got "${hsts || 'absent'}")`,
     });
   }
 
-  // 3b. X-Content-Type-Options: nosniff
+  // 2b. X-Content-Type-Options: nosniff
   const xcto = getHeader(hdrs, 'x-content-type-options');
   const xctoOk = xcto.toLowerCase() === 'nosniff';
   checks.push({
     id: 'header-nosniff',
     passed: xctoOk,
     detail: xctoOk
-      ? `X-Content-Type-Options: ${xcto}`
-      : `Expected X-Content-Type-Options: nosniff, got "${xcto || 'absent'}"`,
+      ? `X-Content-Type-Options (${hdrSourceLabel}): ${xcto}`
+      : `Expected X-Content-Type-Options: nosniff on ${hdrSourceLabel}, got "${xcto || 'absent'}"`,
   });
 
-  // 3c. Content-Security-Policy
+  // 2c. Content-Security-Policy (strict directives)
   const csp = getHeader(hdrs, 'content-security-policy');
-  const hasDefaultSrc = /\bdefault-src\b/i.test(csp);
-  const hasFrameAncestors = /\bframe-ancestors\s+'none'/i.test(csp) || /\bframe-ancestors\s+'self'/i.test(csp);
-  const cspOk = Boolean(csp) && hasDefaultSrc && hasFrameAncestors;
+  const cspMap = parseCSP(csp);
+  const hasDirectiveToken = (name, token) => (cspMap.get(name) || []).includes(token);
+  const missingCsp = [];
+  if (!cspMap.has('default-src')) missingCsp.push('default-src');
+  if (!hasDirectiveToken('frame-ancestors', "'none'")) missingCsp.push("frame-ancestors 'none'");
+  if (!hasDirectiveToken('object-src', "'none'")) missingCsp.push("object-src 'none'");
+  if (!hasDirectiveToken('base-uri', "'self'")) missingCsp.push("base-uri 'self'");
+  if (!hasDirectiveToken('form-action', "'self'")) missingCsp.push("form-action 'self'");
+  const cspOk = Boolean(hdrs) && missingCsp.length === 0;
   checks.push({
     id: 'header-csp',
     passed: cspOk,
     detail: cspOk
-      ? 'Content-Security-Policy present with default-src and frame-ancestors'
-      : `Missing or incomplete Content-Security-Policy (got "${csp ? csp.slice(0, 80) : 'absent'}")`,
+      ? `Content-Security-Policy (${hdrSourceLabel}) enforces default-src, frame-ancestors 'none', object-src 'none', base-uri 'self', form-action 'self'`
+      : `CSP on ${hdrSourceLabel} missing [${missingCsp.join(', ')}] (got "${csp ? csp.slice(0, 80) : 'absent'}")`,
   });
 
-  // 3d. Frame protection (X-Frame-Options: DENY or CSP frame-ancestors)
+  // 2d. Strict Frame protection (requires BOTH X-Frame-Options: DENY AND CSP frame-ancestors 'none')
   const xfo = getHeader(hdrs, 'x-frame-options');
-  const frameOk = xfo.toUpperCase() === 'DENY' || hasFrameAncestors;
+  const hasFrameAncestorsNone = hasDirectiveToken('frame-ancestors', "'none'");
+  const frameOk = xfo.toUpperCase() === 'DENY' && hasFrameAncestorsNone;
   checks.push({
     id: 'header-frame-protection',
     passed: frameOk,
     detail: frameOk
-      ? `Frame protection enforced (X-Frame-Options: ${xfo || 'absent'}, frame-ancestors: ${hasFrameAncestors ? 'yes' : 'no'})`
-      : `Expected X-Frame-Options: DENY or CSP frame-ancestors, got X-Frame-Options="${xfo || 'absent'}"`,
+      ? `Strict frame protection enforced on ${hdrSourceLabel} (X-Frame-Options: DENY + CSP frame-ancestors 'none')`
+      : `Expected X-Frame-Options: DENY and CSP frame-ancestors 'none' on ${hdrSourceLabel}, got X-Frame-Options="${xfo || 'absent'}", frame-ancestors='none'=${hasFrameAncestorsNone}`,
   });
 
-  // 3e. Referrer-Policy
+  // 2e. Referrer-Policy
   const referrerPolicy = getHeader(hdrs, 'referrer-policy');
   const allowedReferrerPolicies = new Set([
     'no-referrer',
@@ -270,12 +353,53 @@ export async function runAudit({
     id: 'header-referrer-policy',
     passed: rpOk,
     detail: rpOk
-      ? `Referrer-Policy: ${referrerPolicy}`
-      : `Missing or weak Referrer-Policy (got "${referrerPolicy || 'absent'}")`,
+      ? `Referrer-Policy (${hdrSourceLabel}): ${referrerPolicy}`
+      : `Missing or weak Referrer-Policy on ${hdrSourceLabel} (got "${referrerPolicy || 'absent'}")`,
   });
 
-  // 4. Unauthenticated GET /api/items -> 401 fail-closed
-  const itemsRes = await boundedGet(`${normalizedBase}/api/items`, timeoutMs, fetchImpl);
+  // 2f. Permissions-Policy
+  const permissionsPolicy = getHeader(hdrs, 'permissions-policy');
+  const ppLower = permissionsPolicy.toLowerCase();
+  const ppOk =
+    Boolean(permissionsPolicy) &&
+    ppLower.includes('geolocation=()') &&
+    !/=\s*\*|\(\s*\*\s*\)/.test(ppLower);
+  checks.push({
+    id: 'header-permissions-policy',
+    passed: ppOk,
+    detail: ppOk
+      ? `Permissions-Policy (${hdrSourceLabel}): ${permissionsPolicy}`
+      : `Missing or permissive Permissions-Policy on ${hdrSourceLabel} (got "${permissionsPolicy || 'absent'}")`,
+  });
+
+  // 2g. Cross-Origin-Opener-Policy
+  const coop = getHeader(hdrs, 'cross-origin-opener-policy');
+  const coopLower = coop.toLowerCase();
+  const coopOk = coopLower === 'same-origin-allow-popups' || coopLower === 'same-origin';
+  checks.push({
+    id: 'header-coop',
+    passed: coopOk,
+    detail: coopOk
+      ? `Cross-Origin-Opener-Policy (${hdrSourceLabel}): ${coop}`
+      : `Missing or weak Cross-Origin-Opener-Policy on ${hdrSourceLabel} (got "${coop || 'absent'}")`,
+  });
+
+  // 2h. Cross-Origin-Resource-Policy
+  const corp = getHeader(hdrs, 'cross-origin-resource-policy');
+  const corpOk = corp.toLowerCase() === 'same-origin';
+  checks.push({
+    id: 'header-corp',
+    passed: corpOk,
+    detail: corpOk
+      ? `Cross-Origin-Resource-Policy (${hdrSourceLabel}): ${corp}`
+      : `Expected Cross-Origin-Resource-Policy: same-origin on ${hdrSourceLabel}, got "${corp || 'absent'}"`,
+  });
+
+  // 3. SPA shell & Service Worker cache-control checks
+  checks.push(evaluateNoCacheAsset('spa-root-cache', rootRes, 'text/html', 'GET /'));
+  checks.push(evaluateNoCacheAsset('sw-js-cache', swRes, 'javascript', 'GET /sw.js'));
+
+  // 4. Unauthenticated GET /api/items -> 401 fail-closed + Cache-Control: no-store
   if (!itemsRes.ok) {
     checks.push({
       id: 'api-items-unauth-401',
@@ -305,6 +429,7 @@ export async function runAudit({
   return {
     ok: failed === 0,
     baseUrl: normalizedBase,
+    livenessPath: cleanLivenessPath,
     checkedAt: new Date().toISOString(),
     timeoutMs,
     summary: {
@@ -357,20 +482,21 @@ async function main() {
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     console.error(
-      'Usage: node scripts/audit_live_site.mjs --base-url https://... [--json|--markdown] [--timeout-ms 8000]'
+      'Usage: node scripts/audit_live_site.mjs --base-url https://... [--liveness-path /livez] [--json|--markdown] [--timeout-ms 8000]'
     );
     process.exit(2);
   }
 
   if (opts.help) {
     console.log(
-      'Usage: node scripts/audit_live_site.mjs --base-url https://... [--json|--markdown] [--timeout-ms 8000]'
+      'Usage: node scripts/audit_live_site.mjs --base-url https://... [--liveness-path /livez] [--json|--markdown] [--timeout-ms 8000]'
     );
     process.exit(0);
   }
 
   const report = await runAudit({
     baseUrl: opts.baseUrl,
+    livenessPath: opts.livenessPath,
     timeoutMs: opts.timeoutMs,
   });
 

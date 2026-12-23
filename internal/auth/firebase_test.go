@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -105,24 +106,37 @@ func TestFirebaseVerifierAndSessionMiddleware(t *testing.T) {
 		t.Fatalf("expected 401 for unauthenticated /api/items, got %d", rec.Code)
 	}
 
-	// 2. Public route /healthz allowed
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	protected.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for /healthz, got %d", rec.Code)
+	// 2. Public routes /healthz & /livez allowed
+	for _, pub := range []string{"/healthz", "/livez"} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, pub, nil)
+		protected.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d", pub, rec.Code)
+		}
 	}
 
-	// 3. Bearer token -> 200 + tenant UID injected
+	// IsEmailVerified must fail closed when no user is in context.
+	if IsEmailVerified(t.Context()) {
+		t.Fatal("expected IsEmailVerified(empty ctx) to fail closed (false)")
+	}
+	if !IsEmailVerified(WithUser(t.Context(), &User{UID: "u1", EmailVerified: true})) {
+		t.Fatal("expected IsEmailVerified to return true for verified user")
+	}
+
+	// 3. Bearer token -> 200 + tenant UID injected + fromBearer=true
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
 	req.Header.Set("Authorization", "Bearer "+validJWT)
+	if gotU, fromBearer, ok := mgr.UserFromRequestWithSource(req); !ok || !fromBearer || gotU.UID != "uid-abc" {
+		t.Fatalf("expected fromBearer=true & uid-abc, got u=%+v fromBearer=%v ok=%v", gotU, fromBearer, ok)
+	}
 	protected.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || seenUID != "uid-abc" {
 		t.Fatalf("expected 200 & uid-abc, got code=%d uid=%q", rec.Code, seenUID)
 	}
 
-	// 4. Signed session cookie -> 200 + tenant UID injected
+	// 4. Signed session cookie -> 200 + tenant UID injected + fromBearer=false
 	tok, err := mgr.SignToken(*u)
 	if err != nil {
 		t.Fatalf("SignToken: %v", err)
@@ -131,10 +145,35 @@ func TestFirebaseVerifierAndSessionMiddleware(t *testing.T) {
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
 	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: tok})
+	if gotU, fromBearer, ok := mgr.UserFromRequestWithSource(req); !ok || fromBearer || gotU.UID != "uid-abc" {
+		t.Fatalf("expected fromBearer=false & uid-abc, got u=%+v fromBearer=%v ok=%v", gotU, fromBearer, ok)
+	}
 	protected.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || seenUID != "uid-abc" {
 		t.Fatalf("expected 200 & uid-abc via cookie, got code=%d uid=%q", rec.Code, seenUID)
 	}
+
+	// 4b. Session revocation rejects tokens issued before cutoff while accepting newer tokens.
+	revokedCutoff := time.Now().Add(time.Millisecond).UnixNano()
+	mgr.IsSessionRevoked = func(_ context.Context, uid string, iatNano int64) bool {
+		return uid == "uid-abc" && iatNano < revokedCutoff
+	}
+	if _, _, ok := mgr.UserFromRequestWithSource(req); ok {
+		t.Fatal("expected revoked cookie to be rejected")
+	}
+	mgr.IsSessionRevoked = nil
+
+	// 4c. ForceSecureCookie sets Secure=true even on non-TLS HTTP requests.
+	mgr.ForceSecureCookie = true
+	cookieRec := httptest.NewRecorder()
+	if err := mgr.SetSessionCookie(cookieRec, httptest.NewRequest(http.MethodPost, "/api/auth/session", nil), *u); err != nil {
+		t.Fatalf("SetSessionCookie: %v", err)
+	}
+	cookies := cookieRec.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly {
+		t.Fatalf("expected Secure+HttpOnly cookie, got %+v", cookies)
+	}
+	mgr.ForceSecureCookie = false
 
 	// 5. Path traversal / double-slash normalization cannot bypass auth on /api or /ws.
 	for _, tricky := range []string{"/api//items", "/x/../api/items", "/ws/../ws/voice"} {

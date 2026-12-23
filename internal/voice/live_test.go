@@ -754,4 +754,91 @@ func TestToolsDisambiguationAndSeriesIDEscaping(t *testing.T) {
 	if res["total"] != 0 || ui != nil {
 		t.Fatalf("expected empty result for unknown location, got res=%+v ui=%+v", res, ui)
 	}
+
+	// 6. Accent-insensitive voice lookup for series & location
+	_, err = store.CreateLocation(ctx, "Bibliothèque Salon", "", "")
+	if err != nil {
+		t.Fatalf("CreateLocation accented: %v", err)
+	}
+	res, ui = ExecuteTool(ctx, store, "get_series_gaps", map[string]any{"series_name": "Asterix"})
+	if ui == nil || ui.Action != "navigate" {
+		t.Fatalf("expected accent-folded get_series_gaps match, got res=%+v ui=%+v", res, ui)
+	}
+	res, _ = ExecuteTool(ctx, store, "search_collection", map[string]any{"location_name": "Bibliotheque"})
+	if _, ambiguous := res["ambiguous"]; ambiguous || res["resolved_location"] != "Bibliothèque Salon" {
+		t.Fatalf("expected accent-folded location match, got res=%+v", res)
+	}
+}
+
+func TestVoiceKeepalivePingAndSessionContextCancel(t *testing.T) {
+	ctx := db.WithUserID(context.Background(), db.DefaultUserID)
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "ping.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 1. Verify keepalive Ping fires and tears down cleanly when client stops reading/responding.
+	svc := NewService(Config{
+		Model:        DefaultModel,
+		PingInterval: 25 * time.Millisecond,
+		PingTimeout:  30 * time.Millisecond,
+		ResolveKey: func(_ context.Context) (string, bool) {
+			return "test-key", true
+		},
+	}, store)
+
+	wsClosed := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(wsClosed)
+		svc.HandleWS(w, r)
+	}))
+	defer srv.Close()
+
+	// Raw TCP connection upgraded via WebSocket client that never calls Read() (won't answer Ping).
+	dialCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cConn, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer cConn.CloseNow()
+
+	select {
+	case <-wsClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected HandleWS to terminate on unresponsive keepalive ping timeout")
+	}
+
+	// 2. Verify liveBridge.Start uses sessionCtx so Stop cancels an in-flight upstream dial/read immediately.
+	dialStarted := make(chan struct{})
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(dialStarted)
+		<-r.Context().Done()
+	}))
+	defer hangSrv.Close()
+
+	outCh := newOutChannel(16)
+	bridge := newLiveBridge(context.Background(), Config{
+		Model:    DefaultModel,
+		Endpoint: "ws" + strings.TrimPrefix(hangSrv.URL, "http"),
+	}, store, aiclient.ForAPIKey("k"), "settings", outCh)
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- bridge.Start(context.Background(), DefaultVoice, "collection")
+	}()
+	<-dialStarted
+	bridge.Stop()
+
+	select {
+	case err := <-startErrCh:
+		if err == nil {
+			t.Fatal("expected Start to abort when Stop cancels sessionCtx")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start hung after Stop() despite sessionCtx cancellation")
+	}
+	bridge.Close()
+	outCh.Close()
 }

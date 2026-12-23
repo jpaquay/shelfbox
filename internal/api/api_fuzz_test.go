@@ -5,7 +5,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,6 +116,7 @@ func FuzzDecodeJSONAndOriginGuard(f *testing.F) {
 
 func FuzzListItemsQueryParsing(f *testing.F) {
 	f.Add("q=dune&item_type=book&limit=20&offset=0&loaned=true&sort=title")
+	f.Add("q=hello world&limit=10")
 	f.Add("limit=-1&offset=-999&loaned=maybe&sort=unknown")
 	f.Add("q=%00%ff%fe&limit=999999999999999999999&offset=abc")
 	f.Add("")
@@ -130,8 +130,8 @@ func FuzzListItemsQueryParsing(f *testing.F) {
 	srv := NewServer(config.Config{AuthMode: "none"}, store, nil, nil, nil)
 
 	f.Fuzz(func(t *testing.T, rawQuery string) {
-		u := &url.URL{Path: "/api/items", RawQuery: rawQuery}
-		req := httptest.NewRequest(http.MethodGet, u.String(), nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+		req.URL.RawQuery = rawQuery
 		rec := httptest.NewRecorder()
 		srv.handleListItems(rec, req)
 		switch rec.Code {
