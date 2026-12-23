@@ -71,6 +71,228 @@ type DetailedAnalyzer interface {
 	AnalyzeBookshelfDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) (*ScanResult, error)
 }
 
+// SingleItemTriage holds zero-token Pass 0 calibrated classification and routing telemetry
+// for single-book cover / barcode / spine identification via Gemini Decision 2.
+type SingleItemTriage struct {
+	Model            string  `json:"model"`
+	LatencyMs        int64   `json:"latency_ms"`
+	InputTokens      int     `json:"input_tokens"`
+	OutputTokens     int     `json:"output_tokens"`
+	ContainsBookProb float64 `json:"contains_book_prob"`
+	ShotSubject      string  `json:"shot_subject"`
+	SubjectConf      float64 `json:"subject_confidence"`
+	TextLegibility   string  `json:"text_legibility"`
+	LegibilityConf   float64 `json:"legibility_confidence"`
+	PrimaryMedia     string  `json:"primary_media"`
+	HasVisibleISBN   float64 `json:"has_visible_isbn"`
+	Route            string  `json:"route"`
+	ReaderModel      string  `json:"reader_model"`
+	Escalated        bool    `json:"escalated,omitempty"`
+}
+
+// SingleItemResult pairs a single detected book/comic with optional Decision 2 triage telemetry.
+type SingleItemResult struct {
+	Book   *DetectedBook     `json:"book"`
+	Triage *SingleItemTriage `json:"triage,omitempty"`
+}
+
+// SingleItemDetailedAnalyzer is an optional extension of Analyzer returning SingleItemTriage telemetry.
+type SingleItemDetailedAnalyzer interface {
+	Analyzer
+	IdentifySingleItemDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*SingleItemResult, error)
+}
+
+// TriageSingleItem runs Pass 0 on a single-book photo using Gemini Decision 2
+// (low-res image, zero output tokens) to route clear covers/barcodes to Gemini 3.5 Flash-Lite
+// and reserve Gemini 4 Helium for degraded, stylized, or single-spine shots.
+func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*SingleItemTriage, error) {
+	if g.runSingleTriageFunc != nil {
+		return g.runSingleTriageFunc(ctx, imageBytes, mimeType, apiKey)
+	}
+	target, err := g.resolveTarget(apiKey)
+	if err != nil {
+		return nil, err
+	}
+
+	triageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	client, err := g.getClient(target, "v1beta")
+	if err != nil {
+		return nil, fmt.Errorf("create genai client for single-item decision triage: %w", err)
+	}
+
+	encoded := base64.StdEncoding.EncodeToString(imageBytes)
+	imgMime := mapImageMime(mimeType)
+	lowRes := interactions.MediaResolutionLow
+
+	input := decisions.NewInput([]decisions.DecisionInputContent{
+		decisions.NewDecisionInputContent(interactions.ImageContent{
+			Data:       &encoded,
+			MimeType:   imgMime.ToPointer(),
+			Resolution: &lowRes,
+		}),
+	})
+
+	questions := map[string]decisions.Question{
+		"contains_book": decisions.NewQuestion(decisions.NoulQuestion{
+			Instructions: decisions.NewNoulQuestionInstructions("Does this photo show a book, comic album, manga, magazine, or book ISBN barcode?"),
+		}),
+		"shot_subject": decisions.NewQuestion(decisions.ChoiceQuestion{
+			Instructions: decisions.NewChoiceQuestionInstructions("What is the main subject in this photo?"),
+			Criteria: map[string]string{
+				"front_cover":        "A front cover of a single book, comic album, or manga.",
+				"back_cover_barcode": "A back cover or close-up showing an ISBN barcode or blurb.",
+				"single_spine":       "A close-up of a single vertical book/comic spine (or 2-3 narrow spines).",
+				"multi_book_shelf":   "A wider shelf view with many books.",
+			},
+		}),
+		"text_legibility": decisions.NewQuestion(decisions.ChoiceQuestion{
+			Instructions: decisions.NewChoiceQuestionInstructions("How easy is it to read the title, series, and author text in this photo?"),
+			Criteria: map[string]string{
+				"clear_large":       "Large, sharp, high-contrast printed title or clear ISBN digits.",
+				"small_or_stylized": "Small print, ornate comic lettering, or dense back-cover text.",
+				"degraded":          "Heavy glare, motion blur, low light, or partial occlusion.",
+			},
+		}),
+		"primary_media": decisions.NewQuestion(decisions.ChoiceQuestion{
+			Instructions: decisions.NewChoiceQuestionInstructions("Which publication category best fits this item?"),
+			Criteria: map[string]string{
+				"franco_belgian_bd": "European / Franco-Belgian comic album (bande dessinée).",
+				"manga":             "Japanese manga volume.",
+				"book":              "Standard novel, non-fiction book, or graphic novel.",
+				"magazine":          "Periodical or magazine issue.",
+			},
+		}),
+		"has_visible_isbn": decisions.NewQuestion(decisions.NoulQuestion{
+			Instructions: decisions.NewNoulQuestionInstructions("Is a 10- or 13-digit ISBN number or ISBN barcode clearly printed and readable in the image?"),
+		}),
+	}
+
+	t0 := time.Now()
+	resp, err := client.Decisions.Create(triageCtx, operations.CreateDecisionRequest{
+		APIVersion: genai.Ptr("v1beta"),
+		Body: decisions.CreateDecisionRequest{
+			Model:     DefaultDecisionModel,
+			Input:     input,
+			Questions: questions,
+		},
+	})
+	latencyMs := time.Since(t0).Milliseconds()
+	if err != nil {
+		return nil, fmt.Errorf("single-item decision triage failed: %w", err)
+	}
+	if resp == nil || resp.CreateDecisionResponse == nil {
+		return nil, fmt.Errorf("single-item decision triage returned empty response")
+	}
+
+	return parseSingleItemDecisionResponse(resp.CreateDecisionResponse, latencyMs), nil
+}
+
+func parseSingleItemDecisionResponse(res *decisions.CreateDecisionResponse, latencyMs int64) *SingleItemTriage {
+	ans := res.GetAnswers()
+	inTok := 0
+	outTok := 0
+	if u := res.GetUsage(); u != nil {
+		if u.TotalInputTokens != nil {
+			inTok = *u.TotalInputTokens
+		}
+		if u.TotalOutputTokens != nil {
+			outTok = *u.TotalOutputTokens
+		}
+	}
+	noulVal := func(k string) float64 {
+		if a, ok := ans[k]; ok && a.NoulAnswer != nil {
+			return a.NoulAnswer.Noul
+		}
+		return 0
+	}
+	choiceVal := func(k string) (string, float64) {
+		if a, ok := ans[k]; ok && a.ChoiceAnswer != nil {
+			return a.ChoiceAnswer.Choice, a.ChoiceAnswer.Confidence
+		}
+		return "", 0
+	}
+
+	subject, subjectConf := choiceVal("shot_subject")
+	legibility, legibilityConf := choiceVal("text_legibility")
+	media, _ := choiceVal("primary_media")
+
+	return &SingleItemTriage{
+		Model:            DefaultDecisionModel,
+		LatencyMs:        latencyMs,
+		InputTokens:      inTok,
+		OutputTokens:     outTok,
+		ContainsBookProb: noulVal("contains_book"),
+		ShotSubject:      subject,
+		SubjectConf:      subjectConf,
+		TextLegibility:   legibility,
+		LegibilityConf:   legibilityConf,
+		PrimaryMedia:     media,
+		HasVisibleISBN:   noulVal("has_visible_isbn"),
+	}
+}
+
+func planSingleItemFromTriage(triage *SingleItemTriage, requestedModel string) (route, readerModel string, res interactions.MediaResolution, maxSide, maxOut int) {
+	req := strings.TrimSpace(requestedModel)
+	if triage == nil {
+		mdl := config.ModelGemini35FlashLite
+		if req == config.ModelGemini4Hydrogen || req == config.ModelGemini35FlashLite {
+			mdl = req
+		}
+		return "single_fast_fallback", mdl, interactions.MediaResolutionHigh, 1024, 512
+	}
+	if triage.ContainsBookProb < 0.25 {
+		return "not_books", "", interactions.MediaResolutionLow, 0, 0
+	}
+
+	fastCoverOrBarcode := (triage.ShotSubject == "front_cover" || triage.ShotSubject == "back_cover_barcode") &&
+		triage.TextLegibility != "degraded"
+	if triage.TextLegibility == "clear_large" || fastCoverOrBarcode {
+		res = interactions.MediaResolutionMedium
+		if triage.HasVisibleISBN >= 0.45 {
+			res = interactions.MediaResolutionHigh
+		}
+		mdl := config.ModelGemini35FlashLite
+		if req == config.ModelGemini4Hydrogen {
+			mdl = config.ModelGemini4Hydrogen
+		}
+		return "decision_single_fast", mdl, res, 1024, 512
+	}
+
+	// Degraded, stylized, or single-spine close-up: escalate to Helium (never Neon).
+	mdl := config.ModelGemini4Helium
+	if req == config.ModelGemini35FlashLite || req == config.ModelGemini4Hydrogen {
+		mdl = req
+	}
+	return "decision_single_escalate", mdl, interactions.MediaResolutionHigh, 1280, 768
+}
+
+func buildSingleItemPrompt(triage *SingleItemTriage) string {
+	if triage == nil {
+		return singleItemPrompt
+	}
+	var b strings.Builder
+	b.WriteString(singleItemPrompt)
+	switch triage.ShotSubject {
+	case "back_cover_barcode":
+		b.WriteString("\nFocus carefully on reading every printed ISBN-13 / ISBN-10 digit near the barcode and the back-cover title/publisher.")
+	case "single_spine":
+		b.WriteString("\nThis is a vertical spine shot: read top-to-bottom/bottom-to-top lettering carefully, separating series_name, volume_number, title, and publisher.")
+	case "front_cover":
+		b.WriteString("\nThis is a front cover shot: distinguish the series banner, volume number, album/book title, authors, illustrators, and publisher logo.")
+	}
+	if triage.PrimaryMedia == "franco_belgian_bd" {
+		b.WriteString("\nItem looks like a Franco-Belgian BD album: set item_type=\"comic\" and separate series_name, volume_number, and album title.")
+	} else if triage.PrimaryMedia == "manga" {
+		b.WriteString("\nItem looks like a manga volume: set item_type=\"manga\" and extract series_name and volume_number.")
+	}
+	if triage.HasVisibleISBN >= 0.45 {
+		b.WriteString("\nRead the printed ISBN digits verbatim; leave isbn empty if any digit is unreadable.")
+	}
+	return b.String()
+}
+
 // TriageImage runs Pass 0 using Gemini Decision 2 (low-res image, zero output tokens)
 // to measure scene framing, density, visual hazards, and coarse shelf boundaries.
 func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*ScanTriage, error) {
@@ -307,7 +529,11 @@ func planFromTriage(triage *ScanTriage, _ int, scanMode, requestedModel string) 
 	}
 
 	if triage.ShotType == "single_item" && triage.ShotConfidence >= 0.75 && triage.DensityScore < 0.8 {
-		return nil, "single_item", readerModel, true, true
+		singleModel := config.ModelGemini35FlashLite
+		if triage.HasGlare >= 0.45 || triage.HasNarrowSpines >= 0.55 {
+			singleModel = config.DefaultVisionModel
+		}
+		return nil, "single_item", singleModel, true, true
 	}
 
 	if triage.ShotType != "multi_shelf_bookcase" &&

@@ -418,14 +418,27 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "scan")
+	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "quick_scan")
 	if block != nil {
 		writeCodeError(w, block.HTTPStatus, block.Code, block.Message)
 		return
 	}
 	defer releaseUsage()
 	_, _, visionModel, _, _ := s.resolveGeminiConfig(r.Context())
-	detected, err := s.Vision.IdentifySingleItem(r.Context(), imageBytes, mimeType, apiKey, visionModel)
+	var (
+		detected     *vision.DetectedBook
+		singleTriage *vision.SingleItemTriage
+	)
+	if detailed, ok := s.Vision.(vision.SingleItemDetailedAnalyzer); ok {
+		res, dErr := detailed.IdentifySingleItemDetailed(r.Context(), imageBytes, mimeType, apiKey, visionModel)
+		err = dErr
+		if res != nil {
+			detected = res.Book
+			singleTriage = res.Triage
+		}
+	} else {
+		detected, err = s.Vision.IdentifySingleItem(r.Context(), imageBytes, mimeType, apiKey, visionModel)
+	}
 	if err != nil {
 		if s.markUserKeyInvalidIfAuthError(r.Context(), keySource, err) {
 			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
@@ -433,6 +446,10 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, vision.ErrMissingAPIKey) {
 			writeCodeError(w, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", "GEMINI_API_KEY is not configured")
+			return
+		}
+		if errors.Is(err, vision.ErrNoBooksDetected) {
+			writeCodeError(w, http.StatusUnprocessableEntity, "NO_BOOKS_DETECTED", "No book, comic cover, or ISBN barcode detected in this photo. Please take a clearer shot.")
 			return
 		}
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -451,10 +468,14 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 			Language:     detected.Language,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"detected": detected,
 		"matches":  matches,
-	})
+	}
+	if singleTriage != nil {
+		resp["triage"] = singleTriage
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) listAllItemsForExport(ctx context.Context) ([]db.Item, error) {

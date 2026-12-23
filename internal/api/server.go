@@ -50,9 +50,11 @@ type Server struct {
 	EnrichLimiter         *userRateLimiter
 	DailyScanLimiter      *userRateLimiter
 	DailyVoiceLimiter     *userRateLimiter
+	DailyQuickScanLimiter *userRateLimiter
 	DailySummaryLimiter   *userRateLimiter
 	DailyGroundingLimiter *userRateLimiter
 	IPBurstLimiter        *userRateLimiter
+	QuickIPBurstLimiter   *userRateLimiter
 	AuthLimiter           *userRateLimiter
 	ProbeBaseURL          string
 	WebFS                 fs.FS
@@ -115,6 +117,16 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			cfg.ServerDailyVoiceCap = 25
 		}
 	}
+	if cfg.StarterQuickScanLimit == 0 {
+		if _, set := os.LookupEnv("STARTER_QUICK_SCAN_LIMIT"); !set {
+			cfg.StarterQuickScanLimit = config.DefaultStarterQuickScanLimit
+		}
+	}
+	if cfg.ServerDailyQuickScanCap == 0 {
+		if _, set := os.LookupEnv("SERVER_DAILY_QUICK_SCAN_CAP"); !set {
+			cfg.ServerDailyQuickScanCap = config.DefaultServerDailyQuickScanCap
+		}
+	}
 
 	dailySummaryCap := cfg.ServerDailyEnrichCap
 	if dailySummaryCap <= 0 {
@@ -148,9 +160,11 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		EnrichLimiter:         newUserRateLimiter(6, time.Hour),
 		DailyScanLimiter:      newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
 		DailyVoiceLimiter:     newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
+		DailyQuickScanLimiter: newUserRateLimiter(cfg.ServerDailyQuickScanCap, 24*time.Hour),
 		DailySummaryLimiter:   newUserRateLimiter(dailySummaryCap, 24*time.Hour),
 		DailyGroundingLimiter: newUserRateLimiter(dailyGroundingCap, 24*time.Hour),
 		IPBurstLimiter:        newUserRateLimiter(20, time.Hour),
+		QuickIPBurstLimiter:   newUserRateLimiter(120, time.Hour),
 		AuthLimiter:           newUserRateLimiter(30, time.Hour),
 		WebFS:                 webFS,
 		mux:                   http.NewServeMux(),

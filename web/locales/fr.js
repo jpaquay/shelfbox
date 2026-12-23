@@ -553,7 +553,7 @@ export default {
   'settings.confirmRemoveKeyTitle': 'Supprimer la clé API Gemini enregistrée ?',
   'settings.confirmRemoveKeyBody': 'Retirer votre clé API Gemini chiffrée du coffre ? Vous pourrez reconnecter une clé à tout moment.',
   'settings.byokPromptTitle': 'Apportez votre propre clé API Gemini',
-  'settings.byokStarterInfo': 'Pack découverte inclus : {scans}/{scanLimit} scans et {voice}/{voiceLimit} sessions vocales restants.',
+  'settings.byokStarterInfo': 'Pack découverte inclus : {scans}/{scanLimit} scans d’étagère, {quick}/{quickLimit} scans de couverture et {voice}/{voiceLimit} sessions vocales restants.',
   'settings.byokUnlimitedInfo': 'Scans et assistant vocal illimités activés pour votre compte. Connecter votre propre clé AI Studio est optionnel.',
   'settings.byokNoKeyInfo': 'Connectez votre clé Google AI Studio gratuite pour le scan et l’assistant vocal.',
   'settings.connectFreeKeyBtn': 'Connecter une clé AI Studio gratuite (guide 60s)',

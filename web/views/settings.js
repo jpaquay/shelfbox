@@ -87,6 +87,8 @@ export async function renderSettings(container, signal) {
                 : t('settings.byokStarterInfo', {
                     scans: Math.max(0, (quota.starter_scans_limit || 5) - (quota.starter_scans_used || 0)),
                     scanLimit: quota.starter_scans_limit || 5,
+                    quick: Math.max(0, (quota.starter_quick_scans_limit || 25) - (quota.starter_quick_scans_used || 0)),
+                    quickLimit: quota.starter_quick_scans_limit || 25,
                     voice: Math.max(0, (quota.starter_voice_limit || 5) - (quota.starter_voice_used || 0)),
                     voiceLimit: quota.starter_voice_limit || 5,
                   }))

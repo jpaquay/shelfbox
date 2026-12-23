@@ -502,7 +502,23 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if directSingle {
-		if item, err := g.IdentifySingleItem(ctx, workBytes, workMime, apiKey, readerModel); err == nil && item != nil {
+		fastBytes, fastMime := downscaleForPass01(img, workBytes, workMime, 1024)
+		item, singleErr := g.runSingleItemPass(ctx, singleItemPrompt, fastBytes, fastMime, apiKey, readerModel, interactions.MediaResolutionHigh, 512)
+		if singleErr != nil && isNonRetryableVisionAuthErr(singleErr) {
+			return &ScanResult{Triage: triage}, singleErr
+		}
+		if (singleErr != nil || !usableSingleBook(item)) && readerModel != config.ModelGemini4Helium {
+			escBytes, escMime := downscaleForPass01(img, workBytes, workMime, 1280)
+			if escItem, escErr := g.runSingleItemPass(ctx, singleItemPrompt, escBytes, escMime, apiKey, config.ModelGemini4Helium, interactions.MediaResolutionHigh, 768); escErr == nil && usableSingleBook(escItem) {
+				item = escItem
+				singleErr = nil
+				if triage != nil {
+					triage.ReaderModel = config.ModelGemini4Helium
+					triage.Route = "single_item_escalated"
+				}
+			}
+		}
+		if singleErr == nil && usableSingleBook(item) {
 			if triage != nil {
 				triage.TileCount = 1
 			}

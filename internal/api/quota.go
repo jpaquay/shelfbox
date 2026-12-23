@@ -14,31 +14,34 @@ import (
 )
 
 const (
-	settingGeminiKey           = "gemini_api_key"
-	settingGeminiFingerprint   = "gemini_key_fingerprint"
-	settingGeminiTier          = "gemini_key_tier"
-	settingGeminiKeyStatus     = "gemini_key_status"
-	settingStarterScansUsed    = "starter_scans_used"
-	settingStarterVoiceUsed    = "starter_voice_used"
-	settingVisionModel         = "vision_model"
-	settingSummaryModel        = "summary_model"
-	settingPreferredLanguage   = "preferred_language"
-	settingSessionRevokedAfter = "session_revoked_after"
+	settingGeminiKey             = "gemini_api_key"
+	settingGeminiFingerprint     = "gemini_key_fingerprint"
+	settingGeminiTier            = "gemini_key_tier"
+	settingGeminiKeyStatus       = "gemini_key_status"
+	settingStarterScansUsed      = "starter_scans_used"
+	settingStarterVoiceUsed      = "starter_voice_used"
+	settingStarterQuickScansUsed = "starter_quick_scans_used"
+	settingVisionModel           = "vision_model"
+	settingSummaryModel          = "summary_model"
+	settingPreferredLanguage     = "preferred_language"
+	settingSessionRevokedAfter   = "session_revoked_after"
 )
 
 // QuotaStatus summarizes the user's starter pack allowance and BYOK key state (never returning raw keys).
 type QuotaStatus struct {
-	StarterScansUsed   int    `json:"starter_scans_used"`
-	StarterScansLimit  int    `json:"starter_scans_limit"`
-	StarterVoiceUsed   int    `json:"starter_voice_used"`
-	StarterVoiceLimit  int    `json:"starter_voice_limit"`
-	HasUserKey         bool   `json:"has_user_key"`
-	UserKeyFingerprint string `json:"user_key_fingerprint,omitempty"`
-	UserKeyTier        string `json:"user_key_tier,omitempty"`
-	UserKeyStatus      string `json:"user_key_status,omitempty"`
-	ServerKeyAvailable bool   `json:"server_key_available"`
-	Unlimited          bool   `json:"unlimited,omitempty"`
-	QuotaEnforced      bool   `json:"quota_enforced"`
+	StarterScansUsed       int    `json:"starter_scans_used"`
+	StarterScansLimit      int    `json:"starter_scans_limit"`
+	StarterVoiceUsed       int    `json:"starter_voice_used"`
+	StarterVoiceLimit      int    `json:"starter_voice_limit"`
+	StarterQuickScansUsed  int    `json:"starter_quick_scans_used"`
+	StarterQuickScansLimit int    `json:"starter_quick_scans_limit"`
+	HasUserKey             bool   `json:"has_user_key"`
+	UserKeyFingerprint     string `json:"user_key_fingerprint,omitempty"`
+	UserKeyTier            string `json:"user_key_tier,omitempty"`
+	UserKeyStatus          string `json:"user_key_status,omitempty"`
+	ServerKeyAvailable     bool   `json:"server_key_available"`
+	Unlimited              bool   `json:"unlimited,omitempty"`
+	QuotaEnforced          bool   `json:"quota_enforced"`
 }
 
 type quotaBlockError struct {
@@ -79,6 +82,35 @@ func (s *Server) isUnlimitedUser(ctx context.Context) bool {
 	return false
 }
 
+func (s *Server) effectiveStarterLimits(ctx context.Context) (scans, voice, quickScans int) {
+	scans = s.Cfg.StarterScanLimit
+	voice = s.Cfg.StarterVoiceLimit
+	quickScans = s.Cfg.StarterQuickScanLimit
+	if s.Cfg.AuthMode != "firebase" || len(s.Cfg.UserQuotaOverrides) == 0 {
+		return scans, voice, quickScans
+	}
+	u := auth.UserFromContext(ctx)
+	if u == nil || !u.EmailVerified {
+		return scans, voice, quickScans
+	}
+	email := strings.ToLower(strings.TrimSpace(u.Email))
+	if email == "" {
+		return scans, voice, quickScans
+	}
+	if ov, ok := s.Cfg.UserQuotaOverrides[email]; ok {
+		if ov.Scans > 0 {
+			scans = ov.Scans
+		}
+		if ov.Voice > 0 {
+			voice = ov.Voice
+		}
+		if ov.QuickScans > 0 {
+			quickScans = ov.QuickScans
+		}
+	}
+	return scans, voice, quickScans
+}
+
 func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 	_, source, _, _, _, keyUnreadable := s.resolveGeminiConfigStatus(ctx)
 	fp, _ := s.Store.GetSetting(ctx, settingGeminiFingerprint)
@@ -92,18 +124,22 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 		status = "valid"
 	}
 
+	scanLimit, voiceLimit, quickLimit := s.effectiveStarterLimits(ctx)
+
 	return QuotaStatus{
-		StarterScansUsed:   s.getIntSetting(ctx, settingStarterScansUsed),
-		StarterScansLimit:  s.Cfg.StarterScanLimit,
-		StarterVoiceUsed:   s.getIntSetting(ctx, settingStarterVoiceUsed),
-		StarterVoiceLimit:  s.Cfg.StarterVoiceLimit,
-		HasUserKey:         hasUserKey,
-		UserKeyFingerprint: fp,
-		UserKeyTier:        tier,
-		UserKeyStatus:      status,
-		ServerKeyAvailable: (s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "") || s.ServerTarget.IsVertex(),
-		Unlimited:          s.isUnlimitedUser(ctx),
-		QuotaEnforced:      s.Cfg.AuthMode == "firebase",
+		StarterScansUsed:       s.getIntSetting(ctx, settingStarterScansUsed),
+		StarterScansLimit:      scanLimit,
+		StarterVoiceUsed:       s.getIntSetting(ctx, settingStarterVoiceUsed),
+		StarterVoiceLimit:      voiceLimit,
+		StarterQuickScansUsed:  s.getIntSetting(ctx, settingStarterQuickScansUsed),
+		StarterQuickScansLimit: quickLimit,
+		HasUserKey:             hasUserKey,
+		UserKeyFingerprint:     fp,
+		UserKeyTier:            tier,
+		UserKeyStatus:          status,
+		ServerKeyAvailable:     (s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "") || s.ServerTarget.IsVertex(),
+		Unlimited:              s.isUnlimitedUser(ctx),
+		QuotaEnforced:          s.Cfg.AuthMode == "firebase",
 	}
 }
 
@@ -168,7 +204,11 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		return apiKey, keySource, noop, noop, nil
 	}
 
-	if r != nil && s.IPBurstLimiter != nil && !s.IPBurstLimiter.Allow("ip:"+clientIPFromRequest(r)) {
+	burstLimiter := s.IPBurstLimiter
+	if kind == "quick_scan" && s.QuickIPBurstLimiter != nil {
+		burstLimiter = s.QuickIPBurstLimiter
+	}
+	if r != nil && burstLimiter != nil && !burstLimiter.Allow("ip:"+clientIPFromRequest(r)) {
 		return "", "", noop, noop, &quotaBlockError{
 			HTTPStatus: http.StatusTooManyRequests,
 			Code:       "IP_RATE_LIMITED",
@@ -181,19 +221,29 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		uid = db.DefaultUserID
 	}
 
+	scanLimit, voiceLimit, quickLimit := s.effectiveStarterLimits(ctx)
+
 	settingKey := settingStarterScansUsed
-	limit := s.Cfg.StarterScanLimit
+	limit := scanLimit
 	dailyLimiter := s.DailyScanLimiter
 	dailyKey := "global:scan"
 	exceededMsg := "Your free starter scans are used up. Connect your own free Google AI Studio key in 60 seconds to continue."
 	capMsg := "Shared starter scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
-	if kind == "voice" {
+	switch kind {
+	case "voice":
 		settingKey = settingStarterVoiceUsed
-		limit = s.Cfg.StarterVoiceLimit
+		limit = voiceLimit
 		dailyLimiter = s.DailyVoiceLimiter
 		dailyKey = "global:voice"
 		exceededMsg = "Your free starter voice pack is used up. Connect your own free Google AI Studio key in 60 seconds to continue."
 		capMsg = "Shared starter voice capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	case "quick_scan":
+		settingKey = settingStarterQuickScansUsed
+		limit = quickLimit
+		dailyLimiter = s.DailyQuickScanLimiter
+		dailyKey = "global:quick_scan"
+		exceededMsg = "Your free single-cover scan allowance is used up. Connect your own free Google AI Studio key in 60 seconds to continue."
+		capMsg = "Shared single-cover scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
 	}
 
 	// Per-UID lock serializes store read+write without blocking unrelated users across Firestore RPCs.

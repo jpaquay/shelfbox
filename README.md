@@ -169,9 +169,12 @@ docker compose up -d
 | `ALLOW_SERVER_GEMINI_KEY` | `true` | Allow verified users to consume `STARTER_*` quota using the shared server `GEMINI_API_KEY` |
 | `STARTER_SCAN_LIMIT` | `5` | Free starter shelf scans per verified account before connecting an AI Studio key |
 | `STARTER_VOICE_LIMIT` | `5` | Free starter voice sessions per verified account before connecting an AI Studio key |
-| `SERVER_DAILY_SCAN_CAP` | `200` | Global daily server-key scan circuit breaker |
-| `SERVER_DAILY_VOICE_CAP` | `300` | Global daily server-key voice session circuit breaker |
+| `STARTER_QUICK_SCAN_LIMIT` | `25` | Free starter single-book cover / barcode scans per verified account |
+| `SERVER_DAILY_SCAN_CAP` | `25` | Global daily server-key shelf-scan circuit breaker |
+| `SERVER_DAILY_VOICE_CAP` | `25` | Global daily server-key voice session circuit breaker |
+| `SERVER_DAILY_QUICK_SCAN_CAP` | `250` | Global daily server-key single-cover scan circuit breaker |
 | `UNLIMITED_EMAILS` | _(empty)_ | Comma-separated verified Google account emails granted unlimited server-key scans & voice (bypasses starter, IP burst, and global daily caps) |
+| `USER_QUOTA_OVERRIDES` | _(empty)_ | Per-email starter overrides (`email:scans:voice` or `email:scans:voice:quick_scans`) for verified accounts while keeping `STARTER_*` defaults for others |
 | `GEMINI_API_KEY` | _(empty)_ | Server Google AI Studio API key for starter pack or single-user mode |
 | `GEMINI_VISION_MODEL` | `gemini-4-helium` | Default Pass 2 shelf reader (`gemini-4-helium`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) |
 | `GEMINI_SUMMARY_MODEL` | `gemini-3.5-flash-lite` | Fallback summary model when public APIs lack a synopsis |

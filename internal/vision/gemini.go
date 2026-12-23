@@ -76,7 +76,9 @@ type GeminiAnalyzer struct {
 	clientFactory func(ctx context.Context, target aiclient.Target, opts ...genai.HTTPOptions) (*genai.Client, error)
 
 	// Optional test hooks for deterministic offline unit tests.
-	runTileFunc func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error)
+	runTileFunc         func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error)
+	runSingleTriageFunc func(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*SingleItemTriage, error)
+	runVisionFunc       func(ctx context.Context, prompt string, schema map[string]any, imageBytes []byte, mimeType, apiKey, model string, res interactions.MediaResolution, thinking interactions.ThinkingLevel, maxOutputTokens int) (string, error)
 }
 
 func NewGeminiAnalyzer(defaultAPIKey, defaultModel string) *GeminiAnalyzer {
@@ -310,11 +312,95 @@ func (g *GeminiAnalyzer) analyzeSinglePass(ctx context.Context, imageBytes []byt
 }
 
 func (g *GeminiAnalyzer) IdentifySingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*DetectedBook, error) {
-	_, normBytes, normMime, decErr := normalizeImageForVision(imageBytes, mimeType)
+	res, err := g.IdentifySingleItemDetailed(ctx, imageBytes, mimeType, apiKey, model)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || res.Book == nil {
+		return nil, fmt.Errorf("no book or barcode detected in image")
+	}
+	return res.Book, nil
+}
+
+// IdentifySingleItemDetailed routes a single-book photo through Gemini Decision 2
+// to pick Gemini 3.5 Flash-Lite (fast path) or Gemini 4 Helium, with automatic
+// quality-gated escalation to Helium if the fast-path output is empty or fails.
+func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*SingleItemResult, error) {
+	img, normBytes, normMime, decErr := normalizeImageForVision(imageBytes, mimeType)
 	if errors.Is(decErr, ErrImageTooLarge) {
 		return nil, decErr
 	}
-	outText, err := g.runVisionInteraction(ctx, singleItemPrompt, shelfSchema, normBytes, normMime, apiKey, model, interactions.MediaResolutionHigh, 4096)
+
+	triageBytes, triageMime := downscaleForPass01(img, normBytes, normMime, 1024)
+	triage, triageErr := g.TriageSingleItem(ctx, triageBytes, triageMime, apiKey)
+	if triageErr != nil {
+		if isNonRetryableVisionAuthErr(triageErr) {
+			return nil, triageErr
+		}
+		triage = nil
+	}
+
+	route, readerModel, res, maxSide, maxOut := planSingleItemFromTriage(triage, model)
+	if triage != nil {
+		triage.Route = route
+		triage.ReaderModel = readerModel
+	}
+	if route == "not_books" {
+		return &SingleItemResult{Triage: triage}, ErrNoBooksDetected
+	}
+
+	payloadBytes, payloadMime := downscaleForPass01(img, normBytes, normMime, maxSide)
+	prompt := buildSingleItemPrompt(triage)
+	book, err := g.runSingleItemPass(ctx, prompt, payloadBytes, payloadMime, apiKey, readerModel, res, maxOut)
+	if err != nil && isNonRetryableVisionAuthErr(err) {
+		return &SingleItemResult{Triage: triage}, err
+	}
+
+	if (err != nil || !usableSingleBook(book)) && readerModel != config.ModelGemini4Helium {
+		escBytes, escMime := downscaleForPass01(img, normBytes, normMime, 1280)
+		escBook, escErr := g.runSingleItemPass(ctx, prompt, escBytes, escMime, apiKey, config.ModelGemini4Helium, interactions.MediaResolutionHigh, 768)
+		if escErr == nil && usableSingleBook(escBook) {
+			if triage != nil {
+				triage.Escalated = true
+				triage.Route = "decision_single_escalated_retry"
+				triage.ReaderModel = config.ModelGemini4Helium
+			}
+			return &SingleItemResult{Book: escBook, Triage: triage}, nil
+		}
+		if err == nil && escErr != nil && isNonRetryableVisionAuthErr(escErr) {
+			return &SingleItemResult{Triage: triage}, escErr
+		}
+	}
+
+	if err != nil {
+		return &SingleItemResult{Triage: triage}, err
+	}
+	if !usableSingleBook(book) {
+		return &SingleItemResult{Triage: triage}, ErrNoBooksDetected
+	}
+	return &SingleItemResult{Book: book, Triage: triage}, nil
+}
+
+func (g *GeminiAnalyzer) runSingleItemPass(
+	ctx context.Context,
+	prompt string,
+	imageBytes []byte,
+	mimeType, apiKey, model string,
+	res interactions.MediaResolution,
+	maxOutputTokens int,
+) (*DetectedBook, error) {
+	outText, err := g.runVisionInteractionWithConfig(
+		ctx,
+		prompt,
+		shelfSchema,
+		imageBytes,
+		mimeType,
+		apiKey,
+		model,
+		res,
+		interactions.ThinkingLevelMinimal,
+		maxOutputTokens,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +411,20 @@ func (g *GeminiAnalyzer) IdentifySingleItem(ctx context.Context, imageBytes []by
 	if len(items) == 0 {
 		return nil, fmt.Errorf("no book or barcode detected in image")
 	}
-	return &items[0], nil
+	b := items[0]
+	b.ISBN = SanitizeISBN(b.ISBN)
+	return &b, nil
+}
+
+func usableSingleBook(b *DetectedBook) bool {
+	if b == nil {
+		return false
+	}
+	if b.ISBN != "" {
+		return true
+	}
+	title := strings.TrimSpace(b.Title)
+	return title != "" && !isPlaceholderTitle(*b)
 }
 
 func (g *GeminiAnalyzer) runVisionInteraction(ctx context.Context, prompt string, schema map[string]any, imageBytes []byte, mimeType, apiKey, model string, res interactions.MediaResolution, maxOutputTokens int) (string, error) {
@@ -342,6 +441,9 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 	thinking interactions.ThinkingLevel,
 	maxOutputTokens int,
 ) (string, error) {
+	if g.runVisionFunc != nil {
+		return g.runVisionFunc(ctx, prompt, schema, imageBytes, mimeType, apiKey, model, res, thinking, maxOutputTokens)
+	}
 	target, err := g.resolveTarget(apiKey)
 	if err != nil {
 		return "", err

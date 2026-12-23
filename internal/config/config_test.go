@@ -17,12 +17,12 @@ func clearConfigEnv(t *testing.T) {
 		"VERTEX_AI_PROJECT", "VERTEX_PROJECT_ID", "VERTEX_AI_LOCATION", "VERTEX_LOCATION",
 		"GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION",
 		"GEMINI_API_KEY", "ALLOW_SERVER_GEMINI_KEY",
-		"STARTER_SCAN_LIMIT", "STARTER_VOICE_LIMIT",
-		"SERVER_DAILY_SCAN_CAP", "SERVER_DAILY_VOICE_CAP",
+		"STARTER_SCAN_LIMIT", "STARTER_VOICE_LIMIT", "STARTER_QUICK_SCAN_LIMIT",
+		"SERVER_DAILY_SCAN_CAP", "SERVER_DAILY_VOICE_CAP", "SERVER_DAILY_QUICK_SCAN_CAP",
 		"SERVER_DAILY_ENRICH_CAP", "SERVER_DAILY_GROUNDING_CAP",
 		"ENRICH_MISSING_BATCH_LIMIT",
 		"ENABLE_GEMINI_SEARCH_GROUNDING", "GEMINI_SUMMARY_THINKING_LEVEL", "GEMINI_SUMMARY_MAX_OUTPUT_TOKENS",
-		"UNLIMITED_EMAILS",
+		"UNLIMITED_EMAILS", "USER_QUOTA_OVERRIDES",
 		"GEMINI_VISION_MODEL", "GEMINI_SUMMARY_MODEL", "GEMINI_LIVE_MODEL", "GEMINI_LIVE_VOICE",
 	}
 	for _, k := range keys {
@@ -240,5 +240,28 @@ func TestProdVertexEnvAliasesAndPrecedence(t *testing.T) {
 	}
 	if cfg.VertexLocation != "global" {
 		t.Fatalf("expected VERTEX_LOCATION=global to override VERTEX_AI_LOCATION, got %q", cfg.VertexLocation)
+	}
+}
+
+func TestUserQuotaOverridesParsing(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("STARTER_QUICK_SCAN_LIMIT", "30")
+	t.Setenv("SERVER_DAILY_QUICK_SCAN_CAP", "300")
+	t.Setenv("USER_QUOTA_OVERRIDES", "Gift@Example.com:80:30:500; second@example.com:20:10, badtoken, nope:1:2, neg:-1:5, nonemail:10:10")
+
+	cfg := Load()
+	if cfg.StarterQuickScanLimit != 30 || cfg.ServerDailyQuickScanCap != 300 {
+		t.Fatalf("unexpected quick scan defaults: limit=%d cap=%d", cfg.StarterQuickScanLimit, cfg.ServerDailyQuickScanCap)
+	}
+	if len(cfg.UserQuotaOverrides) != 2 {
+		t.Fatalf("expected 2 valid overrides, got %d (%#v)", len(cfg.UserQuotaOverrides), cfg.UserQuotaOverrides)
+	}
+	ov1 := cfg.UserQuotaOverrides["gift@example.com"]
+	if ov1.Scans != 80 || ov1.Voice != 30 || ov1.QuickScans != 500 {
+		t.Fatalf("unexpected gift override: %+v", ov1)
+	}
+	ov2 := cfg.UserQuotaOverrides["second@example.com"]
+	if ov2.Scans != 20 || ov2.Voice != 10 || ov2.QuickScans != 100 {
+		t.Fatalf("expected default quick_scans=max(30,20*5)=100, got %+v", ov2)
 	}
 }

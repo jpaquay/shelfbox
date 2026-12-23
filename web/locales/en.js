@@ -553,7 +553,7 @@ export default {
   'settings.confirmRemoveKeyTitle': 'Remove saved Gemini API key?',
   'settings.confirmRemoveKeyBody': 'Remove your encrypted Gemini API key from the vault? You can reconnect a key anytime.',
   'settings.byokPromptTitle': 'Bring Your Own Gemini API Key',
-  'settings.byokStarterInfo': 'Included starter pack: {scans}/{scanLimit} scans & {voice}/{voiceLimit} voice left.',
+  'settings.byokStarterInfo': 'Included starter pack: {scans}/{scanLimit} shelf scans, {quick}/{quickLimit} cover scans & {voice}/{voiceLimit} voice left.',
   'settings.byokUnlimitedInfo': 'Unlimited server-hosted scans & voice enabled for your account. Connecting your own AI Studio key is optional.',
   'settings.byokNoKeyInfo': 'Connect your free Google AI Studio key for scanning & live voice.',
   'settings.connectFreeKeyBtn': 'Connect Free AI Studio Key (60s Guide)',

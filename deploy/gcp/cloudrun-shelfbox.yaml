@@ -75,10 +75,14 @@ spec:
               value: "5"
             - name: STARTER_VOICE_LIMIT
               value: "5"
-            - name: SERVER_DAILY_SCAN_CAP
+            - name: STARTER_QUICK_SCAN_LIMIT
               value: "25"
+            - name: SERVER_DAILY_SCAN_CAP
+              value: "40"
             - name: SERVER_DAILY_VOICE_CAP
               value: "25"
+            - name: SERVER_DAILY_QUICK_SCAN_CAP
+              value: "250"
             - name: SERVER_DAILY_ENRICH_CAP
               value: "100"
             - name: SERVER_DAILY_GROUNDING_CAP
@@ -86,6 +90,8 @@ spec:
             - name: ENRICH_MISSING_BATCH_LIMIT
               value: "200"
             - name: UNLIMITED_EMAILS
+              value: ""
+            - name: USER_QUOTA_OVERRIDES
               value: ""
             - name: SESSION_SECRET
               valueFrom:

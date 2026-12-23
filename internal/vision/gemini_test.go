@@ -839,3 +839,101 @@ func TestVisionDecompressionBombRejectedBeforeDecode(t *testing.T) {
 		t.Fatalf("expected IdentifySingleItem to reject decompression bomb with ErrImageTooLarge, got %v", err)
 	}
 }
+
+func makeSmallTestJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestPlanSingleItemFromTriageAndEscalation(t *testing.T) {
+	// 1. Non-book rejected early.
+	r, _, _, _, _ := planSingleItemFromTriage(&SingleItemTriage{ContainsBookProb: 0.1}, config.ModelGemini4Neon)
+	if r != "not_books" {
+		t.Fatalf("expected not_books, got %q", r)
+	}
+
+	// 2. Crisp cover without ISBN -> Flash-Lite @ Medium.
+	r, mdl, res, maxSide, maxOut := planSingleItemFromTriage(&SingleItemTriage{
+		ContainsBookProb: 0.98,
+		ShotSubject:      "front_cover",
+		TextLegibility:   "clear_large",
+		HasVisibleISBN:   0.1,
+	}, config.ModelGemini4Neon)
+	if r != "decision_single_fast" || mdl != config.ModelGemini35FlashLite || res != interactions.MediaResolutionMedium || maxSide != 1024 || maxOut != 512 {
+		t.Fatalf("unexpected fast cover plan: route=%q model=%q res=%v side=%d out=%d", r, mdl, res, maxSide, maxOut)
+	}
+
+	// 3. Barcode / visible ISBN -> Flash-Lite @ High.
+	r, mdl, res, _, _ = planSingleItemFromTriage(&SingleItemTriage{
+		ContainsBookProb: 0.99,
+		ShotSubject:      "back_cover_barcode",
+		TextLegibility:   "small_or_stylized",
+		HasVisibleISBN:   0.92,
+	}, config.ModelGemini4Neon)
+	if r != "decision_single_fast" || mdl != config.ModelGemini35FlashLite || res != interactions.MediaResolutionHigh {
+		t.Fatalf("unexpected fast barcode plan: route=%q model=%q res=%v", r, mdl, res)
+	}
+
+	// 4. Degraded or single-spine -> Helium @ High (never Neon).
+	r, mdl, res, maxSide, maxOut = planSingleItemFromTriage(&SingleItemTriage{
+		ContainsBookProb: 0.95,
+		ShotSubject:      "single_spine",
+		TextLegibility:   "degraded",
+	}, config.ModelGemini4Neon)
+	if r != "decision_single_escalate" || mdl != config.ModelGemini4Helium || res != interactions.MediaResolutionHigh || maxSide != 1280 || maxOut != 768 {
+		t.Fatalf("unexpected escalate plan: route=%q model=%q res=%v side=%d out=%d", r, mdl, res, maxSide, maxOut)
+	}
+
+	// 5. End-to-end IdentifySingleItemDetailed: non-book fails with ErrNoBooksDetected and zero VLM calls.
+	imgBytes := makeSmallTestJPEG(t, 400, 300)
+	var visionCalls atomic.Int32
+	gNotBook := NewGeminiAnalyzer("AI"+"zaSyTestKey12345678901234567890123456", config.ModelGemini4Neon)
+	gNotBook.runSingleTriageFunc = func(_ context.Context, _ []byte, _, _ string) (*SingleItemTriage, error) {
+		return &SingleItemTriage{ContainsBookProb: 0.05}, nil
+	}
+	gNotBook.runVisionFunc = func(_ context.Context, _ string, _ map[string]any, _ []byte, _, _, _ string, _ interactions.MediaResolution, _ interactions.ThinkingLevel, _ int) (string, error) {
+		visionCalls.Add(1)
+		return `{"items":[]}`, nil
+	}
+	if _, err := gNotBook.IdentifySingleItemDetailed(context.Background(), imgBytes, "image/jpeg", "", ""); !errors.Is(err, ErrNoBooksDetected) {
+		t.Fatalf("expected ErrNoBooksDetected, got %v", err)
+	}
+	if visionCalls.Load() != 0 {
+		t.Fatalf("expected 0 VLM calls on non-book rejection, got %d", visionCalls.Load())
+	}
+
+	// 6. End-to-end escalation: Decision picks Flash-Lite, Flash-Lite returns empty placeholder, auto-escalates once to Helium.
+	var modelsCalled []string
+	gEsc := NewGeminiAnalyzer("AI"+"zaSyTestKey12345678901234567890123456", config.ModelGemini4Neon)
+	gEsc.runSingleTriageFunc = func(_ context.Context, _ []byte, _, _ string) (*SingleItemTriage, error) {
+		return &SingleItemTriage{
+			ContainsBookProb: 0.99,
+			ShotSubject:      "front_cover",
+			TextLegibility:   "clear_large",
+			PrimaryMedia:     "franco_belgian_bd",
+			HasVisibleISBN:   0.85,
+		}, nil
+	}
+	gEsc.runVisionFunc = func(_ context.Context, _ string, _ map[string]any, _ []byte, _, _, model string, _ interactions.MediaResolution, _ interactions.ThinkingLevel, _ int) (string, error) {
+		modelsCalled = append(modelsCalled, model)
+		if model == config.ModelGemini35FlashLite {
+			return `{"items":[{"box_2d":[0,0,1000,1000],"title":"Unknown","item_type":"comic","confidence":"low"}]}`, nil
+		}
+		return `{"items":[{"box_2d":[0,0,1000,1000],"title":"Le Crabe aux Pinces d'Or","series_name":"Tintin","volume_number":"9","isbn":"9782203001084","item_type":"comic","language":"fr","confidence":"high"}]}`, nil
+	}
+	resDet, err := gEsc.IdentifySingleItemDetailed(context.Background(), imgBytes, "image/jpeg", "", config.ModelGemini4Neon)
+	if err != nil {
+		t.Fatalf("IdentifySingleItemDetailed failed: %v", err)
+	}
+	if len(modelsCalled) != 2 || modelsCalled[0] != config.ModelGemini35FlashLite || modelsCalled[1] != config.ModelGemini4Helium {
+		t.Fatalf("expected [flash-lite, helium] escalation, got %#v", modelsCalled)
+	}
+	if resDet.Book == nil || resDet.Book.SeriesName != "Tintin" || resDet.Triage == nil || !resDet.Triage.Escalated || resDet.Triage.Route != "decision_single_escalated_retry" {
+		t.Fatalf("unexpected escalated result: book=%+v triage=%+v", resDet.Book, resDet.Triage)
+	}
+}

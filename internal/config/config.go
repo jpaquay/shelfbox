@@ -40,10 +40,19 @@ const (
 	DefaultEnableGeminiSearchGrounding  = false
 	DefaultGeminiSummaryThinkingLevel   = "minimal"
 	DefaultGeminiSummaryMaxOutputTokens = 256
+	DefaultStarterQuickScanLimit        = 25
+	DefaultServerDailyQuickScanCap      = 250
 	DefaultServerDailyEnrichCap         = 100
 	DefaultServerDailyGroundingCap      = 50
 	DefaultEnrichMissingBatchLimit      = 200
 )
+
+// UserQuotaOverride holds per-email starter quota overrides configured via USER_QUOTA_OVERRIDES.
+type UserQuotaOverride struct {
+	Scans      int
+	Voice      int
+	QuickScans int
+}
 
 var (
 	// AllowedVisionModels enumerates the supported vision models for shelf and cover scanning.
@@ -158,8 +167,10 @@ type Config struct {
 	AllowServerGeminiKey         bool
 	StarterScanLimit             int
 	StarterVoiceLimit            int
+	StarterQuickScanLimit        int
 	ServerDailyScanCap           int
 	ServerDailyVoiceCap          int
+	ServerDailyQuickScanCap      int
 	ServerDailyEnrichCap         int
 	ServerDailyGroundingCap      int
 	EnrichMissingBatchLimit      int
@@ -167,6 +178,7 @@ type Config struct {
 	GeminiSummaryThinkingLevel   string
 	GeminiSummaryMaxOutputTokens int
 	UnlimitedEmails              []string
+	UserQuotaOverrides           map[string]UserQuotaOverride
 	VisionModel                  string
 	SummaryModel                 string
 	LiveModel                    string
@@ -223,6 +235,9 @@ func Load() Config {
 		}
 	}
 
+	starterQuickScanLimit := getEnvInt("STARTER_QUICK_SCAN_LIMIT", DefaultStarterQuickScanLimit, 0, 5000)
+	userQuotaOverrides := parseUserQuotaOverrides(os.Getenv("USER_QUOTA_OVERRIDES"), starterQuickScanLimit)
+
 	return Config{
 		Port:                         getEnv("PORT", DefaultPort),
 		Host:                         getEnv("HOST", DefaultHost),
@@ -250,8 +265,10 @@ func Load() Config {
 		AllowServerGeminiKey:         allowServerKey,
 		StarterScanLimit:             getEnvInt("STARTER_SCAN_LIMIT", 5, 0, 1000),
 		StarterVoiceLimit:            getEnvInt("STARTER_VOICE_LIMIT", 5, 0, 1000),
+		StarterQuickScanLimit:        starterQuickScanLimit,
 		ServerDailyScanCap:           getEnvInt("SERVER_DAILY_SCAN_CAP", 25, 0, 100000),
 		ServerDailyVoiceCap:          getEnvInt("SERVER_DAILY_VOICE_CAP", 25, 0, 100000),
+		ServerDailyQuickScanCap:      getEnvInt("SERVER_DAILY_QUICK_SCAN_CAP", DefaultServerDailyQuickScanCap, 0, 100000),
 		ServerDailyEnrichCap:         getEnvInt("SERVER_DAILY_ENRICH_CAP", DefaultServerDailyEnrichCap, 0, 100000),
 		ServerDailyGroundingCap:      getEnvInt("SERVER_DAILY_GROUNDING_CAP", DefaultServerDailyGroundingCap, 0, 100000),
 		EnrichMissingBatchLimit:      getEnvInt("ENRICH_MISSING_BATCH_LIMIT", DefaultEnrichMissingBatchLimit, 1, 5000),
@@ -259,6 +276,7 @@ func Load() Config {
 		GeminiSummaryThinkingLevel:   NormalizeThinkingLevel(os.Getenv("GEMINI_SUMMARY_THINKING_LEVEL")),
 		GeminiSummaryMaxOutputTokens: getEnvInt("GEMINI_SUMMARY_MAX_OUTPUT_TOKENS", DefaultGeminiSummaryMaxOutputTokens, 32, 4096),
 		UnlimitedEmails:              unlimitedEmails,
+		UserQuotaOverrides:           userQuotaOverrides,
 		VisionModel:                  NormalizeVisionModel(os.Getenv("GEMINI_VISION_MODEL")),
 		SummaryModel:                 NormalizeSummaryModel(os.Getenv("GEMINI_SUMMARY_MODEL")),
 		LiveModel:                    NormalizeLiveModel(os.Getenv("GEMINI_LIVE_MODEL")),
@@ -305,6 +323,58 @@ func getEnvInt(key string, fallback, minVal, maxVal int) int {
 // MaxUploadBytes returns the maximum allowed upload size in bytes.
 func (c Config) MaxUploadBytes() int64 {
 	return int64(c.MaxUploadMB) * 1024 * 1024
+}
+
+func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQuotaOverride {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	out := make(map[string]UserQuotaOverride)
+	entries := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t'
+	})
+	for _, entry := range entries {
+		parts := strings.Split(entry, ":")
+		if len(parts) < 3 || len(parts) > 4 {
+			continue
+		}
+		email := strings.ToLower(strings.TrimSpace(parts[0]))
+		if email == "" || !strings.Contains(email, "@") {
+			continue
+		}
+		scans, errS := strconv.Atoi(strings.TrimSpace(parts[1]))
+		voice, errV := strconv.Atoi(strings.TrimSpace(parts[2]))
+		if errS != nil || errV != nil || scans < 0 || voice < 0 {
+			continue
+		}
+		if scans > 5000 {
+			scans = 5000
+		}
+		if voice > 5000 {
+			voice = 5000
+		}
+		quick := max(defaultQuickScans, scans*5)
+		if len(parts) == 4 {
+			q, errQ := strconv.Atoi(strings.TrimSpace(parts[3]))
+			if errQ != nil || q < 0 {
+				continue
+			}
+			if q > 5000 {
+				q = 5000
+			}
+			quick = q
+		}
+		out[email] = UserQuotaOverride{
+			Scans:      scans,
+			Voice:      voice,
+			QuickScans: quick,
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

@@ -1959,3 +1959,160 @@ func TestPhaseBSecurityHardeningLivezVertexQuotaCSRFRevocationAndRateLimit(t *te
 	}
 	_ = strconv.Itoa(0)
 }
+
+type mockSingleItemDetailedAnalyzer struct {
+	mockAnalyzer
+	singleRes *vision.SingleItemResult
+	singleErr error
+}
+
+func (m *mockSingleItemDetailedAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*vision.SingleItemResult, error) {
+	if m.singleErr != nil {
+		return m.singleRes, m.singleErr
+	}
+	if m.singleRes != nil {
+		return m.singleRes, nil
+	}
+	b, err := m.IdentifySingleItem(ctx, imageBytes, mimeType, apiKey, model)
+	return &vision.SingleItemResult{Book: b}, err
+}
+
+func TestUserQuotaOverridesAndQuickScanBucket(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(context.Background(), filepath.Join(dir, "quota_overrides.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	mockVis := &mockSingleItemDetailedAnalyzer{
+		singleRes: &vision.SingleItemResult{
+			Book: &vision.DetectedBook{Title: "Tintin au Tibet", SeriesName: "Tintin", VolumeNumber: "20", ItemType: "comic"},
+			Triage: &vision.SingleItemTriage{
+				Model:            config.ModelGeminiDecision2,
+				ContainsBookProb: 0.99,
+				ShotSubject:      "front_cover",
+				Route:            "decision_single_fast",
+				ReaderModel:      config.ModelGemini35FlashLite,
+			},
+		},
+	}
+
+	cfg := config.Config{
+		DataDir:                 dir,
+		AuthMode:                "firebase",
+		FirebaseProjectID:       "proj-test",
+		SessionSecret:           "0123456789abcdef0123456789abcdef",
+		KeyEncryptionSecret:     "fedcba9876543210fedcba9876543210",
+		PublicBaseURL:           "https://shelfbox.netdev.be",
+		AIBackend:               "vertex",
+		VertexProjectID:         "proj-test",
+		VertexLocation:          "global",
+		AllowServerGeminiKey:    true,
+		StarterScanLimit:        5,
+		StarterVoiceLimit:       5,
+		StarterQuickScanLimit:   2,
+		ServerDailyScanCap:      40,
+		ServerDailyVoiceCap:     25,
+		ServerDailyQuickScanCap: 5,
+		UserQuotaOverrides: map[string]config.UserQuotaOverride{
+			"gift@example.com": {Scans: 80, Voice: 30, QuickScans: 500},
+		},
+		MaxUploadMB: 5,
+	}
+	srv := NewServer(cfg, store, mockVis, nil, web.Assets)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Gift user sees 80/30/500 limits; regular user sees default 5/5/2.
+	ctxGift := auth.WithUser(db.WithUserID(context.Background(), "uid-gift"), &auth.User{
+		UID:           "uid-gift",
+		Email:         "Gift@Example.com",
+		EmailVerified: true,
+	})
+	qsGift := srv.getQuotaStatus(ctxGift)
+	if qsGift.StarterScansLimit != 80 || qsGift.StarterVoiceLimit != 30 || qsGift.StarterQuickScansLimit != 500 || qsGift.Unlimited {
+		t.Fatalf("unexpected gift quota status: %+v", qsGift)
+	}
+
+	ctxOther := auth.WithUser(db.WithUserID(context.Background(), "uid-other"), &auth.User{
+		UID:           "uid-other",
+		Email:         "other@example.com",
+		EmailVerified: true,
+	})
+	qsOther := srv.getQuotaStatus(ctxOther)
+	if qsOther.StarterScansLimit != 5 || qsOther.StarterVoiceLimit != 5 || qsOther.StarterQuickScansLimit != 2 {
+		t.Fatalf("expected default 5/5/2 for other user, got %+v", qsOther)
+	}
+
+	// 2. Unverified gift email does NOT receive overrides.
+	ctxUnverified := auth.WithUser(db.WithUserID(context.Background(), "uid-gift-unv"), &auth.User{
+		UID:           "uid-gift-unv",
+		Email:         "gift@example.com",
+		EmailVerified: false,
+	})
+	qsUnv := srv.getQuotaStatus(ctxUnverified)
+	if qsUnv.StarterScansLimit != 5 || qsUnv.StarterQuickScansLimit != 2 {
+		t.Fatalf("expected unverified email to get default limits, got %+v", qsUnv)
+	}
+
+	// 3. POST /api/quick-identify uses quick_scan bucket, returns triage, and refunds on 422 ErrNoBooksDetected.
+	otherUser := auth.User{UID: "uid-other", Email: "other@example.com", EmailVerified: true}
+	otherCookie, err := srv.Auth.SignToken(otherUser)
+	if err != nil {
+		t.Fatalf("SignToken: %v", err)
+	}
+
+	var imgBuf bytes.Buffer
+	testImg := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	_ = png.Encode(&imgBuf, testImg)
+	postQuick := func() *http.Response {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, _ := mw.CreateFormFile("image", "cover.png")
+		_, _ = fw.Write(imgBuf.Bytes())
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/quick-identify", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Origin", "https://shelfbox.netdev.be")
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: otherCookie})
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("POST /api/quick-identify: %v", doErr)
+		}
+		return resp
+	}
+
+	// 3a. Non-book 422 must NOT consume quick_scan starter or daily quota.
+	mockVis.singleErr = vision.ErrNoBooksDetected
+	r422 := postQuick()
+	r422.Body.Close()
+	if r422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for non-book quick-identify, got %d", r422.StatusCode)
+	}
+	if qs := srv.getQuotaStatus(ctxOther); qs.StarterQuickScansUsed != 0 || qs.StarterScansUsed != 0 {
+		t.Fatalf("expected 422 not to consume any quota, got %+v", qs)
+	}
+
+	// 3b. Two valid quick-identifies succeed, return triage, leave shelf StarterScansUsed=0, and 3rd returns 402.
+	mockVis.singleErr = nil
+	for i := 0; i < 2; i++ {
+		rOK := postQuick()
+		raw, _ := io.ReadAll(rOK.Body)
+		rOK.Body.Close()
+		if rOK.StatusCode != http.StatusOK {
+			t.Fatalf("quick-identify #%d failed: %d %s", i+1, rOK.StatusCode, string(raw))
+		}
+		if !strings.Contains(string(raw), `"decision_single_fast"`) {
+			t.Fatalf("expected triage route in /api/quick-identify JSON, got %s", string(raw))
+		}
+	}
+	if qs := srv.getQuotaStatus(ctxOther); qs.StarterQuickScansUsed != 2 || qs.StarterScansUsed != 0 {
+		t.Fatalf("expected quick=2 and shelf=0, got %+v", qs)
+	}
+	r402 := postQuick()
+	r402.Body.Close()
+	if r402.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 on 3rd quick-identify for limit=2 user, got %d", r402.StatusCode)
+	}
+}
