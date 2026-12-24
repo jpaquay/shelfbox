@@ -125,6 +125,10 @@
   <div class="app-shell">
     <a href="#app-main" class="skip-link" data-i18n="nav.skipToContent">Skip to content</a>
     <div id="offline-banner" class="offline-banner" role="status" aria-live="polite" hidden data-i18n="app.offlineBanner">Offline — viewing cached library in read-only mode.</div>
+    <div id="demo-banner" class="demo-banner" role="region" aria-label="Sample Shelf Notice" data-i18n-aria-label="demo.bannerLabel" hidden>
+      <span id="demo-banner-text"></span>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-demo-signin"></button>
+    </div>
     <header class="topbar">
       <div class="topbar-left">
         <a href="#/collection" class="brand">
@@ -183,7 +187,15 @@
     </header>
 
     <main id="app-main" class="app-main">
-      <div class="loading-state" data-i18n="app.loading">Loading ShelfBox…</div>
+      <div class="loading-state" role="status" aria-live="polite">
+        <span data-i18n="app.loading">Loading ShelfBox…</span>
+        <div class="loading-skeleton-grid" aria-hidden="true">
+          <div class="skeleton-card"><div class="cover-frame skeleton-box"></div></div>
+          <div class="skeleton-card"><div class="cover-frame skeleton-box"></div></div>
+          <div class="skeleton-card"><div class="cover-frame skeleton-box"></div></div>
+          <div class="skeleton-card"><div class="cover-frame skeleton-box"></div></div>
+        </div>
+      </div>
     </main>
 
     <!-- Floating Gemini Live 1 Voice Dock -->

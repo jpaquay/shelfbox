@@ -1,4 +1,5 @@
 import { api, coverImgUrl, esc, prefersReducedMotion, safeColor, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs, isAbortError } from '../app.js';
+import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
 const COVER_PALETTES = [
@@ -94,7 +95,7 @@ function renderStatsAndProgressHTML(st, f) {
           <span>${t(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
           <div class="row-actions">
             ${st.missing_covers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}">${esc(t('collection.viewMissing', { count: st.missing_covers }))}</button>` : ''}
-            ${st.missing_covers ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
+            ${st.missing_covers && !isDemoMode() ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
           </div>
         </div>
         <div class="progress-track" role="progressbar" aria-label="${esc(t('collection.statCovers', { pct: coverPct }))}" aria-valuenow="${coverPct}" aria-valuemin="0" aria-valuemax="100" style="margin:0.35rem 0 0;height:6px;"><div class="progress-fill" style="width:${coverPct}%"></div></div>

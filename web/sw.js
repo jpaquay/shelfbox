@@ -15,6 +15,7 @@ const SHELL_ASSETS = [
   './init.js',
   './app.js',
   './auth.js',
+  './demo_data.js',
   './byok_wizard.js',
   './i18n.js',
   './voice.js',

@@ -589,4 +589,11 @@ export default {
   'settings.removedKeyToast': 'Removed saved Gemini API key',
   'settings.savedToast': 'Settings saved',
   'settings.queuedEnrichToast': 'Queued {count} items for background enrichment',
+  'demo.bannerLabel': 'Sample Shelf Notice',
+  'demo.bannerHtml': '<strong>Read-Only Sample Shelf</strong> · Exploring 14 demo books &amp; BDs (search, series gaps, Pass-0 scan telemetry).',
+  'demo.signInCta': 'Sign in with Google to scan your own',
+  'demo.signInShort': 'Sign in with Google',
+  'demo.browseSampleBtn': 'Browse Read-Only Sample Shelf →',
+  'demo.readOnlyError': 'Sample Shelf is read-only. Sign in with Google to scan, add, or edit your own library.',
+  'demo.readOnlyBadge': 'Sample Mode (Read-Only)',
 };

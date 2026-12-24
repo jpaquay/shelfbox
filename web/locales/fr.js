@@ -589,4 +589,11 @@ export default {
   'settings.removedKeyToast': 'Clé API Gemini supprimée',
   'settings.savedToast': 'Paramètres enregistrés',
   'settings.queuedEnrichToast': '{count} ouvrages mis en file d’enrichissement',
+  'demo.bannerLabel': 'Avis bibliothèque de démonstration',
+  'demo.bannerHtml': '<strong>Bibliothèque d’exemple (lecture seule)</strong> · 14 livres &amp; BD de démo (recherche, séries manquantes, télémétrie Pass-0).',
+  'demo.signInCta': 'Se connecter avec Google pour scanner les vôtres',
+  'demo.signInShort': 'Connexion Google',
+  'demo.browseSampleBtn': 'Explorer la bibliothèque d’exemple (lecture seule) →',
+  'demo.readOnlyError': 'La bibliothèque d’exemple est en lecture seule. Connectez-vous avec Google pour gérer vos livres.',
+  'demo.readOnlyBadge': 'Mode démo (lecture seule)',
 };

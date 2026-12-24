@@ -1,5 +1,6 @@
 import { api, esc, safeColor, safeHttpUrl, url, state, toast, navigate, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
+import { isDemoMode } from '../auth.js';
 import { t, tItemType, tConfidence, tScanStatus } from '../i18n.js';
 
 let activeCandidateId = '';
@@ -185,7 +186,8 @@ async function renderUploadView(container, signal) {
   state.quota = quota;
 
   const hasAI = Boolean(settings.has_api_key || quota.server_key_available || quota.has_user_key);
-  const needsSetup = !hasAI || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit);
+  const demo = isDemoMode();
+  const needsSetup = !demo && (!hasAI || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit));
 
   container.innerHTML = `
     <div class="scan-landing-grid">
@@ -193,15 +195,15 @@ async function renderUploadView(container, signal) {
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.5rem;">
           <h2 style="margin:0;">${esc(t('scan.landingTitle'))}</h2>
           <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
-            ${renderQuotaPill(quota)}
-            ${(!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid' ? `
+            ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : renderQuotaPill(quota)}
+            ${!demo && ((!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid') ? `
               <button type="button" class="btn btn-sm btn-secondary" id="scan-btn-byok">
                 ${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}
               </button>
             ` : ''}
           </div>
         </div>
-        <p class="muted">${esc(t('scan.landingDesc'))}</p>
+        <p class="muted">${esc(demo ? t('demo.readOnlyError') : t('scan.landingDesc'))}</p>
 
         ${needsSetup ? `
           <div class="byok-banner ${quota.user_key_status === 'invalid' ? 'danger' : 'warn'}">
@@ -232,7 +234,12 @@ async function renderUploadView(container, signal) {
           </details>
         </div>
 
-        <div class="form-grid" style="margin-bottom:0.9rem;">
+        ${demo ? `
+          <div class="dropzone" style="opacity:0.78;cursor:default;">
+            <p style="margin:0 0 0.45rem;font-weight:700;">${esc(t('demo.readOnlyBadge'))}</p>
+            <p class="muted" style="margin:0;font-size:0.84rem;">${esc(t('demo.readOnlyError'))}</p>
+          </div>
+        ` : `<div class="form-grid" style="margin-bottom:0.9rem;">
           <label class="field">${esc(t('scan.fieldMode'))}
             <select id="scan-mode-select">
               <option value="full_shelf" selected>${esc(t('scan.modeFullShelf'))}</option>
@@ -260,7 +267,7 @@ async function renderUploadView(container, signal) {
               <input type="file" id="scan-batch-input" class="sr-only" accept="image/*" multiple>
             </label>
           </div>
-        </div>
+        </div>`}
 
         <div id="scan-progress" role="status" aria-live="polite" style="display:none;margin-top:0.9rem;padding:0.85rem;border-radius:10px;background:var(--primary-soft);color:var(--primary);font-weight:600;">
           ${esc(t('scan.progressInit'))}
@@ -287,7 +294,7 @@ async function renderUploadView(container, signal) {
                   <button type="button" class="btn btn-sm btn-primary" data-resume-scan="${esc(sc.id)}">
                     ${esc(sc.pending_count > 0 ? t('scan.resumeBtn') : t('scan.openBtn'))}
                   </button>
-                  <button type="button" class="btn btn-sm btn-danger" data-del-scan="${esc(sc.id)}">${esc(t('scan.deleteBtn'))}</button>
+                  ${demo ? '' : `<button type="button" class="btn btn-sm btn-danger" data-del-scan="${esc(sc.id)}">${esc(t('scan.deleteBtn'))}</button>`}
                 </div>
               </div>
             `).join('')}
@@ -475,7 +482,9 @@ function renderReviewWorkspace(container, sess) {
           <button type="button" class="mode-tab ${reviewMode === 'guided' ? 'active' : ''}" role="tab" aria-selected="${reviewMode === 'guided' ? 'true' : 'false'}" data-set-mode="guided">${esc(t('scan.modeGuidedTab'))}</button>
           <button type="button" class="mode-tab ${reviewMode === 'batch' ? 'active' : ''}" role="tab" aria-selected="${reviewMode === 'batch' ? 'true' : 'false'}" data-set-mode="batch">${esc(t('scan.modeBatchTab'))}</button>
         </div>
-        <button type="button" class="btn btn-sm" id="btn-add-missed">${esc(t('scan.addMissedBtn'))}</button>
+        ${isDemoMode()
+          ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>`
+          : `<button type="button" class="btn btn-sm" id="btn-add-missed">${esc(t('scan.addMissedBtn'))}</button>`}
         <button type="button" class="btn btn-sm" id="btn-new-scan">${esc(t('scan.newScanBtn'))}</button>
         <a href="#/collection" class="btn btn-sm btn-primary">${esc(t('scan.doneBtn'))}</a>
       </div>
@@ -606,7 +615,7 @@ function renderReviewWorkspace(container, sess) {
     if (e.target === missedModal) closeMissedModal();
   });
 
-  document.getElementById('btn-add-missed').addEventListener('click', () => {
+  document.getElementById('btn-add-missed')?.addEventListener('click', () => {
     if (!missedModal || !missedForm) return;
     missedForm.reset();
     if (!missedModal.open) missedModal.showModal();
@@ -653,20 +662,22 @@ function renderBatchPaneHTML(sess, cands) {
   const highPendingCount = pendingCands.filter((c) => c.confidence === 'high').length;
   const selectedPending = pendingCands.filter((c) => selectedBatchIds.has(c.id));
 
+  const demo = isDemoMode();
   return `
     <div class="batch-toolbar">
       <div style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center;justify-content:space-between;">
         <div class="pill-bar">
-          <button type="button" class="pill" id="btn-sel-all">${esc(t('scan.batchAllPending', { count: pendingCands.length }))}</button>
-          <button type="button" class="pill" id="btn-sel-high">${esc(t('scan.batchHighConf', { count: highPendingCount }))}</button>
-          <button type="button" class="pill" id="btn-sel-none">${esc(t('scan.batchClear'))}</button>
+          <button type="button" class="pill" id="btn-sel-all" ${demo ? 'disabled' : ''}>${esc(t('scan.batchAllPending', { count: pendingCands.length }))}</button>
+          <button type="button" class="pill" id="btn-sel-high" ${demo ? 'disabled' : ''}>${esc(t('scan.batchHighConf', { count: highPendingCount }))}</button>
+          <button type="button" class="pill" id="btn-sel-none" ${demo ? 'disabled' : ''}>${esc(t('scan.batchClear'))}</button>
         </div>
-        <select id="batch-loc-select" style="width:auto;min-width:170px;" aria-label="${esc(t('scan.batchLocAria'))}">
+        <select id="batch-loc-select" style="width:auto;min-width:170px;" aria-label="${esc(t('scan.batchLocAria'))}" ${demo ? 'disabled' : ''}>
           <option value="">${esc(t('scan.batchDefaultLoc'))}</option>
           ${state.locations.map((l) => `<option value="${esc(l.id)}" ${sess.default_location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
         </select>
       </div>
 
+      ${demo ? `<p class="muted" style="margin:0.5rem 0 0;font-size:0.8rem;">${esc(t('demo.readOnlyError'))}</p>` : `
       <div class="row-actions" style="margin-top:0.6rem;">
         <button type="button" class="btn btn-primary" id="btn-confirm-high" ${highPendingCount === 0 ? 'disabled' : ''}>
           ${esc(t('scan.batchConfirmHigh', { count: highPendingCount }))}
@@ -677,7 +688,7 @@ function renderBatchPaneHTML(sess, cands) {
         <button type="button" class="btn" id="btn-skip-selected" ${selectedPending.length === 0 ? 'disabled' : ''}>
           ${esc(t('scan.batchSkipSel'))}
         </button>
-      </div>
+      </div>`}
     </div>
 
     <div class="batch-list">
@@ -817,6 +828,7 @@ function wireBatchPaneEvents(container, sess, cands) {
 }
 
 function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
+  const demo = isDemoMode();
   return `
     <div class="spine-crop-bar">
       <canvas id="spine-crop-canvas" class="spine-crop-canvas"></canvas>
@@ -831,6 +843,7 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
     </div>
 
     <form id="cand-confirm-form" class="form-grid">
+      <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
       <label class="field full">${esc(t('scan.fieldTitleReq'))}
         <input type="text" name="title" value="${esc(cand.title)}" required autofocus>
       </label>
@@ -890,11 +903,14 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
           <button type="button" class="btn btn-sm" id="btn-prev-cand" ${currentIdx === 0 ? 'disabled' : ''}>${esc(t('scan.prevBtn'))}</button>
           <button type="button" class="btn btn-sm" id="btn-next-cand" ${currentIdx >= cands.length - 1 ? 'disabled' : ''}>${esc(t('scan.nextBtn'))}</button>
         </div>
-        <div class="row-actions">
+        ${demo
+          ? `<span class="muted" style="font-size:0.78rem;">${esc(t('demo.readOnlyBadge'))}</span>`
+          : `<div class="row-actions">
           <button type="button" class="btn" id="btn-skip-cand">${esc(t('scan.skipBtn'))}</button>
           <button type="submit" class="btn btn-primary">${esc(t('scan.confirmNextBtn'))}</button>
-        </div>
+        </div>`}
       </div>
+      </fieldset>
     </form>
 
     <div style="margin-top:1rem;border-top:1px solid var(--border);padding-top:0.8rem;">

@@ -5,9 +5,10 @@ import { renderLocations } from './views/locations.js';
 import { renderSettings } from './views/settings.js';
 import { openItemModal, openAddItemModal } from './views/item_detail.js';
 import { openByokWizard } from './byok_wizard.js';
-import { initAuth, getAuthState, renderAuthGate, renderUserChrome } from './auth.js';
+import { initAuth, getAuthState, isDemoMode, renderAuthGate, renderUserChrome, signInWithGoogle } from './auth.js';
+import { handleDemoApi } from './demo_data.js';
 import { initVoice, stopVoiceSession, refreshVoiceStatus, refreshVoiceLocale } from './voice.js';
-import { initLocale, t } from './i18n.js';
+import { initLocale, t, tHtml } from './i18n.js';
 
 const rawPath = window.location.pathname || '/';
 export const BASE_PATH = rawPath.endsWith('/')
@@ -162,6 +163,9 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
 }
 
 export async function api(path, opts = {}) {
+  if (isDemoMode() && !String(path).startsWith('/api/auth/')) {
+    return handleDemoApi(path, opts);
+  }
   const method = String(opts.method || 'GET').toUpperCase();
   if (typeof navigator !== 'undefined' && navigator.onLine === false && method !== 'GET') {
     const offlineErr = new Error(t('app.offlineWriteError'));
@@ -320,20 +324,24 @@ async function route() {
   const { signal } = controller;
 
   const main = document.getElementById('app-main');
+  const hash = (window.location.hash || '#/collection').replace(/^#\/?/, '');
+  const parts = hash.split('/');
+  const page = parts[0] || 'collection';
+
   const auth = getAuthState();
-  if (auth.auth_mode === 'firebase' && !auth.authenticated) {
+  const demoActive = isDemoMode();
+  syncDemoBanner(demoActive);
+  if (auth.auth_mode === 'firebase' && !auth.authenticated && page === 'signin') {
     document.body.classList.add('is-auth-gate');
     renderAuthGate(main, async () => {
       await refreshVoiceStatus();
+      window.location.hash = '#/collection';
       await route();
     });
     return;
   }
   document.body.classList.remove('is-auth-gate');
 
-  const hash = (window.location.hash || '#/collection').replace(/^#\/?/, '');
-  const parts = hash.split('/');
-  const page = parts[0] || 'collection';
   state.activeRoute = page;
 
   if (page === 'scan' && parts[1]) {
@@ -554,6 +562,19 @@ export function clearOfflineUserCache() {
   }
 }
 
+function syncDemoBanner(active) {
+  const banner = document.getElementById('demo-banner');
+  const textEl = document.getElementById('demo-banner-text');
+  const btn = document.getElementById('btn-demo-signin');
+  document.body.classList.toggle('is-demo-mode', Boolean(active));
+  if (!banner) return;
+  banner.hidden = !active;
+  if (active) {
+    if (textEl) textEl.innerHTML = tHtml('demo.bannerHtml');
+    if (btn) btn.textContent = t('demo.signInCta');
+  }
+}
+
 function initOfflineAndPWA() {
   const banner = document.getElementById('offline-banner');
   const syncOnlineState = () => {
@@ -618,12 +639,34 @@ document.addEventListener('DOMContentLoaded', async () => {
     applyThemeFromStorage();
     updateNavBadges();
     renderUserChrome();
+    syncDemoBanner(isDemoMode());
     refreshVoiceLocale();
     const banner = document.getElementById('offline-banner');
     if (banner && !banner.hidden) {
       banner.textContent = t('app.offlineBanner');
     }
     route();
+  });
+
+  document.getElementById('btn-demo-signin')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await signInWithGoogle();
+      if (getAuthState().authenticated) {
+        await refreshVoiceStatus();
+        await route();
+      }
+    } catch (err) {
+      toast(err.message || t('auth.signInFailed'), true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  window.addEventListener('shelfbox:signedin', async () => {
+    await refreshVoiceStatus();
+    await route();
   });
 
   document.querySelectorAll('[data-route="scan"]').forEach((link) => {
@@ -636,7 +679,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
-  document.getElementById('btn-top-add')?.addEventListener('click', () => openQuickAdd());
+  document.getElementById('btn-top-add')?.addEventListener('click', () => {
+    if (isDemoMode()) {
+      toast(t('demo.readOnlyError'), true);
+      return;
+    }
+    openQuickAdd();
+  });
   window.addEventListener('hashchange', route);
   window.addEventListener('shelfbox:signedout', () => {
     stopVoiceSession();

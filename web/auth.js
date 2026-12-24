@@ -85,6 +85,10 @@ export function getAuthState() {
   return authState;
 }
 
+export function isDemoMode() {
+  return authState.auth_mode === 'firebase' && !authState.authenticated;
+}
+
 export async function signInWithGoogle() {
   if (!firebaseConfig || !firebaseConfig.apiKey) {
     throw new Error(t('auth.missingFirebaseConfig'));
@@ -184,11 +188,18 @@ export function renderAuthGate(container, onSignedIn) {
       <button type="button" class="btn btn-primary" id="btn-google-signin" style="width:100%;padding:0.7rem 1.2rem;font-size:0.95rem;">
         ${esc(t('auth.signInGoogle'))}
       </button>
+      <button type="button" class="btn" id="btn-browse-sample-shelf" style="width:100%;margin-top:0.6rem;padding:0.55rem 1rem;font-size:0.88rem;">
+        ${esc(t('demo.browseSampleBtn'))}
+      </button>
       <p class="muted" style="margin:0.85rem 0 0;font-size:0.76rem;">
         ${esc(t('auth.privacyNote'))}
       </p>
     </section>
   `;
+
+  document.getElementById('btn-browse-sample-shelf')?.addEventListener('click', () => {
+    window.location.hash = '#/collection';
+  });
 
   document.getElementById('btn-google-signin')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
@@ -223,8 +234,26 @@ export function renderUserChrome() {
 
   if (!isSignedIn) {
     if (slot) {
-      slot.hidden = true;
-      slot.innerHTML = '';
+      if (isDemoMode()) {
+        slot.hidden = false;
+        slot.innerHTML = `<button type="button" class="btn btn-primary btn-sm" id="btn-topbar-signin">${esc(t('demo.signInShort'))}</button>`;
+        document.getElementById('btn-topbar-signin')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            await signInWithGoogle();
+            if (authState.authenticated) {
+              window.dispatchEvent(new CustomEvent('shelfbox:signedin'));
+            }
+          } catch (err) {
+            toast(err.message || t('auth.signInFailed'), true);
+            btn.disabled = false;
+          }
+        });
+      } else {
+        slot.hidden = true;
+        slot.innerHTML = '';
+      }
     }
     return;
   }

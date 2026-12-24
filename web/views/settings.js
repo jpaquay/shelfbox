@@ -1,4 +1,5 @@
 import { api, esc, url, state, toast, getThemePreference, setTheme, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { isDemoMode } from '../auth.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { getLocale, setLocale, t } from '../i18n.js';
 
@@ -41,8 +42,11 @@ export async function renderSettings(container, signal) {
   state.quota = quota;
   const currentLocale = getLocale();
   const currentTheme = getThemePreference();
+  const demo = isDemoMode();
   let backendLabel = settings.storage_backend || 'sqlite';
-  if (settings.storage_backend === 'firestore') {
+  if (settings.storage_backend === 'sample-demo') {
+    backendLabel = t('demo.readOnlyBadge');
+  } else if (settings.storage_backend === 'firestore') {
     backendLabel = settings.blob_backend === 'gcs'
       ? t('settings.backendFirestoreGcs')
       : t('settings.backendFirestoreLocal');
@@ -106,10 +110,14 @@ export async function renderSettings(container, signal) {
   container.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:1rem;align-items:start;">
       <section class="panel">
-        <h2 style="margin-top:0;">${esc(t('settings.aiSectionTitle'))}</h2>
-        ${vaultCard}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <h2 style="margin-top:0;">${esc(t('settings.aiSectionTitle'))}</h2>
+          ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
+        </div>
+        ${demo ? `<p class="muted" style="font-size:0.84rem;">${esc(t('demo.readOnlyError'))}</p>` : vaultCard}
 
         <form id="settings-form" class="form-grid">
+          <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
           <label class="field full">${esc(t('settings.fieldPasteKey'))}
             <input type="password" name="gemini_api_key" placeholder="${esc(t('settings.pasteKeyPlaceholder'))}" autocomplete="off">
           </label>
@@ -128,8 +136,9 @@ export async function renderSettings(container, signal) {
             </select>
           </label>
           <div class="full">
-            <button type="submit" class="btn btn-primary">${esc(t('settings.saveBtn'))}</button>
+            ${demo ? '' : `<button type="submit" class="btn btn-primary">${esc(t('settings.saveBtn'))}</button>`}
           </div>
+          </fieldset>
         </form>
       </section>
 
@@ -160,17 +169,22 @@ export async function renderSettings(container, signal) {
             ${t('settings.missingStatsHtml', { covers: st.missing_covers || 0, summaries: st.missing_summaries || 0 })}
           </p>
           <div style="margin-bottom:1.25rem;">
-            <button type="button" class="btn btn-blue" id="btn-enrich-all">${esc(t('settings.fetchMissingBtn'))}</button>
+            <button type="button" class="btn btn-blue" id="btn-enrich-all" ${demo ? 'disabled' : ''}>${esc(t('settings.fetchMissingBtn'))}</button>
           </div>
 
-          <h3 style="margin-bottom:0.5rem;">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
+          <h3 style="margin-bottom:0.5rem;">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' || demo ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
           <p class="muted" style="margin-top:0;font-size:0.8rem;">
             ${t('settings.storageBackendHtml', { backend: esc(backendLabel) })}
           </p>
           <div class="row-actions">
-            <a href="${esc(url('/api/export/json'))}" class="btn" download>${esc(t('settings.exportJson'))}</a>
-            <a href="${esc(url('/api/export/csv'))}" class="btn" download>${esc(t('settings.exportCsv'))}</a>
-            ${settings.storage_backend === 'firestore' ? '' : `<a href="${esc(url('/api/backup/db'))}" class="btn btn-primary" download>${esc(t('settings.downloadDb'))}</a>`}
+            ${demo ? `
+              <button type="button" class="btn" disabled title="${esc(t('demo.readOnlyError'))}">${esc(t('settings.exportJson'))}</button>
+              <button type="button" class="btn" disabled title="${esc(t('demo.readOnlyError'))}">${esc(t('settings.exportCsv'))}</button>
+            ` : `
+              <a href="${esc(url('/api/export/json'))}" class="btn" download>${esc(t('settings.exportJson'))}</a>
+              <a href="${esc(url('/api/export/csv'))}" class="btn" download>${esc(t('settings.exportCsv'))}</a>
+              ${settings.storage_backend === 'firestore' ? '' : `<a href="${esc(url('/api/backup/db'))}" class="btn btn-primary" download>${esc(t('settings.downloadDb'))}</a>`}
+            `}
           </div>
         </section>
       </div>
@@ -237,7 +251,7 @@ export async function renderSettings(container, signal) {
     });
   });
 
-  document.getElementById('settings-form').addEventListener('submit', (e) => {
+  document.getElementById('settings-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const form = e.currentTarget;
     withSubmitLock(form, async () => {
@@ -267,7 +281,7 @@ export async function renderSettings(container, signal) {
     });
   });
 
-  document.getElementById('btn-enrich-all').addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
+  document.getElementById('btn-enrich-all')?.addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
     try {
       const res = await api('/api/enrich/missing', { method: 'POST' });
       toast(t('settings.queuedEnrichToast', { count: res.queued }));

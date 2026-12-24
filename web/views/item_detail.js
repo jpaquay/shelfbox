@@ -1,4 +1,5 @@
 import { api, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
+import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tReadingStatus } from '../i18n.js';
 
 export async function openItemModal(itemId, onChanged) {
@@ -47,10 +48,14 @@ export async function openItemModal(itemId, onChanged) {
     const prevId = curIdx > 0 ? list[curIdx - 1].id : '';
     const nextId = curIdx >= 0 && curIdx + 1 < list.length ? list[curIdx + 1].id : '';
     const coverSrc = coverImgUrl(it);
+    const demo = isDemoMode();
 
     body.innerHTML = `
       <div class="modal-header">
-        <h2 id="item-modal-title">${esc(it.title)}</h2>
+        <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <h2 id="item-modal-title">${esc(it.title)}</h2>
+          ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
+        </div>
         <div class="row-actions">
           ${curIdx >= 0 ? `
             <button type="button" class="btn btn-sm" id="btn-prev-item" ${!prevId ? 'disabled' : ''}>${esc(t('item.prev'))}</button>
@@ -66,7 +71,7 @@ export async function openItemModal(itemId, onChanged) {
               ? `<img src="${esc(coverSrc)}" alt="${esc(it.title)}" class="detail-cover" decoding="async">`
               : `<div class="detail-cover cover-placeholder" style="display:flex;align-items:center;justify-content:center;"><strong>${esc(it.title)}</strong></div>`
             }
-            <div style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.65rem;">
+            ${demo ? '' : `<div style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.65rem;">
               <button type="button" class="btn btn-sm btn-blue" id="btn-reenrich-item">${esc(t('item.autoFetch'))}</button>
               <button type="button" class="btn btn-sm" id="btn-pick-cover-online">${esc(t('item.chooseCoverOnline'))}</button>
               <label class="btn btn-sm" style="cursor:pointer;">
@@ -78,7 +83,7 @@ export async function openItemModal(itemId, onChanged) {
                 <input type="file" id="input-custom-cover" class="sr-only" accept="image/*">
               </label>
               ${it.cover_url ? `<button type="button" class="btn btn-sm btn-danger" id="btn-remove-cover">${esc(t('item.removeCover'))}</button>` : ''}
-            </div>
+            </div>`}
           </div>
 
           <div>
@@ -96,8 +101,8 @@ export async function openItemModal(itemId, onChanged) {
 
             <div class="star-picker" role="group" aria-label="${esc(t('item.ratingAria'))}">
               <span class="muted" style="font-size:0.78rem;margin-right:0.25rem;">${esc(t('item.ratingLabel'))}</span>
-              ${[1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn ${it.rating >= n ? 'on' : ''}" data-star="${n}" aria-pressed="${it.rating === n ? 'true' : 'false'}" aria-label="${esc(t('item.rateTitle', { n }))}" title="${esc(t('item.rateTitle', { n }))}">★</button>`).join('')}
-              ${it.rating > 0 ? `<button type="button" class="btn btn-sm" data-star="0" style="padding:0.1rem 0.45rem;font-size:0.72rem;margin-left:0.25rem;">${esc(t('item.clearRating'))}</button>` : ''}
+              ${[1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn ${it.rating >= n ? 'on' : ''}" data-star="${n}" aria-pressed="${it.rating === n ? 'true' : 'false'}" aria-label="${esc(t('item.rateTitle', { n }))}" title="${esc(t('item.rateTitle', { n }))}" ${demo ? 'disabled' : ''}>★</button>`).join('')}
+              ${it.rating > 0 && !demo ? `<button type="button" class="btn btn-sm" data-star="0" style="padding:0.1rem 0.45rem;font-size:0.72rem;margin-left:0.25rem;">${esc(t('item.clearRating'))}</button>` : ''}
             </div>
 
             <div id="online-cover-picker" style="display:none;margin-bottom:0.85rem;"></div>
@@ -108,18 +113,19 @@ export async function openItemModal(itemId, onChanged) {
               ${it.loaned_to ? `
                 <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
                   <span>${tHtml('item.loanedToHtml', { name: it.loaned_to })}${it.loan_due_at ? esc(t('item.loanDue', { date: it.loan_due_at })) : ''}</span>
-                  <button type="button" class="btn btn-sm btn-primary" id="btn-return-item">${esc(t('item.markReturned'))}</button>
+                  ${demo ? '' : `<button type="button" class="btn btn-sm btn-primary" id="btn-return-item">${esc(t('item.markReturned'))}</button>`}
                 </div>
-              ` : `
+              ` : (demo ? `<div class="muted" style="font-size:0.82rem;">${esc(t('demo.readOnlyError'))}</div>` : `
                 <form id="loan-form" style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
                   <input type="text" name="loaned_to" aria-label="${esc(t('item.loanPlaceholder'))}" placeholder="${esc(t('item.loanPlaceholder'))}" style="flex:1 1 150px;" required>
                   <input type="date" name="loan_due_at" aria-label="${esc(t('item.loanDueAria'))}" style="width:auto;">
                   <button type="submit" class="btn btn-sm">${esc(t('item.loanOut'))}</button>
                 </form>
-              `}
+              `)}
             </div>
 
             <form id="edit-item-form" class="form-grid">
+              <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
               <label class="field full">${esc(t('item.fieldTitle'))}
                 <input type="text" name="title" value="${esc(it.title)}" required>
               </label>
@@ -186,9 +192,12 @@ export async function openItemModal(itemId, onChanged) {
                 <textarea name="notes">${esc(it.notes)}</textarea>
               </label>
               <div class="full" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-top:0.35rem;">
-                <button type="button" class="btn btn-danger" id="btn-delete-item">${esc(t('item.deleteItem'))}</button>
-                <button type="submit" class="btn btn-primary">${esc(t('item.saveChanges'))}</button>
+                ${demo
+                  ? `<span class="muted" style="font-size:0.8rem;">${esc(t('demo.readOnlyBadge'))}</span>`
+                  : `<button type="button" class="btn btn-danger" id="btn-delete-item">${esc(t('item.deleteItem'))}</button>
+                <button type="submit" class="btn btn-primary">${esc(t('item.saveChanges'))}</button>`}
               </div>
+              </fieldset>
             </form>
           </div>
         </div>
@@ -288,7 +297,7 @@ export async function openItemModal(itemId, onChanged) {
       }));
     });
 
-    document.getElementById('btn-pick-cover-online').addEventListener('click', async (e) => {
+    document.getElementById('btn-pick-cover-online')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const box = document.getElementById('online-cover-picker');
       btn.disabled = true;
@@ -370,7 +379,7 @@ export async function openItemModal(itemId, onChanged) {
       });
     });
 
-    document.getElementById('btn-reenrich-item').addEventListener('click', async (e) => {
+    document.getElementById('btn-reenrich-item')?.addEventListener('click', async (e) => {
       e.target.disabled = true;
       try {
         const updated = await api(`/api/items/${encodeURIComponent(it.id)}/enrich`, { method: 'POST' });
@@ -397,11 +406,11 @@ export async function openItemModal(itemId, onChanged) {
         toast(err.message, true);
       }
     };
-    document.getElementById('input-camera-cover').addEventListener('change', (e) => {
+    document.getElementById('input-camera-cover')?.addEventListener('change', (e) => {
       uploadCoverFile(e.target.files[0]);
       e.target.value = '';
     });
-    document.getElementById('input-custom-cover').addEventListener('change', (e) => {
+    document.getElementById('input-custom-cover')?.addEventListener('change', (e) => {
       uploadCoverFile(e.target.files[0]);
       e.target.value = '';
     });
@@ -442,7 +451,7 @@ export async function openItemModal(itemId, onChanged) {
       }));
     }
 
-    document.getElementById('btn-delete-item').addEventListener('click', async (e) => {
+    document.getElementById('btn-delete-item')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const ok = await confirmDialog({
         title: t('item.confirmDeleteTitle'),

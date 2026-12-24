@@ -2816,6 +2816,30 @@ body.is-offline #btn-top-add {
   font-weight: 650;
 }
 
+.demo-banner {
+  background: var(--primary-soft);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  padding: 0.5rem 1.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  font-size: 0.82rem;
+}
+
+.loading-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 0.9rem;
+  margin-top: 1rem;
+}
+
+body.is-demo-mode #btn-voice-toggle {
+  display: none;
+}
+
 dialog.sheet-modal.confirm-modal {
   max-width: min(460px, 94vw);
 }

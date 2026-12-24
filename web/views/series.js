@@ -1,4 +1,5 @@
 import { api, coverImgUrl, esc, toast, openItemDetail, isAbortError, withSubmitLock } from '../app.js';
+import { isDemoMode } from '../auth.js';
 import { getLocale, t, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
 const MAX_VOLUME_PILLS = 80;
@@ -329,6 +330,7 @@ function renderVolumePills(sr) {
   const missing = new Set(sr.missing_volumes || []);
   const maxV = Math.max(sr.max_volume || 0, sr.expected_total || 0);
   if (maxV === 0) return '';
+  const demo = isDemoMode();
 
   const pills = [];
   for (let v = 1; v <= Math.min(maxV, MAX_VOLUME_PILLS); v++) {
@@ -337,7 +339,7 @@ function renderVolumePills(sr) {
     } else if (wish.has(v)) {
       pills.push(`<span class="vol-pill wishlist" title="${esc(t('series.volWishlistTitle'))}">#${v}</span>`);
     } else if (missing.has(v)) {
-      pills.push(`<button type="button" class="vol-pill missing" data-series-id="${esc(sr.id)}" data-wishlist-vol="${v}" title="${esc(t('series.volMissingTitle', { vol: v }))}">+ #${v}</button>`);
+      pills.push(`<button type="button" class="vol-pill missing" data-series-id="${esc(sr.id)}" data-wishlist-vol="${v}" title="${esc(demo ? t('demo.readOnlyBadge') : t('series.volMissingTitle', { vol: v }))}" ${demo ? 'disabled' : ''}>+ #${v}</button>`);
     }
   }
   if (maxV > MAX_VOLUME_PILLS) {
@@ -348,11 +350,12 @@ function renderVolumePills(sr) {
 }
 
 function renderSeriesDetail(sr) {
+  const demo = isDemoMode();
   return `
     <div class="panel" style="margin-bottom:1.1rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.8rem;">
         <div>
-          <h3 style="margin:0;">${esc(sr.name)}</h3>
+          <h3 style="margin:0;">${esc(sr.name)} ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}</h3>
           <span class="muted">${esc(t('series.detailStats', { owned: sr.owned_count, missing: (sr.missing_volumes || []).length }))}</span>
         </div>
         <a href="#/series" class="btn btn-sm">${esc(t('series.backAll'))}</a>
@@ -361,6 +364,7 @@ function renderSeriesDetail(sr) {
       ${renderVolumePills(sr)}
 
       <form id="series-edit-form" class="form-grid" style="margin-top:0.9rem;">
+        <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
         <label class="field">${esc(t('series.fieldType'))}
           <select name="item_type">
             ${['comic', 'manga', 'graphic_novel', 'book', 'magazine'].map((tp) => `<option value="${tp}" ${sr.item_type === tp ? 'selected' : ''}>${esc(tItemType(tp))}</option>`).join('')}
@@ -376,8 +380,9 @@ function renderSeriesDetail(sr) {
           <input type="text" name="notes" value="${esc(sr.notes)}">
         </label>
         <div class="full">
-          <button type="submit" class="btn btn-primary btn-sm">${esc(t('series.saveBtn'))}</button>
+          ${demo ? '' : `<button type="submit" class="btn btn-primary btn-sm">${esc(t('series.saveBtn'))}</button>`}
         </div>
+        </fieldset>
       </form>
 
       <div class="items-grid" style="margin-top:1rem;">

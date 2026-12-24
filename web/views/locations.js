@@ -1,4 +1,5 @@
 import { api, esc, safeColor, state, toast, refreshRefs, confirmDialog, withSubmitLock } from '../app.js';
+import { isDemoMode } from '../auth.js';
 import { t } from '../i18n.js';
 
 let editingLocId = '';
@@ -28,14 +29,18 @@ export async function renderLocations(container, signal) {
   if (editingLblId && !state.labels.some((lb) => lb.id === editingLblId)) {
     editingLblId = '';
   }
+  const demo = isDemoMode();
 
   container.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:1rem;align-items:start;">
       <section class="panel">
-        <h2 style="margin-top:0;">${esc(t('locations.heading'))}</h2>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <h2 style="margin-top:0;">${esc(t('locations.heading'))}</h2>
+          ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
+        </div>
         <p class="muted">${esc(t('locations.subtitle'))}</p>
 
-        <form id="loc-form" class="form-grid" style="margin-bottom:1rem;">
+        ${demo ? `<p class="muted" style="font-size:0.82rem;margin-bottom:1rem;">${esc(t('demo.readOnlyError'))}</p>` : `<form id="loc-form" class="form-grid" style="margin-bottom:1rem;">
           <label class="field">${esc(t('locations.fieldName'))}
             <input type="text" name="name" placeholder="${esc(t('locations.namePlaceholder'))}" required>
           </label>
@@ -51,7 +56,7 @@ export async function renderLocations(container, signal) {
           <div class="full">
             <button type="submit" class="btn btn-primary">${esc(t('locations.addBtn'))}</button>
           </div>
-        </form>
+        </form>`}
 
         <div class="table-wrap">
           <table class="data-table">
@@ -97,10 +102,10 @@ export async function renderLocations(container, signal) {
                     </td>
                     <td>${l.total_count}</td>
                     <td style="text-align:right;white-space:nowrap;">
-                      <div class="row-actions" style="justify-content:flex-end;">
+                      ${demo ? '' : `<div class="row-actions" style="justify-content:flex-end;">
                         <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}">${esc(t('locations.editBtn'))}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}">${esc(t('locations.deleteBtn'))}</button>
-                      </div>
+                      </div>`}
                     </td>
                   </tr>
                 `;
@@ -111,10 +116,13 @@ export async function renderLocations(container, signal) {
       </section>
 
       <section class="panel">
-        <h2 style="margin-top:0;">${esc(t('locations.labelsHeading'))}</h2>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <h2 style="margin-top:0;">${esc(t('locations.labelsHeading'))}</h2>
+          ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
+        </div>
         <p class="muted">${esc(t('locations.labelsSubtitle'))}</p>
 
-        <form id="lbl-form" class="form-grid" style="margin-bottom:1rem;">
+        ${demo ? '' : `<form id="lbl-form" class="form-grid" style="margin-bottom:1rem;">
           <label class="field">${esc(t('locations.fieldLabelName'))}
             <input type="text" name="name" placeholder="${esc(t('locations.labelPlaceholder'))}" required>
           </label>
@@ -124,7 +132,7 @@ export async function renderLocations(container, signal) {
           <div class="full">
             <button type="submit" class="btn btn-primary">${esc(t('locations.addLabelBtn'))}</button>
           </div>
-        </form>
+        </form>`}
 
         <div class="table-wrap">
           <table class="data-table">
@@ -157,10 +165,10 @@ export async function renderLocations(container, signal) {
                     <td><span class="label-dot" style="background:${esc(safeColor(lb.color))};"></span><strong>${esc(lb.name)}</strong></td>
                     <td>${lb.item_count}</td>
                     <td style="text-align:right;white-space:nowrap;">
-                      <div class="row-actions" style="justify-content:flex-end;">
+                      ${demo ? '' : `<div class="row-actions" style="justify-content:flex-end;">
                         <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}">${esc(t('locations.editBtn'))}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}">${esc(t('locations.deleteBtn'))}</button>
-                      </div>
+                      </div>`}
                     </td>
                   </tr>
                 `;
@@ -177,7 +185,7 @@ export async function renderLocations(container, signal) {
     await renderLocations(container, signal);
   };
 
-  document.getElementById('loc-form').addEventListener('submit', (e) => {
+  document.getElementById('loc-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const form = e.currentTarget;
     withSubmitLock(form, async () => {
@@ -200,7 +208,7 @@ export async function renderLocations(container, signal) {
     });
   });
 
-  document.getElementById('lbl-form').addEventListener('submit', (e) => {
+  document.getElementById('lbl-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const form = e.currentTarget;
     withSubmitLock(form, async () => {
