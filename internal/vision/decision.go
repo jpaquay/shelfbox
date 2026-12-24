@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/config"
-	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/decisions"
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
@@ -102,9 +102,16 @@ type SingleItemDetailedAnalyzer interface {
 	IdentifySingleItemDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*SingleItemResult, error)
 }
 
+func decisionAPIVersion(target aiclient.Target) string {
+	if target.IsVertex() {
+		return ""
+	}
+	return "v1beta"
+}
+
 // TriageSingleItem runs Pass 0 on a single-book photo using Gemini Decision 2
 // (low-res image, zero output tokens) to route clear covers/barcodes to Gemini 3.5 Flash-Lite
-// and reserve Gemini 4 Helium for degraded, stylized, or single-spine shots.
+// and reserve Gemini 4 Helium/Hydrogen for degraded, stylized, or single-spine shots.
 func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*SingleItemTriage, error) {
 	if g.runSingleTriageFunc != nil {
 		return g.runSingleTriageFunc(ctx, imageBytes, mimeType, apiKey)
@@ -117,7 +124,7 @@ func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte
 	triageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	client, err := g.getClient(target, "v1beta")
+	client, err := g.getClient(target, decisionAPIVersion(target))
 	if err != nil {
 		return nil, fmt.Errorf("create genai client for single-item decision triage: %w", err)
 	}
@@ -171,7 +178,6 @@ func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte
 
 	t0 := time.Now()
 	resp, err := client.Decisions.Create(triageCtx, operations.CreateDecisionRequest{
-		APIVersion: genai.Ptr("v1beta"),
 		Body: decisions.CreateDecisionRequest{
 			Model:     DefaultDecisionModel,
 			Input:     input,
@@ -304,7 +310,7 @@ func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mim
 	triageCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	client, err := g.getClient(target, "v1beta")
+	client, err := g.getClient(target, decisionAPIVersion(target))
 	if err != nil {
 		return nil, fmt.Errorf("create genai client for decision triage: %w", err)
 	}
@@ -412,7 +418,6 @@ func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mim
 
 	t0 := time.Now()
 	resp, err := client.Decisions.Create(triageCtx, operations.CreateDecisionRequest{
-		APIVersion: genai.Ptr("v1beta"),
 		Body: decisions.CreateDecisionRequest{
 			Model:     DefaultDecisionModel,
 			Input:     input,

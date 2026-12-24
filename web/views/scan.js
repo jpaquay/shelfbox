@@ -184,7 +184,8 @@ async function renderUploadView(container, signal) {
   const quota = settings.quota || {};
   state.quota = quota;
 
-  const needsSetup = !settings.has_api_key || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit);
+  const hasAI = Boolean(settings.has_api_key || quota.server_key_available || quota.has_user_key);
+  const needsSetup = !hasAI || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit);
 
   container.innerHTML = `
     <div class="scan-landing-grid">

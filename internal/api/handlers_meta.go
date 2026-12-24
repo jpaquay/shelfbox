@@ -45,9 +45,11 @@ func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	apiKey, source, visionModel, summaryModel, prefLang := s.resolveGeminiConfig(r.Context())
 	quota := s.getQuotaStatus(r.Context())
+	hasAI := apiKey != "" || (source == "vertex" && s.ServerTarget.IsVertex())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"has_api_key":        apiKey != "",
+		"has_api_key":        hasAI,
 		"api_key_source":     source,
+		"ai_backend":         source,
 		"vision_model":       visionModel,
 		"summary_model":      summaryModel,
 		"preferred_language": prefLang,

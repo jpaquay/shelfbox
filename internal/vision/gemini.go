@@ -341,6 +341,13 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 	}
 
 	route, readerModel, res, maxSide, maxOut := planSingleItemFromTriage(triage, model)
+	escalationModel := config.ModelGemini4Helium
+	if target, tErr := g.resolveTarget(apiKey); tErr == nil && target.IsVertex() {
+		escalationModel = config.ModelGemini4Hydrogen
+		if readerModel == config.ModelGemini4Helium {
+			readerModel = config.ModelGemini4Hydrogen
+		}
+	}
 	if triage != nil {
 		triage.Route = route
 		triage.ReaderModel = readerModel
@@ -356,14 +363,14 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 		return &SingleItemResult{Triage: triage}, err
 	}
 
-	if (err != nil || !usableSingleBook(book)) && readerModel != config.ModelGemini4Helium {
+	if (err != nil || !usableSingleBook(book)) && readerModel != escalationModel {
 		escBytes, escMime := downscaleForPass01(img, normBytes, normMime, 1280)
-		escBook, escErr := g.runSingleItemPass(ctx, prompt, escBytes, escMime, apiKey, config.ModelGemini4Helium, interactions.MediaResolutionHigh, 768)
+		escBook, escErr := g.runSingleItemPass(ctx, prompt, escBytes, escMime, apiKey, escalationModel, interactions.MediaResolutionHigh, 768)
 		if escErr == nil && usableSingleBook(escBook) {
 			if triage != nil {
 				triage.Escalated = true
 				triage.Route = "decision_single_escalated_retry"
-				triage.ReaderModel = config.ModelGemini4Helium
+				triage.ReaderModel = escalationModel
 			}
 			return &SingleItemResult{Book: escBook, Triage: triage}, nil
 		}
@@ -431,6 +438,21 @@ func (g *GeminiAnalyzer) runVisionInteraction(ctx context.Context, prompt string
 	return g.runVisionInteractionWithConfig(ctx, prompt, schema, imageBytes, mimeType, apiKey, model, res, "", maxOutputTokens)
 }
 
+func (g *GeminiAnalyzer) resolveModelForTarget(model string, target aiclient.Target) string {
+	mdl := g.resolveModel(model)
+	if target.IsVertex() && mdl == config.ModelGemini4Helium {
+		return config.ModelGemini4Hydrogen
+	}
+	return mdl
+}
+
+func normalizeThinkingForModel(model string, thinking interactions.ThinkingLevel) interactions.ThinkingLevel {
+	if strings.EqualFold(strings.TrimSpace(model), config.ModelGemini4Neon) && thinking == interactions.ThinkingLevelMinimal {
+		return interactions.ThinkingLevelLow
+	}
+	return thinking
+}
+
 func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 	ctx context.Context,
 	prompt string,
@@ -449,7 +471,8 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 		return "", err
 	}
 
-	mdl := g.resolveModel(model)
+	mdl := g.resolveModelForTarget(model, target)
+	thinking = normalizeThinkingForModel(mdl, thinking)
 
 	client, err := g.getClient(target, "")
 	if err != nil {

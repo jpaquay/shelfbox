@@ -491,6 +491,13 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	bands, route, readerModel, skipPass1, directSingle := planFromTriage(triage, 0, scanMode, effectiveModel)
+	escalationModel := config.ModelGemini4Helium
+	if target, tErr := g.resolveTarget(apiKey); tErr == nil && target.IsVertex() {
+		escalationModel = config.ModelGemini4Hydrogen
+		if readerModel == config.ModelGemini4Helium {
+			readerModel = config.ModelGemini4Hydrogen
+		}
+	}
 	if triage != nil {
 		triage.Route = route
 		triage.SkippedPass1 = skipPass1
@@ -507,13 +514,13 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		if singleErr != nil && isNonRetryableVisionAuthErr(singleErr) {
 			return &ScanResult{Triage: triage}, singleErr
 		}
-		if (singleErr != nil || !usableSingleBook(item)) && readerModel != config.ModelGemini4Helium {
+		if (singleErr != nil || !usableSingleBook(item)) && readerModel != escalationModel {
 			escBytes, escMime := downscaleForPass01(img, workBytes, workMime, 1280)
-			if escItem, escErr := g.runSingleItemPass(ctx, singleItemPrompt, escBytes, escMime, apiKey, config.ModelGemini4Helium, interactions.MediaResolutionHigh, 768); escErr == nil && usableSingleBook(escItem) {
+			if escItem, escErr := g.runSingleItemPass(ctx, singleItemPrompt, escBytes, escMime, apiKey, escalationModel, interactions.MediaResolutionHigh, 768); escErr == nil && usableSingleBook(escItem) {
 				item = escItem
 				singleErr = nil
 				if triage != nil {
-					triage.ReaderModel = config.ModelGemini4Helium
+					triage.ReaderModel = escalationModel
 					triage.Route = "single_item_escalated"
 				}
 			}

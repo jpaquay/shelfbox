@@ -132,6 +132,9 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	if mdl == "" {
 		mdl = config.DefaultSummaryModel
 	}
+	if target.IsVertex() && mdl == config.ModelGemini4Helium {
+		mdl = config.ModelGemini4Hydrogen
+	}
 
 	client, err := g.getClient(target)
 	if err != nil {
@@ -232,19 +235,23 @@ func CountSearchQueries(interaction *interactions.Interaction) int {
 }
 
 func resolveSummaryThinkingLevel(override, model string) interactions.ThinkingLevel {
+	tl := summaryThinkingLevel(model)
 	if strings.TrimSpace(override) != "" {
 		switch config.NormalizeThinkingLevel(override) {
 		case "minimal":
-			return interactions.ThinkingLevelMinimal
+			tl = interactions.ThinkingLevelMinimal
 		case "low":
-			return interactions.ThinkingLevelLow
+			tl = interactions.ThinkingLevelLow
 		case "medium":
-			return interactions.ThinkingLevelMedium
+			tl = interactions.ThinkingLevelMedium
 		case "high":
-			return interactions.ThinkingLevelHigh
+			tl = interactions.ThinkingLevelHigh
 		}
 	}
-	return summaryThinkingLevel(model)
+	if strings.EqualFold(strings.TrimSpace(model), config.ModelGemini4Neon) && tl == interactions.ThinkingLevelMinimal {
+		return interactions.ThinkingLevelLow
+	}
+	return tl
 }
 
 func summaryThinkingLevel(model string) interactions.ThinkingLevel {

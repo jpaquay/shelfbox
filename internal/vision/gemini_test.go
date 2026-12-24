@@ -937,3 +937,29 @@ func TestPlanSingleItemFromTriageAndEscalation(t *testing.T) {
 		t.Fatalf("unexpected escalated result: book=%+v triage=%+v", resDet.Book, resDet.Triage)
 	}
 }
+
+func TestVertexDecisionVersionAndModelMapping(t *testing.T) {
+	vTarget := aiclient.ForVertex("netdev-edge", "global")
+	aTarget := aiclient.ForAPIKey("AI" + "zaSyTestKey12345678901234567890123456")
+
+	if got := decisionAPIVersion(vTarget); got != "" {
+		t.Fatalf("expected empty decisionAPIVersion on Vertex (SDK sets v1beta1/projects/locations), got %q", got)
+	}
+	if got := decisionAPIVersion(aTarget); got != "v1beta" {
+		t.Fatalf("expected v1beta decisionAPIVersion on AI Studio, got %q", got)
+	}
+
+	g := NewGeminiAnalyzerWithTarget(vTarget, config.ModelGemini4Helium)
+	if got := g.resolveModelForTarget(config.ModelGemini4Helium, vTarget); got != config.ModelGemini4Hydrogen {
+		t.Fatalf("expected Vertex helium->hydrogen mapping, got %q", got)
+	}
+	if got := g.resolveModelForTarget(config.ModelGemini4Helium, aTarget); got != config.ModelGemini4Helium {
+		t.Fatalf("expected AI Studio helium preserved, got %q", got)
+	}
+	if got := normalizeThinkingForModel(config.ModelGemini4Neon, interactions.ThinkingLevelMinimal); got != interactions.ThinkingLevelLow {
+		t.Fatalf("expected neon minimal thinking upgraded to low, got %v", got)
+	}
+	if got := normalizeThinkingForModel(config.ModelGemini4Hydrogen, interactions.ThinkingLevelMinimal); got != interactions.ThinkingLevelMinimal {
+		t.Fatalf("expected hydrogen minimal thinking preserved, got %v", got)
+	}
+}

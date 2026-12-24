@@ -687,7 +687,7 @@ async function diagnoseVoiceBYOK() {
       openByokWizard({ reason: 'USER_KEY_INVALID', onConnected: () => refreshVoiceStatus() });
     } else if (!q.has_user_key && !q.unlimited && q.server_key_available && q.starter_voice_limit > 0 && q.starter_voice_used >= q.starter_voice_limit) {
       openByokWizard({ reason: 'STARTER_QUOTA_EXCEEDED', onConnected: () => refreshVoiceStatus() });
-    } else if (!settings.has_api_key) {
+    } else if (!settings.has_api_key && !q.server_key_available && !q.has_user_key) {
       openByokWizard({ reason: 'GEMINI_KEY_REQUIRED', onConnected: () => refreshVoiceStatus() });
     }
   } catch {

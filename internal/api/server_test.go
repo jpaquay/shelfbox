@@ -2115,4 +2115,28 @@ func TestUserQuotaOverridesAndQuickScanBucket(t *testing.T) {
 	if r402.StatusCode != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 on 3rd quick-identify for limit=2 user, got %d", r402.StatusCode)
 	}
+
+	// 4. GET /api/settings reports has_api_key=true and api_key_source="vertex" when Vertex ADC is configured without GEMINI_API_KEY.
+	settingsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/settings", nil)
+	settingsReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: otherCookie})
+	settingsResp, err := http.DefaultClient.Do(settingsReq)
+	if err != nil {
+		t.Fatalf("GET /api/settings: %v", err)
+	}
+	defer settingsResp.Body.Close()
+	if settingsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/settings, got %d", settingsResp.StatusCode)
+	}
+	var settingsPayload struct {
+		HasAPIKey    bool        `json:"has_api_key"`
+		APIKeySource string      `json:"api_key_source"`
+		AIBackend    string      `json:"ai_backend"`
+		Quota        QuotaStatus `json:"quota"`
+	}
+	if err := json.NewDecoder(settingsResp.Body).Decode(&settingsPayload); err != nil {
+		t.Fatalf("decode /api/settings: %v", err)
+	}
+	if !settingsPayload.HasAPIKey || settingsPayload.APIKeySource != "vertex" || settingsPayload.AIBackend != "vertex" || !settingsPayload.Quota.ServerKeyAvailable {
+		t.Fatalf("expected Vertex ADC settings to report has_api_key=true, source=vertex, server_key_available=true; got %+v", settingsPayload)
+	}
 }
