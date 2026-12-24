@@ -15,8 +15,8 @@ let firebaseModulesPromise = null;
 async function loadFirebaseAuthSDK() {
   if (!firebaseModulesPromise) {
     firebaseModulesPromise = Promise.all([
-      import('https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js'),
-      import('https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js'),
+      import('https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js'),
+      import('https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js'),
     ]);
   }
   return firebaseModulesPromise;

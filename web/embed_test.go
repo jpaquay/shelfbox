@@ -282,6 +282,14 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 		t.Errorf("app.js must provide AbortController route cancellation, confirmDialog, and safeColor")
 	}
 
+	authJS := readAsset("auth.js")
+	if !strings.Contains(authJS, "firebasejs/13.5.1/firebase-app.js") || !strings.Contains(authJS, "firebasejs/13.5.1/firebase-auth.js") {
+		t.Errorf("auth.js must import Firebase JS SDK 13.5.1 (referrerPolicy fix for HTTP referrer-restricted API keys)")
+	}
+	if strings.Contains(authJS, "firebasejs/11.10.0/") {
+		t.Errorf("auth.js must not import Firebase JS SDK 11.10.0")
+	}
+
 	styles := readAsset("styles.css")
 	if !strings.Contains(styles, "@media (forced-colors: active)") {
 		t.Errorf("styles.css must include @media (forced-colors: active) accessibility rules")

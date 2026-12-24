@@ -1833,6 +1833,9 @@ func TestPhaseBSecurityHardeningLivezVertexQuotaCSRFRevocationAndRateLimit(t *te
 	if got := liveRes.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
 		t.Fatalf("expected Cross-Origin-Resource-Policy=same-origin, got %q", got)
 	}
+	if got := liveRes.Header.Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+		t.Fatalf("expected Referrer-Policy=strict-origin-when-cross-origin, got %q", got)
+	}
 	if got := liveRes.Header.Get("Permissions-Policy"); !strings.Contains(got, "geolocation=()") || !strings.Contains(got, "payment=()") {
 		t.Fatalf("unexpected Permissions-Policy: %q", got)
 	}

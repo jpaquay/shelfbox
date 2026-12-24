@@ -47,6 +47,11 @@ gcloud storage buckets update "gs://${PROJECT_ID}-shelfbox-media" \
 2. Deploy the Google Sign-In configuration (`firebase deploy --only auth --project="${PROJECT_ID}"`) or enable **Google** in Firebase Console → Authentication → Sign-in method.
 3. Add your custom domain (e.g. `books.example.com`) and `localhost` under **Authentication → Settings → Authorized domains**.
 
+> [!IMPORTANT]
+> **OAuth Client Isolation & API Key Referrer Rules**
+> - **Keep the Firebase-managed Web OAuth 2.0 client dedicated to Firebase Auth.** Never repurpose that auto-created client for another application or remove `https://<FIREBASE_PROJECT_ID>.firebaseapp.com/__/auth/handler` from its authorized redirect URIs — doing so causes `Error 400: redirect_uri_mismatch` for all users at sign-in. If it was modified or its secret rotated, delete the stale Identity Platform `google.com` IdP config (`DELETE .../defaultSupportedIdpConfigs/google.com`) and re-provision Google Sign-In (`firebase deploy --only auth --project="${PROJECT_ID}"` or `firebase:provisionFirebaseApp`) to mint a fresh dedicated Web OAuth client.
+> - **When applying HTTP referrer restrictions (`browserKeyRestrictions`) to the Firebase Web API key**, include `https://<your-domain>/*`, `https://<FIREBASE_PROJECT_ID>.firebaseapp.com/*`, and `https://<FIREBASE_PROJECT_ID>.web.app/*`, and ensure `Referrer-Policy: strict-origin-when-cross-origin` is served alongside Firebase JS SDK `>= 13.5.1` so `identitytoolkit.googleapis.com` and `securetoken.googleapis.com` receive the origin `Referer` header.
+
 ## 3. Runtime Service Account & Secrets
 
 ```bash

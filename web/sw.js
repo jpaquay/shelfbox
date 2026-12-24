@@ -1,5 +1,5 @@
 /* ShelfBox Read-Only Offline Service Worker */
-const SHELL_CACHE = 'shelfbox-shell-v2';
+const SHELL_CACHE = 'shelfbox-shell-v3';
 const DATA_CACHE_PREFIX = 'shelfbox-data-';
 const DATA_CACHE = `${DATA_CACHE_PREFIX}v2`;
 const SHELL_FETCH_TIMEOUT_MS = 2800;
