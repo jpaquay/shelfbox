@@ -81,7 +81,7 @@ function renderStatsAndProgressHTML(st, f) {
 
   return `
     <div class="stats-strip">
-      <div class="stat-card"><div class="stat-val">${st.total_items || 0}</div><div class="stat-lbl">${esc(t('collection.statTotal'))}</div></div>
+      <div class="stat-card"><div class="stat-val">${totalOwned}${st.wishlist_count ? `<span class="stat-sub"> +${st.wishlist_count}</span>` : ''}</div><div class="stat-lbl">${esc(t('collection.statTotal'))}</div></div>
       <div class="stat-card"><div class="stat-val">${st.books_count || 0}</div><div class="stat-lbl">${esc(t('collection.statBooks'))}</div></div>
       <div class="stat-card"><div class="stat-val">${st.comics_count || 0}</div><div class="stat-lbl">${esc(t('collection.statComics'))}</div></div>
       <div class="stat-card"><div class="stat-val">${st.series_count || 0}</div><div class="stat-lbl">${esc(t('collection.statSeries'))}</div></div>

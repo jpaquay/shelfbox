@@ -183,7 +183,9 @@ dialog.sheet-modal::backdrop {
   line-height: 1.1;
 }
 
-.brand-text strong {
+.brand-text strong,
+.brand-text .brand-title {
+  margin: 0;
   font-size: 0.98rem;
   font-weight: 800;
   letter-spacing: -0.02em;

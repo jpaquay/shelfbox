@@ -612,12 +612,12 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 }
 
 const shelfboxCSP = "default-src 'self'; " +
-	"script-src 'self' https://www.gstatic.com https://apis.google.com blob:; " +
+	"script-src 'self' https://www.gstatic.com https://apis.google.com https://www.googletagmanager.com blob:; " +
 	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: blob: https:; " +
+	"img-src 'self' data: blob: https: https://www.google-analytics.com https://*.google-analytics.com https://*.googletagmanager.com; " +
 	"media-src 'self' blob:; " +
 	"worker-src 'self' blob:; " +
-	"connect-src 'self' wss: https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com; " +
+	"connect-src 'self' wss: https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://www.google-analytics.com https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com; " +
 	"frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; " +
 	"object-src 'none'; " +
 	"base-uri 'self'; " +

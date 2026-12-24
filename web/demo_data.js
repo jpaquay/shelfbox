@@ -387,6 +387,32 @@ const DEMO_ITEMS = [
   },
 ];
 
+function escapeXml(str) {
+  return String(str || '').replace(/[&<>"']/g, (ch) => (
+    ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&apos;'
+  ));
+}
+
+function makeDemoCoverSvg(title, series, accent, author) {
+  const shortTitle = escapeXml(String(title || '').slice(0, 26));
+  const shortSeries = escapeXml(String(series || 'Technical Library').slice(0, 24));
+  const shortAuthor = escapeXml(String(author || '').slice(0, 24));
+  return (
+    'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 340">` +
+        `<rect width="240" height="340" rx="10" fill="#faf7f0"/>` +
+        `<rect x="10" y="10" width="220" height="320" rx="6" fill="${accent}" stroke="#0f172a" stroke-width="4"/>` +
+        `<rect x="24" y="28" width="192" height="22" rx="4" fill="rgba(15,23,42,0.22)"/>` +
+        `<text x="120" y="43" fill="#f8fafc" font-family="sans-serif" font-size="11" font-weight="700" text-anchor="middle">${shortSeries}</text>` +
+        `<rect x="24" y="88" width="192" height="128" rx="6" fill="#fffdf8" stroke="#0f172a" stroke-width="3"/>` +
+        `<text x="120" y="148" fill="#0f172a" font-family="sans-serif" font-size="14" font-weight="800" text-anchor="middle">${shortTitle}</text>` +
+        `<text x="120" y="288" fill="#f8fafc" font-family="sans-serif" font-size="11" font-weight="600" text-anchor="middle">${shortAuthor}</text>` +
+      `</svg>`
+    )
+  );
+}
+
 const DEMO_SERIES = [
   {
     id: 'ser-lanfeust',
@@ -559,11 +585,25 @@ function computeStats() {
     series_count: DEMO_SERIES.length,
     wishlist_count: DEMO_ITEMS.filter((i) => i.reading_status === 'wishlist').length,
     loaned_count: DEMO_ITEMS.filter((i) => Boolean(i.loaned_to)).length,
-    missing_covers: owned.length,
+    missing_covers: owned.filter((i) => !i.cover_url).length,
     missing_summaries: 0,
     pending_scans: 0,
     blob_backend: 'local',
   };
+}
+
+const DEMO_COVER_ACCENTS = {
+  'ser-lanfeust': '#c2410c',
+  'ser-blacksad': '#1e293b',
+  'ser-tintin': '#1d4ed8',
+  'ser-asterix': '#15803d',
+  'ser-blake': '#9a3412',
+};
+for (const item of DEMO_ITEMS) {
+  if (item.reading_status !== 'wishlist' && !item.cover_url) {
+    const accent = DEMO_COVER_ACCENTS[item.series_id] || (item.item_type === 'book' ? '#0f766e' : '#334155');
+    item.cover_url = makeDemoCoverSvg(item.title, item.series_name, accent, item.authors);
+  }
 }
 
 function filterDemoItems(urlObj) {

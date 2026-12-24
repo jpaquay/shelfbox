@@ -26,6 +26,7 @@ export function url(path) {
 export function coverImgUrl(item) {
   if (!item || !item.cover_url) return '';
   const raw = String(item.cover_url).trim();
+  if (/^data:image\/svg\+xml;(?:charset=utf-8|utf8),/i.test(raw)) return raw;
   const base = /^https?:\/\//i.test(raw) ? safeHttpUrl(raw) : url(raw);
   if (!base) return '';
   // Preserve server-supplied cache-busting version query param (?v=...) if already present.
