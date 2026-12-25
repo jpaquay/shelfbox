@@ -209,6 +209,26 @@ test('runAudit detects weak framing, missing CSP directives, missing CORP/COOP/P
   assert.ok(failedIds.has('api-items-unauth-401'));
 });
 
+test('runAudit rejects unsafe-inline in style-src-elem', async () => {
+  const unsafeStyleHeaders = makeHeaders({
+    'content-security-policy':
+      "default-src 'self'; script-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+  });
+  const report = await runAudit({
+    baseUrl: 'https://shelfbox.example.com',
+    timeoutMs: 2000,
+    fetchImpl: makeMockFetch(
+      makeHealthyRoutes({
+        '/livez': () => new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: unsafeStyleHeaders }),
+      })
+    ),
+  });
+  assert.equal(report.ok, false);
+  const cspCheck = report.checks.find((c) => c.id === 'header-csp');
+  assert.equal(cspCheck.passed, false);
+  assert.match(cspCheck.detail, /style-src-elem without 'unsafe-inline'/);
+});
+
 test('runAudit supports custom --liveness-path /healthz', async () => {
   const fetchImpl = makeMockFetch(
     makeHealthyRoutes({

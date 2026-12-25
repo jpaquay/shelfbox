@@ -1080,11 +1080,15 @@ func TestSecurityHeadersCSPVaultFailClosedCSVAndQuotaHardening(t *testing.T) {
 	if !strings.Contains(string(csvBody), "'=HYPERLINK") {
 		t.Fatalf("expected CSV formula cell to be escaped with leading apostrophe, got: %s", string(csvBody))
 	}
+	csp := res.Header.Get("Content-Security-Policy")
 	if res.Header.Get("X-Frame-Options") != "DENY" ||
+		res.Header.Get("Referrer-Policy") != "strict-origin-when-cross-origin" ||
 		res.Header.Get("Cache-Control") != "no-store" ||
-		strings.Contains(res.Header.Get("Content-Security-Policy"), "'unsafe-inline'; style-src") {
-		t.Fatalf("unexpected security headers: XFO=%q CC=%q CSP=%q",
-			res.Header.Get("X-Frame-Options"), res.Header.Get("Cache-Control"), res.Header.Get("Content-Security-Policy"))
+		strings.Contains(csp, "'unsafe-inline'; style-src") ||
+		!strings.Contains(csp, "style-src-elem 'self' https://fonts.googleapis.com;") ||
+		!strings.Contains(csp, "style-src-attr 'unsafe-inline';") {
+		t.Fatalf("unexpected security headers: XFO=%q RP=%q CC=%q CSP=%q",
+			res.Header.Get("X-Frame-Options"), res.Header.Get("Referrer-Policy"), res.Header.Get("Cache-Control"), csp)
 	}
 	initRes, err := http.Get(ts.URL + "/init.js")
 	if err != nil || initRes.StatusCode != http.StatusOK {

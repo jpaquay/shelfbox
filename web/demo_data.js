@@ -1,6 +1,7 @@
 import { t } from './i18n.js';
 
 // Client-side Read-Only Sample Shelf for unauthenticated visitors on shelfbox.netdev.be.
+// Contains 14 sample items: 13 owned (9 comics + 4 books) + 1 wishlist (Castel Or-Azur).
 // Backend auth remains 100% fail-closed: this module only intercepts GET requests in the UI
 // when auth_mode === 'firebase' && !authenticated.
 
@@ -37,15 +38,15 @@ const SAMPLE_SCAN_SVG =
   );
 
 const DEMO_LOCATIONS = [
-  { id: 'loc-living', name: 'Living Room', parent_id: '', path: 'Living Room', description: 'Main oak bookcase', total_count: 10 },
+  { id: 'loc-living', name: 'Living Room', parent_id: '', path: 'Living Room', description: 'Main oak bookcase', total_count: 9 },
   { id: 'loc-bd', name: 'BD Wall', parent_id: 'loc-living', path: 'Living Room / BD Wall', description: 'Franco-Belgian albums', total_count: 8 },
-  { id: 'loc-study', name: 'Study / Engineering', parent_id: '', path: 'Study / Engineering', description: 'Architecture & SRE desk shelf', total_count: 6 },
+  { id: 'loc-study', name: 'Study / Engineering', parent_id: '', path: 'Study / Engineering', description: 'Architecture & SRE desk shelf', total_count: 4 },
 ];
 
 const DEMO_LABELS = [
   { id: 'lbl-lc', name: 'Ligne Claire', color: '#2563eb', item_count: 4 },
   { id: 'lbl-arch', name: 'Architecture', color: '#0f766e', item_count: 4 },
-  { id: 'lbl-fav', name: 'Favorites', color: '#c2410c', item_count: 5 },
+  { id: 'lbl-fav', name: 'Favorites', color: '#c2410c', item_count: 6 },
 ];
 
 const DEMO_ITEMS = [
@@ -629,8 +630,8 @@ function filterDemoItems(urlObj) {
     if (lbl && !(it.labels || []).some((l) => l.id === lbl)) return false;
     if (tp && it.item_type !== tp) return false;
     if (rs && it.reading_status !== rs) return false;
-    if (cov === 'with_cover') return false;
-    if (cov === 'missing_cover' && it.reading_status === 'wishlist') return false;
+    if (cov === 'with_cover' && (it.reading_status === 'wishlist' || !it.cover_url)) return false;
+    if (cov === 'missing_cover' && (it.reading_status === 'wishlist' || Boolean(it.cover_url))) return false;
     if (loaned === 'true' && !it.loaned_to) return false;
     if (ser && it.series_id !== ser) return false;
     return true;

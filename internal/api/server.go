@@ -680,7 +680,8 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 
 const shelfboxCSP = "default-src 'self'; " +
 	"script-src 'self' https://www.gstatic.com https://apis.google.com https://www.googletagmanager.com blob:; " +
-	"style-src 'self' 'unsafe-inline'; " +
+	"style-src-elem 'self' https://fonts.googleapis.com; " +
+	"style-src-attr 'unsafe-inline'; " +
 	"img-src 'self' data: blob: https: https://www.google-analytics.com https://*.google-analytics.com https://*.googletagmanager.com; " +
 	"media-src 'self' blob:; " +
 	"worker-src 'self' blob:; " +

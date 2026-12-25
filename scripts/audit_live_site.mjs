@@ -319,6 +319,10 @@ export async function runAudit({
   if (!hasDirectiveToken('object-src', "'none'")) missingCsp.push("object-src 'none'");
   if (!hasDirectiveToken('base-uri', "'self'")) missingCsp.push("base-uri 'self'");
   if (!hasDirectiveToken('form-action', "'self'")) missingCsp.push("form-action 'self'");
+  const styleElemTokens = cspMap.get('style-src-elem');
+  if (styleElemTokens && styleElemTokens.some((t) => t.toLowerCase() === "'unsafe-inline'")) {
+    missingCsp.push("style-src-elem without 'unsafe-inline'");
+  }
   const cspOk = Boolean(hdrs) && missingCsp.length === 0;
   checks.push({
     id: 'header-csp',

@@ -306,4 +306,34 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 	if initIdx >= 0 && strings.Contains(voiceJS[initIdx:], "refreshVoiceStatus()") {
 		t.Errorf("voice.js initVoice() must not call refreshVoiceStatus() before initAuth() completes")
 	}
+
+	// Sample shelf consistency: 14 sample items (13 owned + 1 wishlist) across demo_data.js, index.html, en.js, and fr.js.
+	demoJS := readAsset("demo_data.js")
+	itemsStart := strings.Index(demoJS, "const DEMO_ITEMS = [")
+	itemsEnd := strings.Index(demoJS, "function escapeXml")
+	if itemsStart < 0 || itemsEnd <= itemsStart {
+		t.Fatalf("demo_data.js missing DEMO_ITEMS section")
+	}
+	demoItemsSection := demoJS[itemsStart:itemsEnd]
+	demoItemIDRe := regexp.MustCompile(`(?m)^\s*id:\s*'demo-`)
+	if got := len(demoItemIDRe.FindAllString(demoItemsSection, -1)); got != 14 {
+		t.Errorf("demo_data.js DEMO_ITEMS count = %d, want 14", got)
+	}
+	if got := strings.Count(demoItemsSection, "reading_status: 'wishlist'"); got != 1 {
+		t.Errorf("demo_data.js wishlist item count = %d, want 1", got)
+	}
+	en := parseLocaleFile(t, "locales/en.js")
+	fr := parseLocaleFile(t, "locales/fr.js")
+	if !strings.Contains(en["demo.bannerHtml"], "14 sample items: 13 owned + 1 wishlist") ||
+		!strings.Contains(en["privacy.p1Html"], "14 sample items: 13 owned + 1 wishlist") {
+		t.Errorf("locales/en.js sample shelf counts must state 14 sample items: 13 owned + 1 wishlist")
+	}
+	if !strings.Contains(fr["demo.bannerHtml"], "14 ouvrages d’exemple : 13 possédés + 1 liste d’envies") ||
+		!strings.Contains(fr["privacy.p1Html"], "14 ouvrages d’exemple : 13 possédés + 1 liste d’envies") {
+		t.Errorf("locales/fr.js sample shelf counts must state 14 ouvrages d’exemple : 13 possédés + 1 liste d’envies")
+	}
+	html := readAsset("index.html")
+	if !strings.Contains(html, "14 sample items: 13 owned + 1 wishlist") {
+		t.Errorf("index.html privacy fallback must state 14 sample items: 13 owned + 1 wishlist")
+	}
 }
