@@ -282,7 +282,35 @@ body.is-auth-gate .app-main {
   max-width: 1400px;
   width: 100%;
   margin: 0 auto;
-  padding: 1.25rem 1.25rem 3rem;
+  padding: 1.25rem 1.25rem 2.25rem;
+}
+
+.app-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 0.85rem 1.25rem 1.35rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+}
+
+.app-footer-link,
+.app-footer-consent {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--text-muted);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.app-footer-link:hover,
+.app-footer-consent:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 /* Mobile Bottom Tab Bar */
@@ -1496,7 +1524,11 @@ table.data-table tr:hover td {
   }
 
   .app-main {
-    padding: 0.85rem 0.85rem calc(var(--tabbar-h) + 1.5rem + env(safe-area-inset-bottom, 0px));
+    padding: 0.85rem 0.85rem 1.25rem;
+  }
+
+  .app-footer {
+    padding: 0.75rem 0.85rem calc(var(--tabbar-h) + 1rem + env(safe-area-inset-bottom, 0px));
   }
 
   /* Compact horizontally scrollable stat chips on tablet/mobile */
