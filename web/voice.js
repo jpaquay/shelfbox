@@ -1,4 +1,5 @@
 import { api, esc, url, state, toast } from './app.js';
+import { getAuthState } from './auth.js';
 import { openByokWizard, renderQuotaPill } from './byok_wizard.js';
 import { t } from './i18n.js';
 
@@ -696,6 +697,10 @@ async function diagnoseVoiceBYOK() {
 }
 
 export async function refreshVoiceStatus() {
+  const auth = getAuthState();
+  if (auth.auth_mode === 'firebase' && !auth.authenticated) {
+    return voiceStatus;
+  }
   try {
     const [data, settings] = await Promise.all([
       api('/api/voice/status'),
@@ -824,6 +829,4 @@ export function initVoice(onUIAction) {
       if (prompt) sendVoiceText(prompt);
     });
   });
-
-  refreshVoiceStatus();
 }

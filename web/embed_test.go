@@ -297,4 +297,13 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 	if strings.Contains(styles, "var(--muted)") {
 		t.Errorf("styles.css must not reference undefined var(--muted) (use var(--text-muted))")
 	}
+
+	voiceJS := readAsset("voice.js")
+	if !strings.Contains(voiceJS, "getAuthState()") || !strings.Contains(voiceJS, "!auth.authenticated") {
+		t.Errorf("voice.js refreshVoiceStatus() must guard against unauthenticated requests in firebase mode")
+	}
+	initIdx := strings.Index(voiceJS, "export function initVoice(")
+	if initIdx >= 0 && strings.Contains(voiceJS[initIdx:], "refreshVoiceStatus()") {
+		t.Errorf("voice.js initVoice() must not call refreshVoiceStatus() before initAuth() completes")
+	}
 }
