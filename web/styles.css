@@ -2117,7 +2117,9 @@ table.data-table tr:hover td {
   .star-btn,
   .cover-pick-opt,
   .voice-orb,
-  .spine-box {
+  .spine-box,
+  .app-footer .footer-link,
+  .footer-consent-btn {
     transition: none !important;
   }
 
@@ -2911,6 +2913,40 @@ body.is-demo-mode #btn-voice-toggle {
 
 dialog.sheet-modal.confirm-modal {
   max-width: min(460px, 94vw);
+}
+
+dialog.sheet-modal.privacy-dialog {
+  max-width: min(560px, 94vw);
+}
+
+.privacy-lead {
+  margin: 0 0 0.85rem;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.privacy-list {
+  margin: 0 0 1.2rem;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.privacy-list strong {
+  color: var(--text);
+}
+
+.privacy-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.6rem;
 }
 
 .series-title-btn {

@@ -629,9 +629,41 @@ function initGlobalShortcuts() {
   });
 }
 
+function initPrivacyDialog() {
+  const openBtn = document.getElementById('privacy-open-btn');
+  const dialog = document.getElementById('privacy-dialog');
+  const cookiesBtn = document.getElementById('privacy-cookies-btn');
+  if (!openBtn || !dialog || typeof dialog.showModal !== 'function') return;
+
+  let lastTrigger = null;
+  openBtn.addEventListener('click', () => {
+    lastTrigger = document.activeElement;
+    dialog.showModal();
+  });
+
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    dialog.addEventListener('click', (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+  }
+
+  dialog.addEventListener('close', () => {
+    if (lastTrigger && typeof lastTrigger.focus === 'function') {
+      lastTrigger.focus();
+    }
+    lastTrigger = null;
+  });
+
+  cookiesBtn?.addEventListener('click', () => {
+    dialog.close();
+    document.querySelector('[data-nd-consent]')?.click();
+  });
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   initLocale();
   initTheme();
+  initPrivacyDialog();
   initOfflineAndPWA();
   initGlobalShortcuts();
   initVoice(handleVoiceUIAction);

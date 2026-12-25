@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +61,7 @@ type Server struct {
 	AuthLimiter           *userRateLimiter
 	ProbeBaseURL          string
 	WebFS                 fs.FS
+	assetHashes           map[string]string
 	mux                   *http.ServeMux
 
 	userQuotaMu     sync.Mutex
@@ -167,6 +171,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		QuickIPBurstLimiter:   newUserRateLimiter(120, time.Hour),
 		AuthLimiter:           newUserRateLimiter(30, time.Hour),
 		WebFS:                 webFS,
+		assetHashes:           computeAssetHashes(webFS),
 		mux:                   http.NewServeMux(),
 		userQuotaLocks:        make(map[string]*sync.Mutex),
 		inFlightStarter:       make(map[string]int),
@@ -326,10 +331,11 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	// Health
+	// Health & Security Metadata
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /livez", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /.well-known/security.txt", s.handleSecurityTxt)
 
 	// Auth
 	s.mux.HandleFunc("GET /api/auth/config", s.handleAuthConfig)
@@ -422,6 +428,55 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
+const shelfboxSecurityTxt = "Contact: mailto:security@netdev.be\n" +
+	"Contact: https://github.com/jpaquay/shelfbox/security/advisories/new\n" +
+	"Expires: 2027-12-25T00:00:00Z\n" +
+	"Preferred-Languages: en, fr, nl\n" +
+	"Canonical: https://shelfbox.netdev.be/.well-known/security.txt\n" +
+	"Policy: https://github.com/jpaquay/shelfbox/blob/main/SECURITY.md\n"
+
+var localAssetAttrRe = regexp.MustCompile(`((?:src|href)="\./)([^"?#]+)(")`)
+
+func computeAssetHashes(webFS fs.FS) map[string]string {
+	hashes := make(map[string]string)
+	if webFS == nil {
+		return hashes
+	}
+	_ = fs.WalkDir(webFS, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || name == "index.html" || name == "sw.js" || name == "manifest.webmanifest" {
+			return nil
+		}
+		data, rErr := fs.ReadFile(webFS, name)
+		if rErr != nil {
+			return nil
+		}
+		sum := sha256.Sum256(data)
+		hashes[name] = hex.EncodeToString(sum[:6])
+		return nil
+	})
+	return hashes
+}
+
+func rewriteAssetURLs(html string, hashes map[string]string) string {
+	return localAssetAttrRe.ReplaceAllStringFunc(html, func(match string) string {
+		parts := localAssetAttrRe.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		if h, ok := hashes[parts[2]]; ok && h != "" {
+			return parts[1] + parts[2] + "?v=" + h + parts[3]
+		}
+		return match
+	})
+}
+
+func (s *Server) handleSecurityTxt(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, shelfboxSecurityTxt)
+}
+
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeError(w, http.StatusNotFound, "not found")
@@ -432,13 +487,33 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		cleanPath = "index.html"
 	}
 
+	serveIndex := func() {
+		indexBytes, err := fs.ReadFile(s.WebFS, "index.html")
+		if err != nil {
+			writeError(w, http.StatusNotFound, "ui not found")
+			return
+		}
+		rendered := rewriteAssetURLs(string(indexBytes), s.assetHashes)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, rendered)
+	}
+
+	if cleanPath == "index.html" {
+		serveIndex()
+		return
+	}
+
 	// Serve exact embedded file if present; never fall back to index.html for missing static assets.
 	if f, err := s.WebFS.Open(cleanPath); err == nil {
 		_ = f.Close()
-		if cleanPath == "index.html" || cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
+		if cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
 			w.Header().Set("Cache-Control", "no-cache")
+		} else if expected, ok := s.assetHashes[cleanPath]; ok && expected != "" && r.URL.Query().Get("v") == expected {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {
-			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=600")
 		}
 		http.FileServerFS(s.WebFS).ServeHTTP(w, r)
 		return
@@ -449,15 +524,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	indexBytes, err := fs.ReadFile(s.WebFS, "index.html")
-	if err != nil {
-		writeError(w, http.StatusNotFound, "ui not found")
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(indexBytes)
+	serveIndex()
 }
 
 var allowedGeminiModels = map[string]bool{
@@ -622,7 +689,8 @@ const shelfboxCSP = "default-src 'self'; " +
 	"object-src 'none'; " +
 	"base-uri 'self'; " +
 	"form-action 'self'; " +
-	"frame-ancestors 'none'"
+	"frame-ancestors 'none'; " +
+	"upgrade-insecure-requests"
 
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -635,7 +703,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), payment=(), usb=(), interest-cohort=()")
 		h.Set("Content-Security-Policy", shelfboxCSP)
 		if auth.IsRequestHTTPS(r) {
-			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 		}
 		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/api/") {
 			h.Set("Cache-Control", "no-store")

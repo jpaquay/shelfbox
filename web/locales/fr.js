@@ -596,4 +596,18 @@ export default {
   'demo.browseSampleBtn': 'Explorer la bibliothèque d’exemple (lecture seule) →',
   'demo.readOnlyError': 'La bibliothèque d’exemple est en lecture seule. Connectez-vous avec Google pour gérer vos livres.',
   'demo.readOnlyBadge': 'Mode démo (lecture seule)',
+
+  'footer.madeWith': 'Fait avec ❤️ par web3.netdev.be',
+  'footer.privacyBtn': '🔒 Confidentialité',
+  'footer.cookiesBtn': '🍪 Cookies',
+
+  'privacy.title': 'Confidentialité & Données',
+  'privacy.closeAria': 'Fermer la note de confidentialité',
+  'privacy.lead': 'ShelfBox isole chaque bibliothèque personnelle et n’utilise que des cookies essentiels minimaux.',
+  'privacy.p1Html': '<strong>Connexion Google &amp; Démo en lecture seule</strong> — Explorez la bibliothèque d’exemple sans vous connecter. La connexion Google utilise Firebase Authentication pour émettre un cookie de session HttpOnly (<code>shelfbox_session</code>).',
+  'privacy.p2Html': '<strong>Firestore &amp; Stockage isolés</strong> — Vos livres, séries, emplacements et photos importées sont stockés exclusivement dans votre collection Firestore privée <code>users/{uid}</code> et votre préfixe Cloud Storage.',
+  'privacy.p3Html': '<strong>Gemini Vision &amp; Vocal optionnels</strong> — Les photos d’étagères et commandes vocales ne sont envoyées à Gemini que lorsque vous lancez un scan ou l’assistant vocal (via le quota de démarrage ou votre clé AI Studio chiffrée AES-256-GCM).',
+  'privacy.p4Html': '<strong>Cookies essentiels &amp; Analytique désactivable</strong> — L’équilibreur de charge Google Cloud dépose un cookie essentiel <code>GAESA</code> en plus de <code>shelfbox_session</code>. L’analytique GA4 optionnelle (sans pub, sans données personnelles) peut être refusée via <strong>Cookies</strong>.',
+  'privacy.cookiesBtn': '🍪 Préférences cookies',
+  'privacy.closeBtn': 'Compris',
 };

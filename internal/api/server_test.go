@@ -1839,6 +1839,55 @@ func TestPhaseBSecurityHardeningLivezVertexQuotaCSRFRevocationAndRateLimit(t *te
 	if got := liveRes.Header.Get("Permissions-Policy"); !strings.Contains(got, "geolocation=()") || !strings.Contains(got, "payment=()") {
 		t.Fatalf("unexpected Permissions-Policy: %q", got)
 	}
+	if got := liveRes.Header.Get("Content-Security-Policy"); !strings.Contains(got, "upgrade-insecure-requests") {
+		t.Fatalf("expected upgrade-insecure-requests in CSP, got %q", got)
+	}
+
+	// 1b. HTTPS HSTS includes preload & GET /.well-known/security.txt serves RFC 9116 metadata.
+	secReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/.well-known/security.txt", nil)
+	secReq.Header.Set("X-Forwarded-Proto", "https")
+	secRes, err := http.DefaultClient.Do(secReq)
+	if err != nil || secRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /.well-known/security.txt failed: %v %v", err, secRes)
+	}
+	secBody, _ := io.ReadAll(secRes.Body)
+	secRes.Body.Close()
+	if got := secRes.Header.Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains; preload" {
+		t.Fatalf("expected HSTS preload, got %q", got)
+	}
+	if ct := secRes.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("expected text/plain on security.txt, got %q", ct)
+	}
+	if !strings.Contains(string(secBody), "Canonical: https://shelfbox.netdev.be/.well-known/security.txt") || !strings.Contains(string(secBody), "https://github.com/jpaquay/shelfbox/security/advisories/new") {
+		t.Fatalf("unexpected security.txt body: %q", string(secBody))
+	}
+
+	// 1c. Root HTML rewrites static assets with ?v=<hash> and matching ?v= serves immutable Cache-Control.
+	rootRes, err := http.Get(ts.URL + "/")
+	if err != nil || rootRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v %v", err, rootRes)
+	}
+	rootBodyBytes, _ := io.ReadAll(rootRes.Body)
+	rootRes.Body.Close()
+	rootBody := string(rootBodyBytes)
+	if cc := rootRes.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("expected Cache-Control: no-cache on /, got %q", cc)
+	}
+	stylesHash := srv.assetHashes["styles.css"]
+	if stylesHash == "" || !strings.Contains(rootBody, `href="./styles.css?v=`+stylesHash+`"`) {
+		t.Fatalf("expected versioned styles.css?v=%s in root HTML", stylesHash)
+	}
+	if !strings.Contains(rootBody, `https://web3.netdev.be/`) || !strings.Contains(rootBody, `id="privacy-dialog"`) || !strings.Contains(rootBody, `data-nd-consent`) {
+		t.Fatalf("expected lean 4-item OSS footer and privacy dialog in root HTML")
+	}
+	immRes, err := http.Get(ts.URL + "/styles.css?v=" + stylesHash)
+	if err != nil || immRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /styles.css?v=%s failed: %v %v", stylesHash, err, immRes)
+	}
+	immRes.Body.Close()
+	if cc := immRes.Header.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("expected immutable Cache-Control on hashed static asset, got %q", cc)
+	}
 
 	// 2. /sw.js and /manifest.webmanifest return Cache-Control: no-cache.
 	for _, p := range []string{"/sw.js", "/manifest.webmanifest"} {

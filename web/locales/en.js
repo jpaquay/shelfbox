@@ -596,4 +596,18 @@ export default {
   'demo.browseSampleBtn': 'Browse Read-Only Sample Shelf →',
   'demo.readOnlyError': 'Sample Shelf is read-only. Sign in with Google to scan, add, or edit your own library.',
   'demo.readOnlyBadge': 'Sample Mode (Read-Only)',
+
+  'footer.madeWith': 'Made with ❤️ by web3.netdev.be',
+  'footer.privacyBtn': '🔒 Privacy',
+  'footer.cookiesBtn': '🍪 Cookies',
+
+  'privacy.title': 'Privacy & Data',
+  'privacy.closeAria': 'Close privacy note',
+  'privacy.lead': 'ShelfBox isolates each personal library and uses minimal essential cookies.',
+  'privacy.p1Html': '<strong>Google Sign-In &amp; Read-Only Demo</strong> — Browse the 14-book sample shelf without signing in. Signing in with Google uses Firebase Authentication to issue an HttpOnly session cookie (<code>shelfbox_session</code>).',
+  'privacy.p2Html': '<strong>Isolated Firestore &amp; Storage</strong> — Your library items, series, locations, and uploaded cover/shelf photos live exclusively under your private <code>users/{uid}</code> Firestore collection and Cloud Storage prefix.',
+  'privacy.p3Html': '<strong>Optional Gemini Vision &amp; Voice</strong> — Shelf photos and voice queries are sent to Gemini only when you scan or start voice control (via server starter quota or your AES-256-GCM encrypted AI Studio key).',
+  'privacy.p4Html': '<strong>Essential &amp; Opt-Out Cookies</strong> — Google Cloud load-balancing sets an essential <code>GAESA</code> session-affinity cookie alongside <code>shelfbox_session</code>. Optional GA4 analytics (zero ads, zero PII) can be declined anytime via <strong>Cookies</strong>.',
+  'privacy.cookiesBtn': '🍪 Cookie settings',
+  'privacy.closeBtn': 'Got it',
 };
