@@ -1,9 +1,12 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -490,3 +493,90 @@ func TestFTSSpecialCharactersNULAndPunctuation(t *testing.T) {
 }
 
 func floatPtr(v float64) *float64 { return &v }
+
+func TestAtomicQuotaAndSecureDeleteAndFTSBounds(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. AtomicQuotaStore: IncrementQuotaIfUnderLimit & ReserveGlobalDailyCap (including 0 fail-closed)
+	if _, ok, err := st.IncrementQuotaIfUnderLimit(ctx, "starter_scans_used", 0); err != nil || ok {
+		t.Fatalf("expected limit=0 to fail closed, ok=%v err=%v", ok, err)
+	}
+	for i := 1; i <= 2; i++ {
+		val, ok, err := st.IncrementQuotaIfUnderLimit(ctx, "starter_scans_used", 2)
+		if err != nil || !ok || val != i {
+			t.Fatalf("step %d: val=%d ok=%v err=%v", i, val, ok, err)
+		}
+	}
+	if val, ok, err := st.IncrementQuotaIfUnderLimit(ctx, "starter_scans_used", 2); err != nil || ok || val != 2 {
+		t.Fatalf("expected quota blocked at 2, val=%d ok=%v err=%v", val, ok, err)
+	}
+
+	if ok, err := st.ReserveGlobalDailyCap(ctx, "global:scan", "2026-12-28", 0); err != nil || ok {
+		t.Fatalf("expected cap=0 to fail closed, ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.ReserveGlobalDailyCap(ctx, "global:scan", "2026-12-28", 1); err != nil || !ok {
+		t.Fatalf("expected first daily reservation ok, err=%v", err)
+	}
+	if ok, err := st.ReserveGlobalDailyCap(ctx, "global:scan", "2026-12-28", 1); err != nil || ok {
+		t.Fatalf("expected second daily reservation blocked, ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.ReserveGlobalDailyCap(ctx, "global:scan", "2026-12-29", 1); err != nil || !ok {
+		t.Fatalf("expected rollover day reservation ok, err=%v", err)
+	}
+
+	// 2. StripSettingFromSQLiteFile wipes secret bytes via secure_delete + VACUUM.
+	secretMarker := "AI" + "zaSySecretMarkerValueForSecureDelete12345"
+	if err := st.SetSetting(ctx, "gemini_api_key", secretMarker); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "backup.db")
+	if err := st.BackupTo(ctx, backupPath); err != nil {
+		t.Fatalf("BackupTo: %v", err)
+	}
+	if err := StripSettingFromSQLiteFile(ctx, backupPath, "gemini_api_key"); err != nil {
+		t.Fatalf("StripSettingFromSQLiteFile: %v", err)
+	}
+	rawBackup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("ReadFile backup: %v", err)
+	}
+	if bytes.Contains(rawBackup, []byte(secretMarker)) {
+		t.Fatal("deleted gemini_api_key bytes leaked in SQLite backup slack space")
+	}
+
+	// 3. FTS5 token/length bounds prevent wildcard spam / parser stack overflow.
+	hugeQuery := strings.Repeat("a b c d e f ", 200)
+	ftsQ := sanitizeFTSQuery(hugeQuery)
+	if strings.Count(ftsQ, " AND ")+1 > maxSearchQueryTokens {
+		t.Fatalf("expected <= %d FTS tokens, got %q", maxSearchQueryTokens, ftsQ)
+	}
+	if _, _, err := st.ListItems(ctx, ItemFilter{Query: hugeQuery}); err != nil {
+		t.Fatalf("expected bounded huge FTS query not to fail, got %v", err)
+	}
+
+	// 4. ConfirmScanCandidatesBatch updates candidates in one transaction.
+	sess, err := st.CreateScanSession(ctx, "s.jpg", "image/jpeg", 100, 100, "", "gemini-4-helium")
+	if err != nil {
+		t.Fatalf("CreateScanSession: %v", err)
+	}
+	sess, err = st.SaveScanResults(ctx, sess.ID, "reviewing", "", []ScanCandidateInput{
+		{Position: 1, Title: "B1", Confidence: "high"},
+		{Position: 2, Title: "B2", Confidence: "high"},
+	})
+	if err != nil {
+		t.Fatalf("SaveScanResults: %v", err)
+	}
+	it1, _ := st.CreateItem(ctx, ItemInput{Title: "B1"})
+	it2, _ := st.CreateItem(ctx, ItemInput{Title: "B2"})
+	if err := st.ConfirmScanCandidatesBatch(ctx, sess.ID, []ScanCandidateConfirm{
+		{CandidateID: sess.Candidates[0].ID, ItemID: it1.ID, Edited: ItemInput{Title: "B1"}},
+		{CandidateID: sess.Candidates[1].ID, ItemID: it2.ID, Edited: ItemInput{Title: "B2"}},
+	}); err != nil {
+		t.Fatalf("ConfirmScanCandidatesBatch: %v", err)
+	}
+	after, err := st.GetScanSession(ctx, sess.ID)
+	if err != nil || after.Status != "completed" || after.ConfirmedCount != 2 {
+		t.Fatalf("unexpected session after ConfirmScanCandidatesBatch: err=%v sess=%+v", err, after)
+	}
+}

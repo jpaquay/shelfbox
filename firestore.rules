@@ -179,6 +179,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Server-only atomic quota / daily cap counters managed by FirestoreStore.
+    // Direct client reads and writes are unconditionally denied.
+    match /_quotas/{docId} {
+      allow read, write: if false;
+    }
+
     // Server-only global catalog cache (public ISBN-13 metadata & cover hashes
     // shared across tenants exclusively by the Go backend via Server SDK).
     // Direct client reads and writes are unconditionally denied.

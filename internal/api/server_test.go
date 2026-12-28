@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -1094,9 +1095,11 @@ func TestSecurityHeadersCSPVaultFailClosedCSVAndQuotaHardening(t *testing.T) {
 	if res.Header.Get("X-Frame-Options") != "DENY" ||
 		res.Header.Get("Referrer-Policy") != "strict-origin-when-cross-origin" ||
 		res.Header.Get("Cache-Control") != "no-store" ||
-		strings.Contains(csp, "'unsafe-inline'; style-src") ||
-		!strings.Contains(csp, "style-src-elem 'self' https://fonts.googleapis.com;") ||
-		!strings.Contains(csp, "style-src-attr 'unsafe-inline';") {
+		strings.Contains(csp, "'unsafe-inline'") ||
+		strings.Contains(csp, "blob:") && strings.Contains(strings.Split(csp, "script-src")[1][:strings.Index(strings.Split(csp, "script-src")[1], ";")], "blob:") ||
+		strings.Contains(csp, "fonts.googleapis.com") ||
+		!strings.Contains(csp, "style-src-elem 'self';") ||
+		!strings.Contains(csp, "style-src-attr 'none';") {
 		t.Fatalf("unexpected security headers: XFO=%q RP=%q CC=%q CSP=%q",
 			res.Header.Get("X-Frame-Options"), res.Header.Get("Referrer-Policy"), res.Header.Get("Cache-Control"), csp)
 	}
@@ -2330,5 +2333,264 @@ func TestScanConfigDefaultsAndSSEProgressStreaming(t *testing.T) {
 	errText := string(errTextBytes)
 	if !strings.Contains(errText, "event: error") || !strings.Contains(errText, `"NO_BOOKS_DETECTED"`) {
 		t.Fatalf("expected SSE error event with NO_BOOKS_DETECTED, got:\n%s", errText)
+	}
+}
+
+func TestHardeningRemediationsPhase2(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := db.Open(context.Background(), filepath.Join(tmp, "hardening.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 1. VF-01: NewServerWithError rejects explicit AUTH_MODE=firebase + STORAGE_BACKEND=sqlite.
+	if _, sErr := NewServerWithError(config.Config{
+		AuthMode:            "firebase",
+		StorageBackend:      "sqlite",
+		KeyEncryptionSecret: "test-encryption-secret-for-unit-tests-only",
+		SessionSecret:       "test-session-secret-for-unit-tests-only!!",
+	}, store, nil, nil, nil); sErr == nil {
+		t.Fatalf("expected NewServerWithError to reject firebase + sqlite")
+	}
+
+	// 2. VF-02: Zero limits fail closed in quota & rate limiter.
+	t.Setenv("STARTER_SCAN_LIMIT", "0")
+	t.Setenv("STARTER_VOICE_LIMIT", "0")
+	t.Setenv("SERVER_DAILY_SCAN_CAP", "0")
+	zeroLim := newUserRateLimiter(0, time.Hour)
+	if zeroLim.Remaining("k") != 0 || zeroLim.Allow("k") {
+		t.Fatalf("expected limit=0 rate limiter to fail closed")
+	}
+	zeroCfg := config.Config{
+		DataDir:              tmp,
+		AuthMode:             "firebase",
+		FirebaseProjectID:    "proj-zero",
+		SessionSecret:        "0123456789abcdef0123456789abcdef",
+		KeyEncryptionSecret:  "fedcba9876543210fedcba9876543210",
+		PublicBaseURL:        "https://shelfbox.netdev.be",
+		AIBackend:            "vertex",
+		VertexProjectID:      "proj-zero",
+		VertexLocation:       "global",
+		AllowServerGeminiKey: true,
+		StarterScanLimit:     0,
+		StarterVoiceLimit:    0,
+		ServerDailyScanCap:   0,
+	}
+	zeroSrv := NewServer(zeroCfg, store, nil, nil, web.Assets)
+	ctxV := auth.WithUser(db.WithUserID(context.Background(), "uid-zero"), &auth.User{
+		UID:           "uid-zero",
+		Email:         "z@example.com",
+		EmailVerified: true,
+	})
+	if _, _, _, _, block := zeroSrv.checkAndReserveAICall(ctxV, nil, "scan"); block == nil || block.Code != "STARTER_QUOTA_EXCEEDED" {
+		t.Fatalf("expected STARTER_QUOTA_EXCEEDED for limit=0, got %+v", block)
+	}
+
+	// 3. VF-06: Direct public RemoteAddr cannot spoof X-Forwarded-For, and saturated limiter fails closed for unseen keys.
+	directReq := httptest.NewRequest(http.MethodGet, "/livez", nil)
+	directReq.RemoteAddr = "198.51.100.55:4444"
+	directReq.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := clientIPFromRequest(directReq); got != "198.51.100.55" {
+		t.Fatalf("expected direct RemoteAddr to ignore XFF spoofing, got %q", got)
+	}
+	satLim := newUserRateLimiter(1, time.Hour)
+	if !satLim.Allow("attacker-blocked") {
+		t.Fatalf("expected first allow to succeed")
+	}
+	if satLim.Allow("attacker-blocked") {
+		t.Fatalf("expected second allow on blocked key to fail")
+	}
+	for i := 0; i < maxRateLimiterEntries; i++ {
+		satLim.Allow(fmt.Sprintf("flood-%d", i))
+	}
+	if satLim.Allow("brand-new-after-saturation") {
+		t.Fatalf("expected saturated rate limiter to fail closed for unseen keys")
+	}
+	if satLim.Allow("attacker-blocked") {
+		t.Fatalf("expected previously rate-limited key not to be evicted by flood")
+	}
+
+	// 4. VF-08 / VF-10 / VF-11 / VF-12: /robots.txt, tightened CSP (with Firebase invariants), ES module ?v= rewrite, gzip+ETag+304.
+	ts := httptest.NewServer(zeroSrv.Handler())
+	defer ts.Close()
+
+	robotsRes, err := http.Get(ts.URL + "/robots.txt")
+	if err != nil || robotsRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /robots.txt failed: %v %v", err, robotsRes)
+	}
+	robotsBody, _ := io.ReadAll(robotsRes.Body)
+	robotsRes.Body.Close()
+	if ct := robotsRes.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") || !strings.Contains(string(robotsBody), "Disallow: /api/") {
+		t.Fatalf("unexpected /robots.txt response: ct=%q body=%q", ct, string(robotsBody))
+	}
+
+	missTxt, err := http.Get(ts.URL + "/nonexistent.txt")
+	if err != nil || missTxt.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing .txt, got %v %v", err, missTxt)
+	}
+	missTxt.Body.Close()
+
+	// ES module imports inside views/collection.js rewritten with ?v=<hash> matching index.html app.js?v=<hash>.
+	appHash := zeroSrv.assetHashes["app.js"]
+	collRes, err := http.Get(ts.URL + "/views/collection.js?v=" + appHash)
+	if err != nil || collRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /views/collection.js failed: %v %v", err, collRes)
+	}
+	collBody, _ := io.ReadAll(collRes.Body)
+	etag := collRes.Header.Get("ETag")
+	collRes.Body.Close()
+	if !strings.Contains(string(collBody), "../app.js?v="+appHash) {
+		t.Fatalf("expected rewritten ../app.js?v=%s in views/collection.js", appHash)
+	}
+	if etag == "" {
+		t.Fatalf("expected ETag on static JS asset")
+	}
+
+	// Gzip compression + Vary: Accept-Encoding + 304 on static assets.
+	gzReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/views/collection.js?v="+appHash, nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	// Disable transparent Go client auto-decompression by inspecting raw header via Transport.
+	noDecompClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	gzRes, err := noDecompClient.Do(gzReq)
+	if err != nil {
+		t.Fatalf("gzip static request failed: %v", err)
+	}
+	if gzRes.Header.Get("Content-Encoding") != "gzip" || !strings.Contains(gzRes.Header.Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("expected gzip + Vary: Accept-Encoding, got CE=%q Vary=%q", gzRes.Header.Get("Content-Encoding"), gzRes.Header.Get("Vary"))
+	}
+	gr, gErr := gzip.NewReader(gzRes.Body)
+	if gErr != nil {
+		t.Fatalf("gzip.NewReader: %v", gErr)
+	}
+	unpacked, _ := io.ReadAll(gr)
+	_ = gr.Close()
+	gzRes.Body.Close()
+	if !strings.Contains(string(unpacked), "../app.js?v="+appHash) {
+		t.Fatalf("unexpected unpacked gzip JS content")
+	}
+
+	// 304 Not Modified on static asset.
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/views/collection.js?v="+appHash, nil)
+	req304.Header.Set("If-None-Match", etag)
+	res304, err := http.DefaultClient.Do(req304)
+	if err != nil || res304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 on If-None-Match, got %v %v", err, res304)
+	}
+	res304.Body.Close()
+
+	// CSRF / WS origin downgrade rejected on /ws/voice.
+	wsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/ws/voice", nil)
+	wsReq.Header.Set("Origin", "http://shelfbox.netdev.be")
+	uCookie, _ := zeroSrv.Auth.SignToken(auth.User{UID: "uid-ws", Email: "ws@example.com", EmailVerified: true})
+	wsReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: uCookie})
+	wsRes, err := http.DefaultClient.Do(wsReq)
+	if err != nil || wsRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF rejection for http:// origin on /ws/voice, got %v %v", err, wsRes)
+	}
+	wsRes.Body.Close()
+
+	// Firebase invariants preserved on CSP & headers.
+	csp := robotsRes.Header.Get("Content-Security-Policy")
+	for _, mustKeep := range []string{
+		"https://www.gstatic.com",
+		"https://apis.google.com",
+		"https://identitytoolkit.googleapis.com",
+		"https://securetoken.googleapis.com",
+		"https://accounts.google.com",
+		"style-src-attr 'none'",
+		"wss://shelfbox.netdev.be",
+	} {
+		if !strings.Contains(csp, mustKeep) {
+			t.Fatalf("expected CSP to contain %q, got %q", mustKeep, csp)
+		}
+	}
+	if strings.Contains(csp, " https: ") || strings.Contains(csp, " wss: ") {
+		t.Fatalf("expected wildcard https:/wss: removed from CSP, got %q", csp)
+	}
+	if robotsRes.Header.Get("Referrer-Policy") != "strict-origin-when-cross-origin" ||
+		robotsRes.Header.Get("Cross-Origin-Opener-Policy") != "same-origin-allow-popups" {
+		t.Fatalf("Firebase Auth headers altered: RP=%q COOP=%q",
+			robotsRes.Header.Get("Referrer-Policy"), robotsRes.Header.Get("Cross-Origin-Opener-Policy"))
+	}
+
+	// 5. VF-07: PUT /api/settings enforces KeyTestLimiter.
+	zeroSrv.KeyTestLimiter = newUserRateLimiter(1, time.Hour)
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(`{"gemini_api_key":"`+fakeTestKey("SyTestKeyLimiter000000000000000000")+`","verify_key":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://shelfbox.netdev.be")
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: uCookie})
+		// Point probe URL to an unused closed local port or fast server so probe doesn't hit network.
+		zeroSrv.ProbeBaseURL = "http://127.0.0.1:1"
+		res, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("PUT /api/settings %d: %v", i, doErr)
+		}
+		res.Body.Close()
+		if i == 1 && res.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on second PUT /api/settings probe, got %d", res.StatusCode)
+		}
+	}
+
+	// 6. VF-14: CSV BOM/control char escaping.
+	for _, tricky := range []string{"\ufeff=SUM(1,1)", "\v=1+1", "\x01calc"} {
+		if got := sanitizeCSVCell(tricky); !strings.HasPrefix(got, "'") {
+			t.Fatalf("expected sanitizeCSVCell(%q) to prefix apostrophe, got %q", tricky, got)
+		}
+	}
+
+	// 7. VF-03: commit() persists quota even when request context is already canceled.
+	canceledCtx, cancelFn := context.WithCancel(auth.WithUser(db.WithUserID(context.Background(), "uid-cancel"), &auth.User{
+		UID:           "uid-cancel",
+		Email:         "cancel@example.com",
+		EmailVerified: true,
+	}))
+	cancelSrv := NewServer(config.Config{
+		DataDir:              tmp,
+		AuthMode:             "firebase",
+		FirebaseProjectID:    "proj-cancel",
+		SessionSecret:        "0123456789abcdef0123456789abcdef",
+		KeyEncryptionSecret:  "fedcba9876543210fedcba9876543210",
+		PublicBaseURL:        "https://shelfbox.netdev.be",
+		AIBackend:            "vertex",
+		VertexProjectID:      "proj-cancel",
+		VertexLocation:       "global",
+		AllowServerGeminiKey: true,
+		StarterScanLimit:     2,
+		ServerDailyScanCap:   5,
+	}, store, nil, nil, nil)
+	_, _, commitCancel, _, blockCancel := cancelSrv.checkAndReserveAICall(canceledCtx, nil, "scan")
+	if blockCancel != nil {
+		t.Fatalf("unexpected reserve block: %+v", blockCancel)
+	}
+	cancelFn()
+	commitCancel()
+	if used := cancelSrv.getIntSetting(db.WithUserID(context.Background(), "uid-cancel"), settingStarterScansUsed); used != 1 {
+		t.Fatalf("expected quota commit to persist despite canceled request ctx, got %d", used)
+	}
+
+	// 8. VF-04: pre-logout Firebase ID token replay rejected, post-logout ID token accepted, and store error fails closed.
+	logoutNow := time.Now().UnixNano()
+	_ = store.SetSetting(db.WithUserID(context.Background(), "uid-replay"), settingSessionRevokedAfter, strconv.FormatInt(logoutNow, 10))
+	if !zeroSrv.isIDTokenRevoked(context.Background(), &auth.User{UID: "uid-replay", IssuedAt: time.Now().Add(-5 * time.Second).Unix()}) {
+		t.Fatalf("expected pre-logout ID token to be rejected")
+	}
+	if zeroSrv.isIDTokenRevoked(context.Background(), &auth.User{UID: "uid-replay", IssuedAt: time.Now().Add(2 * time.Second).Unix()}) {
+		t.Fatalf("expected post-logout ID token to be accepted")
+	}
+	_ = store.SetSetting(db.WithUserID(context.Background(), "uid-corrupt"), settingSessionRevokedAfter, "not-an-int")
+	zeroSrv.invalidateRevocationCache("uid-corrupt")
+	if !zeroSrv.isSessionRevoked(context.Background(), "uid-corrupt", time.Now().UnixNano()) {
+		t.Fatalf("expected corrupt revocation setting to fail closed")
+	}
+
+	// 9. VF-09: decodeJSON rejects trailing JSON tokens.
+	trailReq := httptest.NewRequest(http.MethodPost, "/api/locations", strings.NewReader(`{"name":"A"}{"name":"B"}`))
+	var locBody struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(trailReq, &locBody); err == nil {
+		t.Fatalf("expected decodeJSON to reject trailing JSON object")
 	}
 }

@@ -317,32 +317,16 @@ async function startMicCapture() {
   };
 
   if (ctx.audioWorklet) {
-    const workletCode = `
-      class ShelfBoxPCMProcessor extends AudioWorkletProcessor {
-        process(inputs) {
-          const ch = inputs[0]?.[0];
-          if (ch && ch.length) this.port.postMessage(ch);
-          return true;
-        }
-      }
-      registerProcessor('shelfbox-pcm-processor', ShelfBoxPCMProcessor);
-    `;
-    const blob = new Blob([workletCode], { type: 'application/javascript' });
-    const modUrl = URL.createObjectURL(blob);
-    try {
-      await ctx.audioWorklet.addModule(modUrl);
-      const node = new AudioWorkletNode(ctx, 'shelfbox-pcm-processor');
-      node.port.onmessage = (ev) => sendFloatChunk(ev.data);
-      micSource.connect(node);
-      // Connect through a silent gain to destination so Chrome keeps the graph ticking
-      const silent = ctx.createGain();
-      silent.gain.value = 0;
-      node.connect(silent);
-      silent.connect(ctx.destination);
-      micNode = node;
-    } finally {
-      URL.revokeObjectURL(modUrl);
-    }
+    await ctx.audioWorklet.addModule(url('./voice-worklet.js'));
+    const node = new AudioWorkletNode(ctx, 'shelfbox-pcm-processor');
+    node.port.onmessage = (ev) => sendFloatChunk(ev.data);
+    micSource.connect(node);
+    // Connect through a silent gain to destination so Chrome keeps the graph ticking
+    const silent = ctx.createGain();
+    silent.gain.value = 0;
+    node.connect(silent);
+    silent.connect(ctx.destination);
+    micNode = node;
   } else {
     const proc = ctx.createScriptProcessor(2048, 1, 1);
     proc.onaudioprocess = (ev) => sendFloatChunk(ev.inputBuffer.getChannelData(0));
@@ -668,7 +652,7 @@ function renderVoiceQuotaBar(quota) {
   const needsBtn = (!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid';
   bar.innerHTML = `
     ${renderQuotaPill(quota)}
-    ${needsBtn ? `<button type="button" class="btn btn-sm btn-secondary" id="voice-byok-btn" style="padding:0.18rem 0.5rem;font-size:0.72rem;">${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}</button>` : ''}
+    ${needsBtn ? `<button type="button" class="btn btn-sm btn-secondary voice-byok-btn" id="voice-byok-btn">${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}</button>` : ''}
   `;
   bar.querySelector('#voice-byok-btn')?.addEventListener('click', () => {
     const r = quota.user_key_status === 'invalid'

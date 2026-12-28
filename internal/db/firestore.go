@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +19,8 @@ import (
 
 const (
 	userCacheTTL               = 60 * time.Second
-	defaultMaxUserCacheEntries = 512
+	defaultMaxUserCacheEntries = 128
+	defaultMaxCachedItemsTotal = 25000
 )
 
 type fsUserSnapshot struct {
@@ -93,10 +95,29 @@ func (s *FirestoreStore) BackupTo(_ context.Context, _ string) error {
 	return fmt.Errorf("%w: SQLite backup is only available on the sqlite storage backend", ErrUnsupported)
 }
 
+func isValidTenantUID(uid string) bool {
+	if uid == "" || len(uid) > 128 || uid == "." || uid == ".." {
+		return false
+	}
+	if strings.Contains(uid, "..") || strings.ContainsAny(uid, `/\`) {
+		return false
+	}
+	for i := 0; i < len(uid); i++ {
+		c := uid[i]
+		if c < 0x20 || c == 0x7f || c == ' ' || c == '\t' {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *FirestoreStore) userDoc(ctx context.Context) (*firestore.DocumentRef, error) {
 	uid := UserIDFromContext(ctx)
 	if uid == "" {
 		return nil, ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return nil, ErrInvalid
 	}
 	return s.client.Collection("users").Doc(uid), nil
 }
@@ -362,6 +383,7 @@ func (s *FirestoreStore) invalidateUser(ctx context.Context) {
 	if s.cache != nil {
 		delete(s.cache, uid)
 	}
+	s.sfGroup.Forget(uid)
 	s.cacheMu.Unlock()
 }
 
@@ -383,13 +405,22 @@ func (s *FirestoreStore) storeCachedSnapshotLocked(uid string, snap *fsUserSnaps
 	if s.cache == nil {
 		s.cache = make(map[string]*fsUserSnapshot)
 	}
-	if _, exists := s.cache[uid]; !exists && len(s.cache) >= maxEntries {
+	totalCachedItems := func() int {
+		n := 0
+		for k, v := range s.cache {
+			if k != uid && v != nil {
+				n += len(v.items)
+			}
+		}
+		return n + len(snap.items)
+	}
+	if _, exists := s.cache[uid]; !exists && (len(s.cache) >= maxEntries || totalCachedItems() > defaultMaxCachedItemsTotal) {
 		for k, v := range s.cache {
 			if v == nil || now.Sub(v.fetchedAt) >= userCacheTTL {
 				delete(s.cache, k)
 			}
 		}
-		for len(s.cache) >= maxEntries {
+		for len(s.cache) >= maxEntries || (len(s.cache) > 0 && totalCachedItems() > defaultMaxCachedItemsTotal) {
 			var oldestKey string
 			var oldestTime time.Time
 			first := true
@@ -733,7 +764,7 @@ func dedupCleanLabelIDs(ids []string) []string {
 }
 
 func (s *FirestoreStore) CreateItem(ctx context.Context, in ItemInput) (*Item, error) {
-	title := strings.TrimSpace(in.Title)
+	title := truncateRunes(in.Title, maxItemTitleRunes)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
 	}
@@ -768,29 +799,29 @@ func (s *FirestoreStore) CreateItem(ctx context.Context, in ItemInput) (*Item, e
 	doc := fsItemDoc{
 		ID:              id,
 		Title:           title,
-		Subtitle:        strings.TrimSpace(in.Subtitle),
+		Subtitle:        truncateRunes(in.Subtitle, maxItemTitleRunes),
 		ItemType:        itemType,
 		SeriesID:        seriesID,
-		SeriesName:      strings.TrimSpace(in.SeriesName),
-		VolumeNumber:    strings.TrimSpace(in.VolumeNumber),
+		SeriesName:      truncateRunes(in.SeriesName, maxItemMetaRunes),
+		VolumeNumber:    truncateRunes(in.VolumeNumber, 64),
 		VolumeNumSort:   parseVolumeSort(in.VolumeNumber),
-		Authors:         strings.TrimSpace(in.Authors),
-		Illustrators:    strings.TrimSpace(in.Illustrators),
-		Publisher:       strings.TrimSpace(in.Publisher),
+		Authors:         truncateRunes(in.Authors, maxItemMetaRunes),
+		Illustrators:    truncateRunes(in.Illustrators, maxItemMetaRunes),
+		Publisher:       truncateRunes(in.Publisher, maxItemMetaRunes),
 		PublishedYear:   in.PublishedYear,
 		ISBN10:          isbn10,
 		ISBN13:          isbn13,
-		Language:        strings.ToLower(strings.TrimSpace(in.Language)),
+		Language:        strings.ToLower(truncateRunes(in.Language, 16)),
 		PageCount:       in.PageCount,
-		Summary:         strings.TrimSpace(in.Summary),
-		Notes:           strings.TrimSpace(in.Notes),
+		Summary:         truncateRunes(in.Summary, maxItemSummaryRunes),
+		Notes:           truncateRunes(in.Notes, maxItemNotesRunes),
 		LocationID:      strings.TrimSpace(in.LocationID),
 		ReadingStatus:   readingStatus,
 		Rating:          rating,
-		LoanedTo:        strings.TrimSpace(in.LoanedTo),
+		LoanedTo:        truncateRunes(in.LoanedTo, maxItemMetaRunes),
 		LoanedAt:        strings.TrimSpace(in.LoanedAt),
 		LoanDueAt:       strings.TrimSpace(in.LoanDueAt),
-		CoverSourceURL:  strings.TrimSpace(in.CoverSourceURL),
+		CoverSourceURL:  truncateRunes(in.CoverSourceURL, 2048),
 		EnrichStatus:    enrichStatus,
 		ScanCandidateID: strings.TrimSpace(in.ScanCandidateID),
 		LabelIDs:        dedupCleanLabelIDs(in.LabelIDs),
@@ -805,7 +836,7 @@ func (s *FirestoreStore) CreateItem(ctx context.Context, in ItemInput) (*Item, e
 }
 
 func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput) (*Item, error) {
-	title := strings.TrimSpace(in.Title)
+	title := truncateRunes(in.Title, maxItemTitleRunes)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
 	}
@@ -860,29 +891,29 @@ func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput
 		}
 
 		cur.Title = title
-		cur.Subtitle = strings.TrimSpace(in.Subtitle)
+		cur.Subtitle = truncateRunes(in.Subtitle, maxItemTitleRunes)
 		cur.ItemType = itemType
 		cur.SeriesID = seriesID
-		cur.SeriesName = strings.TrimSpace(in.SeriesName)
-		cur.VolumeNumber = strings.TrimSpace(in.VolumeNumber)
+		cur.SeriesName = truncateRunes(in.SeriesName, maxItemMetaRunes)
+		cur.VolumeNumber = truncateRunes(in.VolumeNumber, 64)
 		cur.VolumeNumSort = parseVolumeSort(in.VolumeNumber)
-		cur.Authors = strings.TrimSpace(in.Authors)
-		cur.Illustrators = strings.TrimSpace(in.Illustrators)
-		cur.Publisher = strings.TrimSpace(in.Publisher)
+		cur.Authors = truncateRunes(in.Authors, maxItemMetaRunes)
+		cur.Illustrators = truncateRunes(in.Illustrators, maxItemMetaRunes)
+		cur.Publisher = truncateRunes(in.Publisher, maxItemMetaRunes)
 		cur.PublishedYear = in.PublishedYear
 		cur.ISBN10 = isbn10
 		cur.ISBN13 = isbn13
-		cur.Language = strings.ToLower(strings.TrimSpace(in.Language))
+		cur.Language = strings.ToLower(truncateRunes(in.Language, 16))
 		cur.PageCount = in.PageCount
-		cur.Summary = strings.TrimSpace(in.Summary)
-		cur.Notes = strings.TrimSpace(in.Notes)
+		cur.Summary = truncateRunes(in.Summary, maxItemSummaryRunes)
+		cur.Notes = truncateRunes(in.Notes, maxItemNotesRunes)
 		cur.LocationID = strings.TrimSpace(in.LocationID)
 		cur.ReadingStatus = readingStatus
 		cur.Rating = rating
-		cur.LoanedTo = strings.TrimSpace(in.LoanedTo)
+		cur.LoanedTo = truncateRunes(in.LoanedTo, maxItemMetaRunes)
 		cur.LoanedAt = strings.TrimSpace(in.LoanedAt)
 		cur.LoanDueAt = strings.TrimSpace(in.LoanDueAt)
-		cur.CoverSourceURL = coverSourceURL
+		cur.CoverSourceURL = truncateRunes(coverSourceURL, 2048)
 		cur.EnrichStatus = enrichStatus
 		cur.LabelIDs = labelIDs
 		cur.UpdatedAt = nowRFC3339()
@@ -1763,9 +1794,6 @@ func (s *FirestoreStore) SetScanImagePath(ctx context.Context, sessionID, imageP
 	if status.Code(err) == codes.NotFound {
 		return ErrNotFound
 	}
-	if err == nil {
-		s.invalidateUser(ctx)
-	}
 	return err
 }
 
@@ -1781,9 +1809,6 @@ func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSO
 	if status.Code(err) == codes.NotFound {
 		return ErrNotFound
 	}
-	if err == nil {
-		s.invalidateUser(ctx)
-	}
 	return err
 }
 
@@ -1798,9 +1823,6 @@ func (s *FirestoreStore) SetScanProgress(ctx context.Context, sessionID, progres
 	})
 	if status.Code(err) == codes.NotFound {
 		return ErrNotFound
-	}
-	if err == nil {
-		s.invalidateUser(ctx)
 	}
 	return err
 }
@@ -2101,6 +2123,51 @@ func (s *FirestoreStore) ConfirmScanCandidate(ctx context.Context, sessionID, ca
 	return s.refreshScanSessionStatus(ctx, sessionID)
 }
 
+// ConfirmScanCandidatesBatch updates all confirmed candidate documents via BulkWriter
+// and refreshes the parent scan session counts once at the end, avoiding O(N^2) reads.
+func (s *FirestoreStore) ConfirmScanCandidatesBatch(ctx context.Context, sessionID string, confirms []ScanCandidateConfirm) error {
+	if len(confirms) == 0 {
+		return nil
+	}
+	c, err := s.col(ctx, "scan_sessions")
+	if err != nil {
+		return err
+	}
+	candCol := c.Doc(sessionID).Collection("candidates")
+	bw := s.client.BulkWriter(ctx)
+	jobs := make([]*firestore.BulkWriterJob, 0, len(confirms))
+	now := nowRFC3339()
+	for _, cf := range confirms {
+		job, jErr := bw.Update(candCol.Doc(cf.CandidateID), []firestore.Update{
+			{Path: "status", Value: "confirmed"},
+			{Path: "confirmed_item_id", Value: cf.ItemID},
+			{Path: "title", Value: strings.TrimSpace(cf.Edited.Title)},
+			{Path: "subtitle", Value: strings.TrimSpace(cf.Edited.Subtitle)},
+			{Path: "series_name", Value: strings.TrimSpace(cf.Edited.SeriesName)},
+			{Path: "volume_number", Value: strings.TrimSpace(cf.Edited.VolumeNumber)},
+			{Path: "authors", Value: strings.TrimSpace(cf.Edited.Authors)},
+			{Path: "illustrators", Value: strings.TrimSpace(cf.Edited.Illustrators)},
+			{Path: "publisher", Value: strings.TrimSpace(cf.Edited.Publisher)},
+			{Path: "item_type", Value: normalizeItemType(cf.Edited.ItemType)},
+			{Path: "language", Value: strings.ToLower(strings.TrimSpace(cf.Edited.Language))},
+			{Path: "isbn", Value: pickCandidateISBN(cf.Edited)},
+			{Path: "updated_at", Value: now},
+		})
+		if jErr != nil {
+			bw.End()
+			return fmt.Errorf("enqueue batch candidate confirm: %w", jErr)
+		}
+		jobs = append(jobs, job)
+	}
+	bw.End()
+	for _, job := range jobs {
+		if _, jErr := job.Results(); jErr != nil {
+			return fmt.Errorf("batch candidate confirm: %w", jErr)
+		}
+	}
+	return s.refreshScanSessionStatus(ctx, sessionID)
+}
+
 func (s *FirestoreStore) SetScanCandidateStatus(ctx context.Context, sessionID, candidateID, statusStr string) error {
 	if statusStr != "skipped" && statusStr != "pending" {
 		return fmt.Errorf("%w: invalid candidate status", ErrInvalid)
@@ -2255,7 +2322,8 @@ func (s *FirestoreStore) GetCatalogCache(ctx context.Context, isbn13, lang strin
 	return &ent, nil
 }
 
-// PutCatalogCache stores globally reusable public ISBN-13 metadata/cover references.
+// PutCatalogCache stores globally reusable public ISBN-13 metadata/cover references
+// using a transaction that never overwrites existing verified fields.
 func (s *FirestoreStore) PutCatalogCache(ctx context.Context, entry CatalogCacheEntry) error {
 	if s.client == nil {
 		return nil
@@ -2268,6 +2336,143 @@ func (s *FirestoreStore) PutCatalogCache(ctx context.Context, entry CatalogCache
 	entry.ISBN13 = cleanISBN(entry.ISBN13)
 	entry.Language = strings.ToLower(strings.TrimSpace(entry.Language))
 	entry.UpdatedAt = nowRFC3339()
-	_, err := s.client.Collection("catalog_cache").Doc(key).Set(ctx, entry)
-	return err
+
+	ref := s.client.Collection("catalog_cache").Doc(key)
+	return s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return tx.Create(ref, entry)
+			}
+			return err
+		}
+		var existing CatalogCacheEntry
+		if dErr := snap.DataTo(&existing); dErr != nil {
+			return tx.Set(ref, entry)
+		}
+		changed := false
+		if existing.CoverPath == "" && strings.HasPrefix(entry.CoverPath, "shared:") {
+			existing.CoverPath = entry.CoverPath
+			existing.CoverSourceURL = entry.CoverSourceURL
+			changed = true
+		}
+		if existing.Summary == "" && entry.Summary != "" {
+			existing.Summary = entry.Summary
+			changed = true
+		}
+		if existing.Publisher == "" && entry.Publisher != "" {
+			existing.Publisher = entry.Publisher
+			changed = true
+		}
+		if existing.PublishedYear == nil && entry.PublishedYear != nil {
+			existing.PublishedYear = entry.PublishedYear
+			changed = true
+		}
+		if existing.PageCount == nil && entry.PageCount != nil {
+			existing.PageCount = entry.PageCount
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		existing.UpdatedAt = nowRFC3339()
+		return tx.Set(ref, existing)
+	})
+}
+
+// IncrementQuotaIfUnderLimit atomically increments a per-user quota setting in Firestore
+// if current count < limit. A limit <= 0 fails closed.
+func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
+	if s.client == nil {
+		return 0, false, errors.New("firestore client is nil")
+	}
+	if limit <= 0 {
+		curStr, err := s.GetSetting(ctx, key)
+		if err != nil {
+			return 0, false, err
+		}
+		cur, _ := strconv.Atoi(strings.TrimSpace(curStr))
+		if cur < 0 {
+			cur = 0
+		}
+		return cur, false, nil
+	}
+	c, err := s.col(ctx, "settings")
+	if err != nil {
+		return 0, false, err
+	}
+	ref := c.Doc(key)
+	var newVal int
+	var allowed bool
+	err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		cur := 0
+		if err != nil {
+			if status.Code(err) != codes.NotFound {
+				return err
+			}
+		} else {
+			var doc struct {
+				Value string `firestore:"value"`
+			}
+			if dErr := snap.DataTo(&doc); dErr == nil {
+				if parsed, cErr := strconv.Atoi(strings.TrimSpace(doc.Value)); cErr == nil && parsed >= 0 {
+					cur = parsed
+				}
+			}
+		}
+		if cur >= limit {
+			newVal = cur
+			allowed = false
+			return nil
+		}
+		newVal = cur + 1
+		allowed = true
+		return tx.Set(ref, map[string]any{
+			"value":      strconv.Itoa(newVal),
+			"updated_at": nowRFC3339(),
+		})
+	})
+	return newVal, allowed, err
+}
+
+// ReserveGlobalDailyCap atomically increments a global daily cap document in Firestore
+// if count for day < capLimit. A capLimit <= 0 fails closed.
+func (s *FirestoreStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
+	if s.client == nil {
+		return false, errors.New("firestore client is nil")
+	}
+	if capLimit <= 0 {
+		return false, nil
+	}
+	ref := s.client.Collection("_quotas").Doc(key)
+	var allowed bool
+	err := s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		cur := 0
+		if err != nil {
+			if status.Code(err) != codes.NotFound {
+				return err
+			}
+		} else {
+			var doc struct {
+				Day   string `firestore:"day"`
+				Count int    `firestore:"count"`
+			}
+			if dErr := snap.DataTo(&doc); dErr == nil && doc.Day == day && doc.Count >= 0 {
+				cur = doc.Count
+			}
+		}
+		if cur >= capLimit {
+			allowed = false
+			return nil
+		}
+		allowed = true
+		return tx.Set(ref, map[string]any{
+			"day":        day,
+			"count":      cur + 1,
+			"updated_at": nowRFC3339(),
+		})
+	})
+	return allowed, err
 }

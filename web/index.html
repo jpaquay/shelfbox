@@ -17,7 +17,7 @@
 </head>
 <body>
   <!-- Unified Inline SVG Icon Sprite -->
-  <svg class="svg-sprite" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+  <svg class="svg-sprite" aria-hidden="true">
     <defs>
       <symbol id="ic-library" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
@@ -126,16 +126,12 @@
   <div class="app-shell">
     <a href="#app-main" class="skip-link" data-i18n="nav.skipToContent">Skip to content</a>
     <div id="offline-banner" class="offline-banner" role="status" aria-live="polite" hidden data-i18n="app.offlineBanner">Offline — viewing cached library in read-only mode.</div>
-    <div id="demo-banner" class="demo-banner" role="region" aria-label="Sample Shelf Notice" data-i18n-aria-label="demo.bannerLabel" hidden>
-      <span id="demo-banner-text"></span>
-      <button type="button" class="btn btn-primary btn-sm" id="btn-demo-signin"></button>
-    </div>
     <header class="topbar">
       <div class="topbar-left">
         <a href="#/collection" class="brand">
           <img src="./favicon.svg" alt="" class="brand-icon" width="32" height="32">
           <span class="brand-text">
-            <h1 class="brand-title">ShelfBox</h1>
+            <span class="brand-title">ShelfBox</span>
             <small data-i18n="app.brandSubtitle">Books &amp; BD</small>
           </span>
         </a>
@@ -228,10 +224,10 @@
           </button>
         </div>
       </div>
-      <div class="voice-transcripts" id="voice-transcripts">
+      <div class="voice-transcripts" id="voice-transcripts" role="log" aria-live="polite" aria-relevant="additions text">
         <div class="voice-hint muted" data-i18n-html="voice.hintHtml">Tap <strong>Start Mic</strong> or type a command — ask for stats, search books, check missing series volumes, or navigate anywhere.</div>
       </div>
-      <div class="voice-action-pill-row" id="voice-action-row" hidden></div>
+      <div class="voice-action-pill-row" id="voice-action-row" role="status" aria-live="polite" hidden></div>
       <div class="voice-chips" aria-label="Voice command examples" data-i18n-aria-label="voice.chipsAria">
         <button type="button" class="pill voice-chip" data-i18n="voice.chipStatsLabel" data-i18n-voice-prompt="voice.chipStatsPrompt" data-voice-prompt="Give me a quick summary of my library stats">Library stats</button>
         <button type="button" class="pill voice-chip" data-i18n="voice.chipMissingLabel" data-i18n-voice-prompt="voice.chipMissingPrompt" data-voice-prompt="Which series have missing volumes?">Missing volumes</button>
@@ -247,7 +243,7 @@
           <svg width="15" height="15" aria-hidden="true"><use href="#ic-stop"/></svg>
           <span data-i18n="voice.stop">Stop</span>
         </button>
-        <input type="text" id="voice-text-input" placeholder="Or ask ShelfBox…" data-i18n-placeholder="voice.inputPlaceholder" autocomplete="off">
+        <input type="text" id="voice-text-input" aria-label="Ask ShelfBox a question or command" data-i18n-aria-label="voice.inputAria" placeholder="Or ask ShelfBox…" data-i18n-placeholder="voice.inputPlaceholder" autocomplete="off">
         <button type="submit" class="btn btn-secondary btn-sm" aria-label="Send message" data-i18n-aria-label="voice.sendAria">
           <svg width="15" height="15" aria-hidden="true"><use href="#ic-send"/></svg>
         </button>
@@ -279,6 +275,11 @@
         <span data-i18n="nav.mobileSettings">Settings</span>
       </a>
     </nav>
+
+    <div id="demo-banner" class="demo-banner" role="region" aria-label="Sample Shelf Notice" data-i18n-aria-label="demo.bannerLabel" hidden>
+      <span id="demo-banner-text"></span>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-demo-signin"></button>
+    </div>
   </div>
 
   <!-- Shared Modal Dialogs using native <dialog> -->

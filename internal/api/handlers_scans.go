@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,8 +11,10 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +26,64 @@ import (
 	"github.com/jpaquay/shelfbox/internal/enrich"
 	"github.com/jpaquay/shelfbox/internal/vision"
 )
+
+const (
+	maxConcurrentScansPerUser = 2
+	maxConcurrentScansGlobal  = 2
+	maxRecentScanEntries      = 5000
+	defaultSSEMaxDuration     = 300 * time.Second
+)
+
+type scanConcurrencyTracker struct {
+	mu     sync.Mutex
+	total  int
+	byUser map[string]int
+}
+
+var (
+	scanTrackersMu sync.Mutex
+	scanTrackers   = make(map[*Server]*scanConcurrencyTracker)
+)
+
+func getScanTracker(s *Server) *scanConcurrencyTracker {
+	scanTrackersMu.Lock()
+	defer scanTrackersMu.Unlock()
+	tr := scanTrackers[s]
+	if tr == nil {
+		tr = &scanConcurrencyTracker{byUser: make(map[string]int)}
+		scanTrackers[s] = tr
+	}
+	return tr
+}
+
+func acquireScanSlot(s *Server, uid string) (release func(), httpStatus int, code, msg string) {
+	tr := getScanTracker(s)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.byUser[uid] >= maxConcurrentScansPerUser {
+		return nil, http.StatusTooManyRequests, "TOO_MANY_CONCURRENT_SCANS", "A bookshelf scan is already in progress for your account. Please wait for it to finish."
+	}
+	if tr.total >= maxConcurrentScansGlobal {
+		return nil, http.StatusServiceUnavailable, "SERVER_BUSY", "Scan pipeline is busy. Please try again in a few seconds."
+	}
+	tr.total++
+	tr.byUser[uid]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			tr.mu.Lock()
+			if tr.total > 0 {
+				tr.total--
+			}
+			if n := tr.byUser[uid]; n <= 1 {
+				delete(tr.byUser, uid)
+			} else {
+				tr.byUser[uid] = n - 1
+			}
+			tr.mu.Unlock()
+		})
+	}, 0, "", ""
+}
 
 func (s *Server) handleListScans(w http.ResponseWriter, r *http.Request) {
 	sessions, err := s.Store.ListScanSessions(r.Context(), 25)
@@ -101,6 +162,20 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "vision analyzer unavailable")
 		return
 	}
+	if s.ScanLimiter != nil && !s.ScanLimiter.Allow("scan:"+uid) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many bookshelf scan requests. Please wait before scanning again.")
+		return
+	}
+	releaseScanSlot, slotStatus, slotCode, slotMsg := acquireScanSlot(s, uid)
+	if slotStatus != 0 {
+		if slotStatus == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "5")
+		}
+		writeCodeError(w, slotStatus, slotCode, slotMsg)
+		return
+	}
+	defer releaseScanSlot()
+
 	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "scan")
 	if block != nil {
 		writeCodeError(w, block.HTTPStatus, block.Code, block.Message)
@@ -122,8 +197,9 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	filename := sess.ID + ext
 	if err := s.Blobs.Put(r.Context(), blob.KindScans, filename, imageBytes, mimeType); err != nil {
+		log.Printf("scans: blob put failed for session=%s: %v", sess.ID, err)
 		_, _ = s.Store.DeleteScanSession(r.Context(), sess.ID)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to store scan image")
 		return
 	}
 
@@ -133,11 +209,18 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	scanDeadline := time.Duration(s.Cfg.EffectiveHTTPWriteTimeoutSec()) * time.Second
+	if scanDeadline < defaultSSEMaxDuration {
+		scanDeadline = defaultSSEMaxDuration
+	}
+	scanCtx, cancelScan := context.WithTimeout(r.Context(), scanDeadline)
+	defer cancelScan()
+
 	var (
-		sseMu      sync.Mutex
-		stopAlive  chan struct{}
-		aliveDone  chan struct{}
-		rc         *http.ResponseController
+		sseMu     sync.Mutex
+		stopAlive chan struct{}
+		aliveDone chan struct{}
+		rc        *http.ResponseController
 	)
 	writeSSE := func(event string, payload any) {
 		if !wantsStream {
@@ -149,9 +232,14 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		}
 		sseMu.Lock()
 		defer sseMu.Unlock()
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+		if _, wErr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw); wErr != nil {
+			cancelScan()
+			return
+		}
 		if rc != nil {
-			_ = rc.Flush()
+			if fErr := rc.Flush(); fErr != nil {
+				cancelScan()
+			}
 		}
 	}
 	stopKeepalive := func() {
@@ -165,10 +253,12 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		rc = http.NewResponseController(w)
 		_ = rc.SetWriteDeadline(time.Time{})
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
-		_ = rc.Flush()
+		if fErr := rc.Flush(); fErr != nil {
+			cancelScan()
+		}
 
 		stopAlive = make(chan struct{})
 		aliveDone = make(chan struct{})
@@ -181,15 +271,20 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 				select {
 				case <-stopAlive:
 					return
-				case <-r.Context().Done():
+				case <-scanCtx.Done():
 					return
 				case <-tk.C:
 					sseMu.Lock()
-					_, _ = fmt.Fprint(w, ": keepalive\n\n")
-					if rc != nil {
-						_ = rc.Flush()
+					_, wErr := fmt.Fprint(w, ": keepalive\n\n")
+					var fErr error
+					if wErr == nil && rc != nil {
+						fErr = rc.Flush()
 					}
 					sseMu.Unlock()
+					if wErr != nil || fErr != nil {
+						cancelScan()
+						return
+					}
 				}
 			}
 		}()
@@ -211,7 +306,7 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 			p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		}
 		if rawProg, mErr := json.Marshal(p); mErr == nil {
-			_ = s.Store.SetScanProgress(r.Context(), sess.ID, string(rawProg))
+			_ = s.Store.SetScanProgress(scanCtx, sess.ID, string(rawProg))
 		}
 		writeSSE("progress", scanProgressEvent{
 			SessionID:    sess.ID,
@@ -243,10 +338,14 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, httpStatus, msg)
 	}
 
+	// Commit starter/daily quota once pre-flight validation, blob persistence, and concurrency
+	// checks pass and upstream Gemini AI calls are dispatched so mid-stream aborts still count.
+	commitUsage()
+
 	var detected []vision.DetectedBook
 	var triage *vision.ScanTriage
 	if progAnalyzer, ok := s.Vision.(vision.ProgressAnalyzer); ok {
-		scanRes, analyzeErr := progAnalyzer.AnalyzeBookshelfWithProgress(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode, emitProgress)
+		scanRes, analyzeErr := progAnalyzer.AnalyzeBookshelfWithProgress(scanCtx, imageBytes, mimeType, apiKey, visionModel, scanMode, emitProgress)
 		err = analyzeErr
 		if scanRes != nil {
 			detected = scanRes.Books
@@ -259,7 +358,7 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 			Resolution:  s.Cfg.EffectiveVisionResolution(scanMode),
 			ReaderModel: visionModel,
 		})
-		scanRes, analyzeErr := detailed.AnalyzeBookshelfDetailed(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode)
+		scanRes, analyzeErr := detailed.AnalyzeBookshelfDetailed(scanCtx, imageBytes, mimeType, apiKey, visionModel, scanMode)
 		err = analyzeErr
 		if scanRes != nil {
 			detected = scanRes.Books
@@ -272,22 +371,28 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 			Resolution:  s.Cfg.EffectiveVisionResolution(scanMode),
 			ReaderModel: visionModel,
 		})
-		detected, err = s.Vision.AnalyzeBookshelf(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode)
+		detected, err = s.Vision.AnalyzeBookshelf(scanCtx, imageBytes, mimeType, apiKey, visionModel, scanMode)
 	}
+	imageBytes = nil
 	if triage != nil {
 		if rawTriage, mErr := json.Marshal(triage); mErr == nil {
-			_ = s.Store.SetScanTriage(r.Context(), sess.ID, string(rawTriage))
+			_ = s.Store.SetScanTriage(scanCtx, sess.ID, string(rawTriage))
 		}
 	}
 	if err != nil {
-		emitProgress(vision.ScanProgress{
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancelPersist()
+		if rawProg, mErr := json.Marshal(vision.ScanProgress{
 			Stage:       "failed",
 			ScanMode:    scanMode,
 			Resolution:  s.Cfg.EffectiveVisionResolution(scanMode),
 			ReaderModel: visionModel,
-		})
-		_, _ = s.Store.SaveScanResults(r.Context(), sess.ID, "failed", crypto.RedactSecrets(err.Error()), nil)
-		if s.markUserKeyInvalidIfAuthError(r.Context(), keySource, err) {
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}); mErr == nil {
+			_ = s.Store.SetScanProgress(persistCtx, sess.ID, string(rawProg))
+		}
+		_, _ = s.Store.SaveScanResults(persistCtx, sess.ID, "failed", crypto.RedactSecrets(err.Error()), nil)
+		if s.markUserKeyInvalidIfAuthError(persistCtx, keySource, err) {
 			respondScanErr(http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
 			return
 		}
@@ -302,7 +407,6 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		respondScanErr(http.StatusBadGateway, "", err.Error())
 		return
 	}
-	commitUsage()
 	s.recordRecentScan(scanDedupKey, sess.ID)
 
 	emitProgress(vision.ScanProgress{
@@ -617,6 +721,8 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var createdItems []*db.Item
+	var batchConfirms []db.ScanCandidateConfirm
+	_, hasBatchStore := s.Store.(db.BatchScanStore)
 	skippedDuplicates := 0
 	for _, cand := range sess.Candidates {
 		if cand.Status != "pending" {
@@ -681,6 +787,15 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
+		if hasBatchStore {
+			batchConfirms = append(batchConfirms, db.ScanCandidateConfirm{
+				CandidateID: cand.ID,
+				ItemID:      item.ID,
+				Edited:      in,
+			})
+			createdItems = append(createdItems, item)
+			continue
+		}
 		if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cand.ID, item.ID, in); err != nil {
 			_ = s.Store.DeleteItem(r.Context(), item.ID)
 			continue
@@ -689,6 +804,21 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 			s.Enrich.Enqueue(r.Context(), item.ID)
 		}
 		createdItems = append(createdItems, item)
+	}
+	if hasBatchStore && len(batchConfirms) > 0 {
+		bs := s.Store.(db.BatchScanStore)
+		if err := bs.ConfirmScanCandidatesBatch(r.Context(), sid, batchConfirms); err != nil {
+			for _, it := range createdItems {
+				_ = s.Store.DeleteItem(r.Context(), it.ID)
+			}
+			writeStoreError(w, err)
+			return
+		}
+		if s.Enrich != nil {
+			for _, it := range createdItems {
+				s.Enrich.Enqueue(r.Context(), it.ID)
+			}
+		}
 	}
 
 	updatedSess, err := s.Store.GetScanSession(r.Context(), sid)
@@ -830,11 +960,29 @@ func (s *Server) lookupRecentScan(key string) string {
 func (s *Server) recordRecentScan(key, sessionID string) {
 	s.recentScanMu.Lock()
 	defer s.recentScanMu.Unlock()
-	if len(s.recentScans) > 5000 {
+	if s.recentScans == nil {
+		s.recentScans = make(map[string]recentScanEntry)
+	}
+	if len(s.recentScans) >= maxRecentScanEntries {
 		now := time.Now()
 		for k, v := range s.recentScans {
 			if now.After(v.ExpiresAt) {
 				delete(s.recentScans, k)
+			}
+		}
+		if len(s.recentScans) >= maxRecentScanEntries {
+			type kv struct {
+				k string
+				t time.Time
+			}
+			all := make([]kv, 0, len(s.recentScans))
+			for k, v := range s.recentScans {
+				all = append(all, kv{k: k, t: v.ExpiresAt})
+			}
+			sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+			evict := len(s.recentScans) - maxRecentScanEntries + 1
+			for i := 0; i < evict && i < len(all); i++ {
+				delete(s.recentScans, all[i].k)
 			}
 		}
 	}

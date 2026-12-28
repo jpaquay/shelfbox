@@ -111,7 +111,7 @@ export function openByokWizard(opts = {}) {
       <div class="byok-banner ${esc(info.tone)}">
         <div>
           <strong>${esc(info.title)}</strong>
-          <div style="font-size:0.8rem;margin-top:0.2rem;">${esc(info.body)}</div>
+          <div class="byok-reason-body">${esc(info.body)}</div>
         </div>
       </div>
     `;
@@ -121,12 +121,13 @@ export function openByokWizard(opts = {}) {
     if (step === 1) {
       body.innerHTML = `
         <div class="byok-wizard">
-          <div class="modal-head">
-            <h2 id="byok-modal-title" style="margin:0;">${esc(t('byok.s1Title'))}</h2>
+          <div class="modal-header byok-modal-head">
+            <h2 id="byok-modal-title" class="byok-title">${esc(t('byok.s1Title'))}</h2>
             <button type="button" class="btn-icon-ghost" id="byok-close-x" aria-label="${esc(t('byok.closeAria'))}">✕</button>
           </div>
+          <div class="modal-content">
           ${renderStepsAndReason()}
-          <ol style="margin:0 0 0.85rem;padding-left:1.25rem;line-height:1.55;font-size:0.9rem;">
+          <ol class="byok-steps-list">
             <li>${t('byok.s1Li1Html')}</li>
             <li>${t('byok.s1Li2Html')}</li>
             <li>${t('byok.s1Li3Html')}</li>
@@ -134,12 +135,13 @@ export function openByokWizard(opts = {}) {
           <div class="byok-callout">
             ${t('byok.s1CalloutHtml')}
           </div>
-          <div class="row-actions" style="justify-content:space-between;margin-top:1rem;">
+          <div class="row-actions byok-actions-between">
             <button type="button" class="btn" id="byok-cancel-btn">${esc(t('byok.cancel'))}</button>
             <div class="row-actions">
               <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">${esc(t('byok.openAiStudio'))}</a>
               <button type="button" class="btn btn-primary" id="byok-next-btn">${esc(t('byok.haveKey'))}</button>
             </div>
+          </div>
           </div>
         </div>
       `;
@@ -155,10 +157,11 @@ export function openByokWizard(opts = {}) {
     if (step === 2) {
       body.innerHTML = `
         <div class="byok-wizard">
-          <div class="modal-head">
-            <h2 id="byok-modal-title" style="margin:0;">${esc(t('byok.s2Title'))}</h2>
+          <div class="modal-header byok-modal-head">
+            <h2 id="byok-modal-title" class="byok-title">${esc(t('byok.s2Title'))}</h2>
             <button type="button" class="btn-icon-ghost" id="byok-close-x" aria-label="${esc(t('byok.closeAria'))}">✕</button>
           </div>
+          <div class="modal-content">
           ${renderStepsAndReason()}
           <form id="byok-key-form">
             <label class="field">${esc(t('byok.s2FieldLabel'))}
@@ -167,15 +170,16 @@ export function openByokWizard(opts = {}) {
                 <button type="button" class="btn btn-sm" id="byok-toggle-vis" aria-pressed="false" aria-label="${esc(t('byok.s2ShowAria'))}">${esc(t('byok.s2Show'))}</button>
               </div>
             </label>
-            <p class="muted" style="font-size:0.78rem;margin:0.45rem 0 0;">
+            <p class="muted byok-hint">
               ${t('byok.s2HintHtml')}
             </p>
             <div id="byok-probe-status" class="byok-status-msg" role="status" aria-live="polite" hidden></div>
-            <div class="row-actions" style="justify-content:space-between;margin-top:1rem;">
+            <div class="row-actions byok-actions-between">
               <button type="button" class="btn" id="byok-back-btn">${esc(t('byok.back'))}</button>
               <button type="submit" class="btn btn-primary" id="byok-test-save-btn">${esc(t('byok.testConnect'))}</button>
             </div>
           </form>
+          </div>
         </div>
       `;
       body.querySelector('#byok-close-x')?.addEventListener('click', closeModal);
@@ -257,17 +261,18 @@ export function openByokWizard(opts = {}) {
       : `<span class="badge">${esc(t('byok.tierFreeFull'))}</span>`;
     body.innerHTML = `
       <div class="byok-wizard">
-        <div class="modal-head">
-          <h2 id="byok-modal-title" style="margin:0;">${esc(t('byok.s3Title'))}</h2>
+        <div class="modal-header byok-modal-head">
+          <h2 id="byok-modal-title" class="byok-title">${esc(t('byok.s3Title'))}</h2>
           <button type="button" class="btn-icon-ghost" id="byok-close-x" aria-label="${esc(t('byok.closeAria'))}">✕</button>
         </div>
+        <div class="modal-content">
         ${renderStepPills()}
         <div class="byok-card">
           <div class="byok-card-head">
             <strong>${esc(t('byok.fingerprint'))} <code>${esc(res.fingerprint || 'AIza…')}</code></strong>
             ${tierBadge}
           </div>
-          <p class="muted" style="margin:0;font-size:0.84rem;">
+          <p class="muted byok-summary">
             ${tHtml('byok.s3SummaryHtml', { model: res.vision_model || 'gemini-4-helium' })}
           </p>
         </div>
@@ -276,8 +281,9 @@ export function openByokWizard(opts = {}) {
             ${t('byok.s3FreeCalloutHtml')}
           </div>
         ` : ''}
-        <div class="row-actions" style="justify-content:flex-end;margin-top:1rem;">
+        <div class="row-actions byok-actions-end">
           <button type="button" class="btn btn-primary" id="byok-done-btn">${esc(t('byok.done'))}</button>
+        </div>
         </div>
       </div>
     `;

@@ -236,4 +236,27 @@ func TestFirestoreSingleflightAndEpochInvalidation(t *testing.T) {
 	if got := CoverURLForItem("id1", "id1.jpg"); got != "/api/items/id1/cover" {
 		t.Fatalf("unexpected private CoverURL: %q", got)
 	}
+
+	// 4. Tenant UID validation rejects path traversal characters.
+	for _, badUID := range []string{"../other", "a/b", "a\\b", ".."} {
+		if isValidTenantUID(badUID) {
+			t.Fatalf("expected isValidTenantUID(%q) == false", badUID)
+		}
+	}
+	if !isValidTenantUID("firebaseUid123_abc") {
+		t.Fatal("expected valid Firebase UID accepted")
+	}
+
+	// 5. Total cached item limit evicts older user snapshots cleanly.
+	boundedStore := &FirestoreStore{cache: make(map[string]*fsUserSnapshot), maxCacheEntries: 128}
+	manyItems := make([]fsItemDoc, 15000)
+	boundedStore.setCachedSnapshot("u1", &fsUserSnapshot{items: manyItems, fetchedAt: time.Now().Add(-10 * time.Second)})
+	boundedStore.setCachedSnapshot("u2", &fsUserSnapshot{items: manyItems, fetchedAt: time.Now()})
+	boundedStore.cacheMu.RLock()
+	_, u1StillCached := boundedStore.cache["u1"]
+	_, u2Cached := boundedStore.cache["u2"]
+	boundedStore.cacheMu.RUnlock()
+	if u1StillCached || !u2Cached {
+		t.Fatalf("expected u1 evicted under total item bound and u2 kept (u1=%v u2=%v)", u1StillCached, u2Cached)
+	}
 }

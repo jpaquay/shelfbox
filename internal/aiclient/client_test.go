@@ -215,6 +215,9 @@ func TestVertexHelpersAndLiveEndpoints(t *testing.T) {
 	if got := VertexModelResource("", "us-central1", "gemini-live-1"); got != "" {
 		t.Fatalf("expected empty resource when project missing, got %q", got)
 	}
+	if got := VertexModelResource("shelfbox-prod", "us-central1", "projects/other-proj/locations/us-central1/publishers/google/models/gemini-live-1"); got != "" {
+		t.Fatalf("expected foreign project resource rejected, got %q", got)
+	}
 
 	vTarget := ForVertex("shelfbox-prod", "europe-west4")
 	if got := vTarget.LiveEndpoint(); got != VertexLiveEndpoint("europe-west4") {

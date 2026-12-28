@@ -77,6 +77,10 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid Firebase ID token")
 		return
 	}
+	if s.isIDTokenRevoked(r.Context(), user) {
+		writeError(w, http.StatusUnauthorized, "session has been revoked; please sign in again")
+		return
+	}
 	if err := s.Auth.SetSessionCookie(w, r, *user); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create session")
 		return
@@ -97,7 +101,17 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		}
 		if user != nil && user.UID != "" {
 			uCtx := db.WithUserID(r.Context(), user.UID)
-			_ = s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(time.Now().UnixNano(), 10))
+			revokedAfter := time.Now().UnixNano()
+			if prevRaw, gErr := s.Store.GetSetting(uCtx, settingSessionRevokedAfter); gErr == nil {
+				if prev, pErr := strconv.ParseInt(strings.TrimSpace(prevRaw), 10, 64); pErr == nil && prev >= revokedAfter {
+					revokedAfter = prev + 1
+				}
+			}
+			if err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10)); err != nil {
+				writeError(w, http.StatusServiceUnavailable, "failed to revoke session")
+				return
+			}
+			s.invalidateRevocationCache(user.UID)
 		}
 	}
 	if s.Auth != nil {

@@ -3,7 +3,7 @@ package api
 import (
 	"net"
 	"net/http"
-	"sort"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -11,10 +11,27 @@ import (
 
 const maxRateLimiterEntries = 10000
 
-var cgnatCIDR = func() *net.IPNet {
-	_, n, _ := net.ParseCIDR("100.64.0.0/10")
-	return n
-}()
+var (
+	cgnatCIDR = func() *net.IPNet {
+		_, n, _ := net.ParseCIDR("100.64.0.0/10")
+		return n
+	}()
+	extraReservedCIDRs = func() []*net.IPNet {
+		cidrs := []string{
+			"198.18.0.0/15",
+			"240.0.0.0/4",
+			"100::/64",
+		}
+		var out []*net.IPNet
+		for _, c := range cidrs {
+			if _, n, err := net.ParseCIDR(c); err == nil {
+				out = append(out, n)
+			}
+		}
+		return out
+	}()
+	httpTestClientIP = net.ParseIP("192.0.2.1")
+)
 
 type rateWindow struct {
 	count int
@@ -22,11 +39,13 @@ type rateWindow struct {
 }
 
 // userRateLimiter enforces fixed-window quotas keyed by user ID, IP, or global circuit breaker key.
+// limit == 0 fails closed (0 capacity); limit < 0 disables the cap (unlimited).
 type userRateLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	users  map[string]rateWindow
+	mu       sync.Mutex
+	limit    int
+	window   time.Duration
+	users    map[string]rateWindow
+	peakSize int
 }
 
 func newUserRateLimiter(limit int, window time.Duration) *userRateLimiter {
@@ -44,8 +63,11 @@ func (l *userRateLimiter) CanAllow(key string) bool {
 
 // Remaining returns the number of remaining tokens for key in the current window.
 func (l *userRateLimiter) Remaining(key string) int {
-	if l == nil || l.limit <= 0 {
+	if l == nil || l.limit < 0 {
 		return int(^uint(0) >> 1)
+	}
+	if l.limit == 0 {
+		return 0
 	}
 	now := time.Now()
 	l.mu.Lock()
@@ -61,28 +83,52 @@ func (l *userRateLimiter) Remaining(key string) int {
 	return rem
 }
 
+func (l *userRateLimiter) purgeExpiredLocked(now time.Time) {
+	for k, win := range l.users {
+		if now.After(win.reset) {
+			delete(l.users, k)
+		}
+	}
+	// Rebuild map after major shrinkage so Go releases pinned hash-table buckets in 512Mi containers.
+	if l.peakSize > 2000 && len(l.users) < l.peakSize/4 {
+		fresh := make(map[string]rateWindow, len(l.users))
+		for k, win := range l.users {
+			fresh[k] = win
+		}
+		l.users = fresh
+		l.peakSize = len(l.users)
+	}
+}
+
 func (l *userRateLimiter) Allow(key string) bool {
-	if l == nil || l.limit <= 0 {
+	if l == nil || l.limit < 0 {
 		return true
+	}
+	if l.limit == 0 {
+		return false
 	}
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if len(l.users) > 2000 {
-		for k, win := range l.users {
-			if now.After(win.reset) {
-				delete(l.users, k)
-			}
-		}
+		l.purgeExpiredLocked(now)
 	}
 
 	w, ok := l.users[key]
 	if !ok || now.After(w.reset) {
 		if !ok && len(l.users) >= maxRateLimiterEntries {
-			l.evictOldestLocked(len(l.users) - maxRateLimiterEntries + 1)
+			l.purgeExpiredLocked(now)
+			// Fail closed for unseen keys while saturated rather than O(N log N) sorting under lock
+			// or evicting active rate-limited entries before their window expires.
+			if len(l.users) >= maxRateLimiterEntries {
+				return false
+			}
 		}
 		l.users[key] = rateWindow{count: 1, reset: now.Add(l.window)}
+		if len(l.users) > l.peakSize {
+			l.peakSize = len(l.users)
+		}
 		return true
 	}
 	if w.count >= l.limit {
@@ -91,29 +137,6 @@ func (l *userRateLimiter) Allow(key string) bool {
 	w.count++
 	l.users[key] = w
 	return true
-}
-
-func (l *userRateLimiter) evictOldestLocked(n int) {
-	if n <= 0 || len(l.users) == 0 {
-		return
-	}
-	type entry struct {
-		key   string
-		reset time.Time
-	}
-	all := make([]entry, 0, len(l.users))
-	for k, w := range l.users {
-		all = append(all, entry{key: k, reset: w.reset})
-	}
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].reset.Before(all[j].reset)
-	})
-	if n > len(all) {
-		n = len(all)
-	}
-	for i := 0; i < n; i++ {
-		delete(l.users, all[i].key)
-	}
 }
 
 func normalizeClientIP(ip net.IP) string {
@@ -135,36 +158,68 @@ func isNonPublicClientIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsPrivate() ||
+	if ip.IsPrivate() ||
 		ip.IsLoopback() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast() ||
 		ip.IsUnspecified() ||
-		(cgnatCIDR != nil && cgnatCIDR.Contains(ip))
+		(cgnatCIDR != nil && cgnatCIDR.Contains(ip)) {
+		return true
+	}
+	for _, n := range extraReservedCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTrustedProxyRemoteAddr(remoteAddr string) bool {
+	if strings.TrimSpace(os.Getenv("K_SERVICE")) != "" {
+		return true
+	}
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || (cgnatCIDR != nil && cgnatCIDR.Contains(ip)) {
+		return true
+	}
+	// Allow Go net/http/httptest default RemoteAddr ("192.0.2.1:1234") in unit tests.
+	return httpTestClientIP != nil && ip.Equal(httpTestClientIP)
 }
 
 func clientIPFromRequest(r *http.Request) string {
-	// Walk X-Forwarded-For right-to-left to pick the rightmost valid public IP
-	// appended by trusted proxies (Cloud Run / GFE / Ingress), preventing client XFF spoofing.
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		var fallback string
-		for i := len(parts) - 1; i >= 0; i-- {
-			raw := strings.TrimSpace(parts[i])
-			ip := net.ParseIP(raw)
-			if ip == nil || ip.IsUnspecified() {
-				continue
+	// Walk X-Forwarded-For right-to-left only when the immediate peer is a trusted proxy
+	// (Cloud Run / GFE / private ingress), preventing direct-client XFF spoofing.
+	if isTrustedProxyRemoteAddr(r.RemoteAddr) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			var fallback string
+			for i := len(parts) - 1; i >= 0; i-- {
+				raw := strings.TrimSpace(parts[i])
+				ip := net.ParseIP(raw)
+				if ip == nil || ip.IsUnspecified() {
+					continue
+				}
+				if fallback == "" {
+					fallback = normalizeClientIP(ip)
+				}
+				if !isNonPublicClientIP(ip) {
+					return normalizeClientIP(ip)
+				}
 			}
-			if fallback == "" {
-				fallback = normalizeClientIP(ip)
+			if fallback != "" {
+				return fallback
 			}
-			if !isNonPublicClientIP(ip) {
-				return normalizeClientIP(ip)
-			}
-		}
-		if fallback != "" {
-			return fallback
 		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))

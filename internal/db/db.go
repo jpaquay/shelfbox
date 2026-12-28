@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -174,7 +175,7 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 func (s *SQLiteStore) migrateV3(ctx context.Context) error {
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&count); err == nil && count > 0 {
-		return nil
+		return s.migrateV4(ctx)
 	}
 
 	hasProgressCol := false
@@ -201,8 +202,31 @@ func (s *SQLiteStore) migrateV3(ctx context.Context) error {
 		}
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`,
+		nowRFC3339(),
+	); err != nil {
+		return err
+	}
+	return s.migrateV4(ctx)
+}
+
+func (s *SQLiteStore) migrateV4(ctx context.Context) error {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&count); err == nil && count > 0 {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS global_counters (
+			key TEXT PRIMARY KEY,
+			day TEXT NOT NULL,
+			count INTEGER NOT NULL DEFAULT 0
+		)
+	`); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)`,
 		nowRFC3339(),
 	)
 	return err
@@ -216,7 +240,8 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
 	return err
 }
 
-// StripSettingFromSQLiteFile removes sensitive keys from the settings table of an exported SQLite backup file.
+// StripSettingFromSQLiteFile removes sensitive keys from the settings table of an exported SQLite backup file,
+// overwriting freed B-tree pages with PRAGMA secure_delete = ON and compacting via VACUUM.
 func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
@@ -226,12 +251,96 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 		return err
 	}
 	defer tmpDB.Close()
+	if _, err := tmpDB.ExecContext(ctx, `PRAGMA secure_delete = ON;`); err != nil {
+		return err
+	}
 	for _, k := range keys {
 		if _, err := tmpDB.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, k); err != nil {
 			return err
 		}
 	}
+	if _, err := tmpDB.ExecContext(ctx, `VACUUM;`); err != nil {
+		return err
+	}
 	return nil
+}
+
+// IncrementQuotaIfUnderLimit atomically increments a numeric setting key if current value < limit.
+// A limit <= 0 fails closed and never allows increments.
+func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
+	if limit <= 0 {
+		cur, _ := s.GetSetting(ctx, key)
+		v, _ := strconv.Atoi(strings.TrimSpace(cur))
+		if v < 0 {
+			v = 0
+		}
+		return v, false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&raw)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, false, err
+	}
+	cur, convErr := strconv.Atoi(strings.TrimSpace(raw))
+	if convErr != nil || cur < 0 {
+		cur = 0
+	}
+	if cur >= limit {
+		return cur, false, nil
+	}
+	next := cur + 1
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		key, strconv.Itoa(next),
+	); err != nil {
+		return cur, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return cur, false, err
+	}
+	return next, true, nil
+}
+
+// ReserveGlobalDailyCap atomically increments a daily global counter if under capLimit for day.
+// A capLimit <= 0 fails closed.
+func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
+	if capLimit <= 0 {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var storedDay string
+	var count int
+	err = tx.QueryRowContext(ctx, `SELECT day, count FROM global_counters WHERE key = ?`, key).Scan(&storedDay, &count)
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
+	}
+	if err == sql.ErrNoRows || storedDay != day || count < 0 {
+		count = 0
+	}
+	if count >= capLimit {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO global_counters(key, day, count) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET day = excluded.day, count = excluded.count
+	`, key, day, count+1); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // GetSetting retrieves a setting value by key.

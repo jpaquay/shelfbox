@@ -66,7 +66,12 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 
 gcloud storage buckets add-iam-policy-binding "gs://${PROJECT_ID}-shelfbox-media" \
   --member="serviceAccount:shelfbox-run@${PROJECT_ID}.iam.gserviceaccount.com" \
-  --role="roles/storage.objectAdmin"
+  --role="roles/storage.objectUser"
+
+# Required when using Vertex AI ADC (GEMINI_SERVER_BACKEND=vertex)
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:shelfbox-run@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role="roles/aiplatform.user"
 
 # Cookie signing secret
 openssl rand -hex 32 | tr -d '\n' | gcloud secrets create shelfbox-session-secret \

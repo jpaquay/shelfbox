@@ -40,7 +40,8 @@ const (
 	maxTileRetryDelay     = 10 * time.Second
 
 	MaxVisionImageDim    = 10000
-	MaxVisionImagePixels = 32_000_000
+	MaxVisionImagePixels = 16_000_000
+	maxVisionWorkSidePx  = 3400
 	pass01MaxSidePx      = 1280
 )
 
@@ -133,8 +134,10 @@ func (g *GeminiAnalyzer) detectShelfBands(ctx context.Context, imageBytes []byte
 	if layoutModel != config.ModelGemini4Helium && layoutModel != config.ModelGemini4Hydrogen {
 		layoutModel = config.DefaultLayoutVisionModel
 	}
+	layoutCtx, cancel := context.WithTimeout(ctx, g.tileTimeout())
+	defer cancel()
 	outText, err := g.runVisionInteractionWithConfig(
-		ctx,
+		layoutCtx,
 		layoutPrompt,
 		layoutSchema,
 		imageBytes,
@@ -549,6 +552,8 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	if errors.Is(decErr, ErrImageTooLarge) {
 		return nil, decErr
 	}
+	// Free caller reference inside this function once normalized if we re-encoded.
+	imageBytes = nil
 
 	passBytes, passMime := downscaleForPass01(img, workBytes, workMime, pass01MaxSidePx)
 
@@ -673,6 +678,7 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 
 	tiles := planTilesWithLimits(bands, img.Bounds().Dx(), g.booksPerTile(), g.maxPlannedTiles())
 	if len(tiles) == 0 {
+		passBytes = nil
 		emitScanProgress(onProgress, ScanProgress{
 			Stage:       "reading",
 			ScanMode:    mode,
@@ -687,6 +693,7 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		}
 		return &ScanResult{Books: books, Triage: triage}, nil
 	}
+	passBytes = nil
 
 	return g.runTiledAnalysis(ctx, img, tiles, triage, workBytes, workMime, apiKey, readerModel, mode, res, onProgress)
 }
@@ -1243,16 +1250,29 @@ func decodeAndOrientImage(data []byte) (img image.Image, format string, oriented
 	return img, format, false, nil
 }
 
-// normalizeImageForVision decodes and auto-orients imageBytes. When JPEG EXIF orientation != 1,
-// it re-encodes upright JPEG bytes so Pass 0, Pass 1, and tile crops share identical coordinates.
+// normalizeImageForVision decodes and auto-orients imageBytes. When JPEG EXIF orientation != 1
+// or dimensions exceed maxVisionWorkSidePx, it downscales/re-encodes upright JPEG bytes so
+// Pass 0, Pass 1, and tile crops stay bounded in memory and share identical coordinates.
 func normalizeImageForVision(imageBytes []byte, mimeType string) (image.Image, []byte, string, error) {
 	img, _, oriented, err := decodeAndOrientImage(imageBytes)
 	if err != nil {
 		return nil, imageBytes, mimeType, err
 	}
-	if oriented {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	downscaled := false
+	if max(w, h) > maxVisionWorkSidePx {
+		scale := float64(maxVisionWorkSidePx) / float64(max(w, h))
+		nw := max(1, int(math.Round(float64(w)*scale)))
+		nh := max(1, int(math.Round(float64(h)*scale)))
+		dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
+		img = dst
+		downscaled = true
+	}
+	if oriented || downscaled {
 		var buf bytes.Buffer
-		if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 94}); encErr == nil {
+		if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); encErr == nil {
 			return img, buf.Bytes(), "image/jpeg", nil
 		}
 	}

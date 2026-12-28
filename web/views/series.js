@@ -1,4 +1,4 @@
-import { api, coverImgUrl, esc, toast, openItemDetail, isAbortError, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, coverImgUrl, esc, toast, openItemDetail, isAbortError, withSubmitLock } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { getLocale, t, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
@@ -105,7 +105,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   const renderGridHTML = (filtered) => (
     filtered.length === 0
       ? `<div class="panel empty-state"><p>${esc(t('series.empty'))}</p></div>`
-      : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:0.9rem;">
+      : `<div class="series-grid">
           ${filtered.map((sr) => renderSeriesCard(sr)).join('')}
         </div>`
   );
@@ -140,10 +140,10 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   };
 
   container.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.85rem;flex-wrap:wrap;gap:0.5rem;">
+    <div class="series-page-head">
       <div>
-        <h2 style="margin:0;">${esc(t('series.heading'))}</h2>
-        <p class="muted" style="margin:0.2rem 0 0;">
+        <h1 class="page-heading">${esc(t('series.heading'))}</h1>
+        <p class="muted series-summary-line">
           ${t('series.summaryHtml', { total: allSeries.length, complete: completeCount, withGaps: withGapsCount, missingVols: totalMissingVols })}
         </p>
       </div>
@@ -161,7 +161,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
         <button type="button" class="pill ${seriesUiState.filter === 'gaps' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'gaps' ? 'true' : 'false'}" data-sfilter="gaps">${esc(t('series.filterGaps', { count: withGapsCount }))}</button>
         <button type="button" class="pill ${seriesUiState.filter === 'complete' ? 'active' : ''}" aria-pressed="${seriesUiState.filter === 'complete' ? 'true' : 'false'}" data-sfilter="complete">${esc(t('series.filterComplete', { count: completeCount }))}</button>
       </div>
-      <select id="series-sort" style="width:auto;" aria-label="${esc(t('series.sortAria'))}">
+      <select id="series-sort" class="toolbar-select-auto" aria-label="${esc(t('series.sortAria'))}">
         <option value="owned_desc" ${seriesUiState.sort === 'owned_desc' ? 'selected' : ''}>${esc(t('series.sortOwned'))}</option>
         <option value="missing_desc" ${seriesUiState.sort === 'missing_desc' ? 'selected' : ''}>${esc(t('series.sortMissing'))}</option>
         <option value="name_asc" ${seriesUiState.sort === 'name_asc' ? 'selected' : ''}>${esc(t('series.sortName'))}</option>
@@ -177,8 +177,10 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   const updateGridOnly = () => {
     if (!resultsEl) return;
     resultsEl.innerHTML = renderGridHTML(computeFiltered());
+    applyDynamicVisuals(resultsEl);
     wireGridEvents(resultsEl);
   };
+  applyDynamicVisuals(container);
   if (resultsEl) wireGridEvents(resultsEl);
 
   const sInput = document.getElementById('series-search');
@@ -279,13 +281,8 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     });
   }
 
-  container.querySelectorAll('[data-item-id]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('button[data-item-id]') && el !== e.target.closest('button[data-item-id]')) {
-        return;
-      }
-      openItemDetail(el.dataset.itemId);
-    });
+  container.querySelectorAll('button[data-item-id]').forEach((btn) => {
+    btn.addEventListener('click', () => openItemDetail(btn.dataset.itemId));
   });
 }
 
@@ -294,30 +291,30 @@ function renderSeriesCard(sr) {
   const pct = denom > 0 ? Math.min(100, Math.round((sr.owned_volumes.length / denom) * 100)) : 100;
 
   return `
-    <div class="panel" style="display:flex;flex-direction:column;gap:0.6rem;">
-      <div style="display:flex;gap:0.8rem;align-items:flex-start;">
-        <div style="width:56px;height:82px;border-radius:6px;overflow:hidden;background:var(--surface-alt);flex-shrink:0;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;">
+    <div class="panel series-card">
+      <div class="series-card-top">
+        <div class="series-card-thumb">
           ${sr.cover_url
-            ? `<img src="${esc(coverImgUrl(sr))}" alt="${esc(sr.name)}" width="56" height="82" loading="lazy" decoding="async" style="width:100%;height:100%;object-fit:cover;">`
-            : `<span class="muted" style="font-size:0.7rem;">${esc(tItemTypeShort(sr.item_type))}</span>`
+            ? `<img src="${esc(coverImgUrl(sr))}" alt="${esc(sr.name)}" width="56" height="82" loading="lazy" decoding="async" class="series-card-img">`
+            : `<span class="muted series-card-type-fallback">${esc(tItemTypeShort(sr.item_type))}</span>`
           }
         </div>
-        <div style="flex:1;min-width:0;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+        <div class="series-card-meta">
+          <div class="series-card-title-row">
             <button type="button" class="series-title-btn" data-open-series="${esc(sr.id)}">${esc(sr.name)}</button>
             <span class="badge">${esc(tItemType(sr.item_type))}</span>
           </div>
-          <div class="muted" style="font-size:0.8rem;">
+          <div class="muted series-card-sub">
             ${sr.publisher ? esc(sr.publisher) + ' · ' : ''}
             ${esc(t('series.ownedCount', { count: sr.owned_count }))}${sr.expected_total ? esc(t('series.totalSuffix', { count: sr.expected_total })) : ''}${sr.wishlist_count ? esc(t('series.wishlistSuffix', { count: sr.wishlist_count })) : ''}
           </div>
-          <div class="progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="progress-track" role="progressbar" aria-label="${esc(sr.name)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" data-progress-pct="${pct}"></div></div>
         </div>
       </div>
 
       ${renderVolumePills(sr)}
 
-      <div style="margin-top:auto;display:flex;justify-content:flex-end;">
+      <div class="series-card-actions">
         <button type="button" class="btn btn-sm" data-open-series="${esc(sr.id)}">${esc(t('series.openDetails'))}</button>
       </div>
     </div>
@@ -352,10 +349,10 @@ function renderVolumePills(sr) {
 function renderSeriesDetail(sr) {
   const demo = isDemoMode();
   return `
-    <div class="panel" style="margin-bottom:1.1rem;">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.8rem;">
+    <div class="panel series-detail-panel">
+      <div class="series-detail-head">
         <div>
-          <h3 style="margin:0;">${esc(sr.name)} ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}</h3>
+          <h2 class="series-detail-title">${esc(sr.name)} ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}</h2>
           <span class="muted">${esc(t('series.detailStats', { owned: sr.owned_count, missing: (sr.missing_volumes || []).length }))}</span>
         </div>
         <a href="#/series" class="btn btn-sm">${esc(t('series.backAll'))}</a>
@@ -363,15 +360,15 @@ function renderSeriesDetail(sr) {
 
       ${renderVolumePills(sr)}
 
-      <form id="series-edit-form" class="form-grid" style="margin-top:0.9rem;">
-        <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
+      <form id="series-edit-form" class="form-grid series-edit-form">
+        <fieldset ${demo ? 'disabled' : ''} class="fieldset-contents">
         <label class="field">${esc(t('series.fieldType'))}
           <select name="item_type">
             ${['comic', 'manga', 'graphic_novel', 'book', 'magazine'].map((tp) => `<option value="${tp}" ${sr.item_type === tp ? 'selected' : ''}>${esc(tItemType(tp))}</option>`).join('')}
           </select>
         </label>
         <label class="field">${esc(t('series.fieldExpectedTotal'))}
-          <input type="number" name="expected_total" min="1" max="500" placeholder="${esc(t('series.expectedTotalPlaceholder'))}" value="${sr.expected_total || ''}">
+          <input type="number" name="expected_total" min="1" max="500" placeholder="${esc(t('series.expectedTotalPlaceholder'))}" value="${esc(sr.expected_total || '')}">
         </label>
         <label class="field">${esc(t('series.fieldPublisher'))}
           <input type="text" name="publisher" value="${esc(sr.publisher)}">
@@ -385,12 +382,12 @@ function renderSeriesDetail(sr) {
         </fieldset>
       </form>
 
-      <div class="items-grid" style="margin-top:1rem;">
+      <div class="items-grid series-items-grid">
         ${(sr.items || []).map((it) => `
-          <article class="book-card" data-item-id="${esc(it.id)}">
+          <article class="book-card">
             <div class="cover-frame">
               ${it.cover_url
-                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" loading="lazy" decoding="async">`
+                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" width="200" height="300" loading="lazy" decoding="async">`
                 : `<div class="cover-placeholder"><strong>${esc(it.title)}</strong></div>`
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}

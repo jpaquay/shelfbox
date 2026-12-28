@@ -6,9 +6,33 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/db"
 )
+
+const (
+	maxToolMetaRunes    = 250
+	maxToolSummaryRunes = 600
+)
+
+func sanitizeToolText(s string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.TrimSpace(s) {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.Join(strings.Fields(b.String()), " ")
+	if maxRunes > 0 && utf8.RuneCountInString(cleaned) > maxRunes {
+		runes := []rune(cleaned)
+		cleaned = strings.TrimSpace(string(runes[:maxRunes])) + "..."
+	}
+	return cleaned
+}
 
 // UIAction represents a UI navigation, filter, modal, or theme update dispatched to the browser.
 type UIAction struct {
@@ -269,14 +293,14 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		for _, it := range items {
 			summaries = append(summaries, map[string]any{
 				"id":             it.ID,
-				"title":          it.Title,
-				"series_name":    it.SeriesName,
-				"volume_number":  it.VolumeNumber,
-				"authors":        it.Authors,
+				"title":          sanitizeToolText(it.Title, maxToolMetaRunes),
+				"series_name":    sanitizeToolText(it.SeriesName, maxToolMetaRunes),
+				"volume_number":  sanitizeToolText(it.VolumeNumber, 40),
+				"authors":        sanitizeToolText(it.Authors, maxToolMetaRunes),
 				"item_type":      it.ItemType,
 				"reading_status": it.ReadingStatus,
-				"location":       it.LocationPath,
-				"loaned_to":      it.LoanedTo,
+				"location":       sanitizeToolText(it.LocationPath, maxToolMetaRunes),
+				"loaned_to":      sanitizeToolText(it.LoanedTo, maxToolMetaRunes),
 			})
 		}
 		uiFilter := map[string]any{
@@ -346,15 +370,15 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		return map[string]any{
 			"found":          true,
 			"id":             item.ID,
-			"title":          item.Title,
-			"series_name":    item.SeriesName,
-			"volume_number":  item.VolumeNumber,
-			"authors":        item.Authors,
-			"publisher":      item.Publisher,
-			"location":       item.LocationPath,
+			"title":          sanitizeToolText(item.Title, maxToolMetaRunes),
+			"series_name":    sanitizeToolText(item.SeriesName, maxToolMetaRunes),
+			"volume_number":  sanitizeToolText(item.VolumeNumber, 40),
+			"authors":        sanitizeToolText(item.Authors, maxToolMetaRunes),
+			"publisher":      sanitizeToolText(item.Publisher, maxToolMetaRunes),
+			"location":       sanitizeToolText(item.LocationPath, maxToolMetaRunes),
 			"reading_status": item.ReadingStatus,
-			"loaned_to":      item.LoanedTo,
-			"summary":        item.Summary,
+			"loaned_to":      sanitizeToolText(item.LoanedTo, maxToolMetaRunes),
+			"summary":        sanitizeToolText(item.Summary, maxToolSummaryRunes),
 		}, &UIAction{
 			Action:  "open_item",
 			Payload: map[string]any{"item_id": item.ID},
@@ -408,7 +432,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 			matches = append(matches, map[string]any{
 				"id":              sr.ID,
-				"name":            sr.Name,
+				"name":            sanitizeToolText(sr.Name, maxToolMetaRunes),
 				"owned_count":     sr.OwnedCount,
 				"missing_volumes": sr.MissingVolumes,
 				"max_volume":      sr.MaxVolume,
@@ -459,8 +483,8 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		for _, l := range locs {
 			out = append(out, map[string]any{
 				"id":          l.ID,
-				"name":        l.Name,
-				"path":        l.Path,
+				"name":        sanitizeToolText(l.Name, maxToolMetaRunes),
+				"path":        sanitizeToolText(l.Path, maxToolMetaRunes),
 				"total_count": l.TotalCount,
 			})
 		}
@@ -574,7 +598,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		return map[string]any{
 			"updated":        true,
 			"id":             updated.ID,
-			"title":          updated.Title,
+			"title":          sanitizeToolText(updated.Title, maxToolMetaRunes),
 			"reading_status": updated.ReadingStatus,
 		}, &UIAction{
 			Action:  "refresh",
@@ -657,10 +681,10 @@ func itemCandidates(items []db.Item) []map[string]any {
 	for _, it := range items {
 		out = append(out, map[string]any{
 			"id":             it.ID,
-			"title":          it.Title,
-			"series_name":    it.SeriesName,
-			"volume_number":  it.VolumeNumber,
-			"authors":        it.Authors,
+			"title":          sanitizeToolText(it.Title, maxToolMetaRunes),
+			"series_name":    sanitizeToolText(it.SeriesName, maxToolMetaRunes),
+			"volume_number":  sanitizeToolText(it.VolumeNumber, 40),
+			"authors":        sanitizeToolText(it.Authors, maxToolMetaRunes),
 			"reading_status": it.ReadingStatus,
 		})
 	}
@@ -710,8 +734,8 @@ func locationCandidates(locs []db.Location) []map[string]any {
 	for _, l := range locs[:limit] {
 		out = append(out, map[string]any{
 			"id":          l.ID,
-			"name":        l.Name,
-			"path":        l.Path,
+			"name":        sanitizeToolText(l.Name, maxToolMetaRunes),
+			"path":        sanitizeToolText(l.Path, maxToolMetaRunes),
 			"total_count": l.TotalCount,
 		})
 	}

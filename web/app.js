@@ -1,19 +1,45 @@
-import { renderCollection } from './views/collection.js';
-import { renderScan } from './views/scan.js';
-import { renderSeries } from './views/series.js';
-import { renderLocations } from './views/locations.js';
-import { renderSettings } from './views/settings.js';
-import { openItemModal, openAddItemModal } from './views/item_detail.js';
-import { openByokWizard } from './byok_wizard.js';
 import { initAuth, getAuthState, isDemoMode, renderAuthGate, renderUserChrome, signInWithGoogle } from './auth.js';
-import { handleDemoApi } from './demo_data.js';
-import { initVoice, stopVoiceSession, refreshVoiceStatus, refreshVoiceLocale } from './voice.js';
 import { initLocale, t, tHtml } from './i18n.js';
 
 const rawPath = window.location.pathname || '/';
 export const BASE_PATH = rawPath.endsWith('/')
   ? rawPath
   : (rawPath.endsWith('/index.html') ? rawPath.slice(0, -'index.html'.length) : rawPath + '/');
+
+const SAFE_HASH_ROUTE_RE = /^#\/(collection|scan|series|locations|settings)(\/[a-zA-Z0-9_-]+)?$/;
+
+let voiceModulePromise = null;
+let demoModulePromise = null;
+let itemDetailModulePromise = null;
+let byokModulePromise = null;
+
+function loadVoiceModule() {
+  if (!voiceModulePromise) {
+    voiceModulePromise = import('./voice.js');
+  }
+  return voiceModulePromise;
+}
+
+function loadDemoModule() {
+  if (!demoModulePromise) {
+    demoModulePromise = import('./demo_data.js');
+  }
+  return demoModulePromise;
+}
+
+function loadItemDetailModule() {
+  if (!itemDetailModulePromise) {
+    itemDetailModulePromise = import('./views/item_detail.js');
+  }
+  return itemDetailModulePromise;
+}
+
+function loadByokModule() {
+  if (!byokModulePromise) {
+    byokModulePromise = import('./byok_wizard.js');
+  }
+  return byokModulePromise;
+}
 
 export function url(path) {
   if (!path) return '';
@@ -23,12 +49,20 @@ export function url(path) {
   return BASE_PATH + raw.replace(/^\/+/, '');
 }
 
+export function safeImageUrl(rawUrl) {
+  if (!rawUrl) return '';
+  const raw = String(rawUrl).trim();
+  if (isDemoMode() && /^data:image\/svg\+xml;(?:charset=utf-8|utf8),/i.test(raw)) {
+    return raw;
+  }
+  return /^https?:\/\//i.test(raw) ? safeHttpUrl(raw) : url(raw);
+}
+
 export function coverImgUrl(item) {
   if (!item || !item.cover_url) return '';
-  const raw = String(item.cover_url).trim();
-  if (/^data:image\/svg\+xml;(?:charset=utf-8|utf8),/i.test(raw)) return raw;
-  const base = /^https?:\/\//i.test(raw) ? safeHttpUrl(raw) : url(raw);
+  const base = safeImageUrl(item.cover_url);
   if (!base) return '';
+  if (base.startsWith('data:')) return base;
   // Preserve server-supplied cache-busting version query param (?v=...) if already present.
   if (/[?&]v=/.test(base)) return base;
   const v = item.updated_at ? String(item.updated_at) : '';
@@ -39,6 +73,24 @@ export function safeColor(raw, fallback = '#f59e0b') {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
   return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ? trimmed : fallback;
+}
+
+export function applyDynamicVisuals(root = document) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('[data-progress-pct]').forEach((el) => {
+    const pct = Math.max(0, Math.min(100, Number(el.dataset.progressPct) || 0));
+    el.style.width = `${pct}%`;
+  });
+  root.querySelectorAll('[data-bg-color]').forEach((el) => {
+    el.style.backgroundColor = safeColor(el.dataset.bgColor);
+  });
+  root.querySelectorAll('[data-aspect-w][data-aspect-h]').forEach((el) => {
+    const w = Number(el.dataset.aspectW);
+    const h = Number(el.dataset.aspectH);
+    if (w > 0 && h > 0) {
+      el.style.aspectRatio = `${w} / ${h}`;
+    }
+  });
 }
 
 export function prefersReducedMotion() {
@@ -86,6 +138,7 @@ export const state = {
 };
 
 let activeRouteController = null;
+let themeListenersBound = false;
 
 export function isAbortError(err) {
   return Boolean(err && err.name === 'AbortError');
@@ -116,6 +169,7 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
   if (!modal || !body) {
     return Promise.resolve(window.confirm(message || title || ''));
   }
+  const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -127,6 +181,7 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
       } catch {
         // ignore
       }
+      if (openerEl && openerEl.isConnected) openerEl.focus();
       resolve(val);
     };
 
@@ -136,8 +191,8 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
         <button type="button" class="btn-icon-ghost" id="btn-confirm-close" aria-label="${esc(t('byok.closeAria'))}">✕</button>
       </div>
       <div class="modal-content">
-        <p style="margin:0 0 1.15rem;line-height:1.5;">${esc(message || '')}</p>
-        <div class="row-actions" style="justify-content:flex-end;">
+        <p class="confirm-msg">${esc(message || '')}</p>
+        <div class="row-actions confirm-actions">
           <button type="button" class="btn" id="btn-confirm-cancel">${esc(cancelLabel || t('confirm.cancel'))}</button>
           <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="btn-confirm-ok">${esc(confirmLabel || t('confirm.confirm'))}</button>
         </div>
@@ -166,6 +221,7 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
 
 export async function api(path, opts = {}) {
   if (isDemoMode() && !String(path).startsWith('/api/auth/')) {
+    const { handleDemoApi } = await loadDemoModule();
     return handleDemoApi(path, opts);
   }
   const method = String(opts.method || 'GET').toUpperCase();
@@ -210,10 +266,11 @@ const BYOK_RECOVERY_CODES = new Set([
   'SERVER_DAILY_CAP_REACHED',
 ]);
 
-export function handleAIError(err, onConnected) {
+export async function handleAIError(err, onConnected) {
   const code = String(err?.code || '').trim().toUpperCase();
   if (BYOK_RECOVERY_CODES.has(code)) {
     toast(err.message || t('app.connectKeyToast'), true);
+    const { openByokWizard } = await loadByokModule();
     openByokWizard({ reason: code, onConnected });
     return true;
   }
@@ -319,10 +376,12 @@ export async function resizeImageForUpload(file, maxDim = 0) {
 }
 
 export async function openItemDetail(itemId) {
+  const { openItemModal } = await loadItemDetailModule();
   await openItemModal(itemId, () => route());
 }
 
-export function openQuickAdd(defaults = {}) {
+export async function openQuickAdd(defaults = {}) {
+  const { openAddItemModal } = await loadItemDetailModule();
   openAddItemModal(defaults, () => route());
 }
 
@@ -345,7 +404,7 @@ async function route() {
   if (auth.auth_mode === 'firebase' && !auth.authenticated && page === 'signin') {
     document.body.classList.add('is-auth-gate');
     renderAuthGate(main, async () => {
-      await refreshVoiceStatus();
+      await ensureVoiceInitialized();
       window.location.hash = '#/collection';
       await route();
     });
@@ -373,21 +432,31 @@ async function route() {
     await refreshRefs({ signal });
     if (signal.aborted) return;
     if (page === 'scan') {
+      const { renderScan } = await import('./views/scan.js');
+      if (signal.aborted) return;
       await renderScan(main, parts[1] || state.activeScanId, signal);
     } else if (page === 'series') {
+      const { renderSeries } = await import('./views/series.js');
+      if (signal.aborted) return;
       await renderSeries(main, parts[1] || '', { signal });
     } else if (page === 'locations') {
+      const { renderLocations } = await import('./views/locations.js');
+      if (signal.aborted) return;
       await renderLocations(main, signal);
     } else if (page === 'settings') {
+      const { renderSettings } = await import('./views/settings.js');
+      if (signal.aborted) return;
       await renderSettings(main, signal);
     } else {
+      const { renderCollection } = await import('./views/collection.js');
+      if (signal.aborted) return;
       await renderCollection(main, { signal });
     }
   } catch (err) {
     if (isAbortError(err) || signal.aborted) return;
     main.innerHTML = `
       <div class="panel error-recovery-panel" role="alert">
-        <h3 style="margin-top:0;">${esc(t('app.errorTitle'))}</h3>
+        <h1 class="error-title">${esc(t('app.errorTitle'))}</h1>
         <p>${esc(err.message)}</p>
         <div class="row-actions">
           <button type="button" class="btn btn-primary btn-sm" id="btn-route-retry">${esc(t('app.retryBtn'))}</button>
@@ -475,28 +544,37 @@ export function setTheme(mode = 'toggle') {
 function initTheme() {
   applyThemeFromStorage();
 
-  document.getElementById('btn-theme-toggle')?.addEventListener('click', () => setTheme('toggle'));
+  const themeBtn = document.getElementById('btn-theme-toggle');
+  if (themeBtn && !themeBtn.dataset.themeBound) {
+    themeBtn.dataset.themeBound = '1';
+    themeBtn.addEventListener('click', () => setTheme('toggle'));
+  }
 
-  window.addEventListener('storage', (e) => {
-    if (e.key === 'shelfbox-theme') applyThemeFromStorage();
-  });
-
-  if (window.matchMedia) {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-      applyThemeFromStorage();
+  if (!themeListenersBound) {
+    themeListenersBound = true;
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'shelfbox-theme') applyThemeFromStorage();
     });
+
+    if (window.matchMedia) {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        applyThemeFromStorage();
+      });
+    }
   }
 }
 
 function handleVoiceUIAction(action, payload = {}) {
   switch (action) {
-    case 'navigate':
-      if (payload.hash && String(payload.hash).startsWith('#/')) {
-        navigate(payload.hash);
-      } else if (payload.page && /^[a-z0-9_-]+$/i.test(String(payload.page))) {
-        navigate('#/' + payload.page);
+    case 'navigate': {
+      const rawHash = typeof payload.hash === 'string' ? payload.hash.trim() : '';
+      if (SAFE_HASH_ROUTE_RE.test(rawHash)) {
+        navigate(rawHash);
+      } else if (payload.page && /^(collection|scan|series|locations|settings)$/i.test(String(payload.page))) {
+        navigate('#/' + String(payload.page).toLowerCase());
       }
       break;
+    }
     case 'filter_collection':
       state.collectionFilter = {
         ...state.collectionFilter,
@@ -549,25 +627,61 @@ export function resetUserState() {
   });
 }
 
-export function clearOfflineUserCache() {
+function sendSwClearMessage(swTarget) {
+  if (!swTarget) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(done, 400);
+    try {
+      if (typeof MessageChannel !== 'undefined') {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          clearTimeout(timer);
+          done();
+        };
+        swTarget.postMessage({ type: 'CLEAR_USER_CACHE' }, [ch.port2]);
+      } else {
+        swTarget.postMessage({ type: 'CLEAR_USER_CACHE' });
+        clearTimeout(timer);
+        done();
+      }
+    } catch {
+      clearTimeout(timer);
+      done();
+    }
+  });
+}
+
+export async function clearOfflineUserCache() {
+  const tasks = [];
   try {
     if ('serviceWorker' in navigator) {
       if (navigator.serviceWorker.controller) {
-        navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_USER_CACHE' });
+        tasks.push(sendSwClearMessage(navigator.serviceWorker.controller));
       }
-      navigator.serviceWorker.ready
-        .then((reg) => reg.active?.postMessage({ type: 'CLEAR_USER_CACHE' }))
-        .catch(() => {});
+      tasks.push(
+        navigator.serviceWorker.ready
+          .then((reg) => sendSwClearMessage(reg.active))
+          .catch(() => {}),
+      );
     }
     if ('caches' in window) {
-      window.caches.keys()
-        .then((keys) => Promise.all(
-          keys
-            .filter((k) => k.startsWith('shelfbox-data-'))
-            .map((k) => window.caches.delete(k)),
-        ))
-        .catch(() => {});
+      tasks.push(
+        window.caches.keys()
+          .then((keys) => Promise.all(
+            keys
+              .filter((k) => k.startsWith('shelfbox-data-'))
+              .map((k) => window.caches.delete(k)),
+          ))
+          .catch(() => {}),
+      );
     }
+    await Promise.all(tasks);
   } catch {
     // ignore cache clear errors
   }
@@ -670,20 +784,42 @@ function initPrivacyDialog() {
   });
 }
 
+let voiceInitialized = false;
+let voiceInitPromise = null;
+async function ensureVoiceInitialized() {
+  const auth = getAuthState();
+  if (auth.auth_mode === 'firebase' && !auth.authenticated) return null;
+  if (voiceInitPromise) return voiceInitPromise;
+  voiceInitPromise = (async () => {
+    const mod = await loadVoiceModule();
+    if (!voiceInitialized) {
+      voiceInitialized = true;
+      mod.initVoice(handleVoiceUIAction);
+    }
+    await mod.refreshVoiceStatus();
+    return mod;
+  })();
+  return voiceInitPromise;
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
-  initLocale();
+  if (window.__shelfboxBooted) return;
+  window.__shelfboxBooted = true;
+
+  await initLocale();
   initTheme();
   initPrivacyDialog();
   initOfflineAndPWA();
   initGlobalShortcuts();
-  initVoice(handleVoiceUIAction);
 
   window.addEventListener('shelfbox:localechange', () => {
     applyThemeFromStorage();
     updateNavBadges();
     renderUserChrome();
     syncDemoBanner(isDemoMode());
-    refreshVoiceLocale();
+    if (voiceModulePromise) {
+      loadVoiceModule().then((m) => m.refreshVoiceLocale()).catch(() => {});
+    }
     const banner = document.getElementById('offline-banner');
     if (banner && !banner.hidden) {
       banner.textContent = t('app.offlineBanner');
@@ -697,7 +833,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       await signInWithGoogle();
       if (getAuthState().authenticated) {
-        await refreshVoiceStatus();
+        await ensureVoiceInitialized();
         await route();
       }
     } catch (err) {
@@ -708,8 +844,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   window.addEventListener('shelfbox:signedin', async () => {
-    await refreshVoiceStatus();
+    await ensureVoiceInitialized();
     await route();
+  });
+
+  document.getElementById('btn-voice-toggle')?.addEventListener('click', async () => {
+    if (voiceInitialized) return;
+    const mod = await ensureVoiceInitialized();
+    if (mod) mod.toggleVoiceDock(true);
   });
 
   document.querySelectorAll('[data-route="scan"]').forEach((link) => {
@@ -730,14 +872,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     openQuickAdd();
   });
   window.addEventListener('hashchange', route);
-  window.addEventListener('shelfbox:signedout', () => {
-    stopVoiceSession();
+  window.addEventListener('shelfbox:signedout', async () => {
+    if (voiceModulePromise) {
+      loadVoiceModule().then((m) => m.stopVoiceSession()).catch(() => {});
+    }
     resetUserState();
-    clearOfflineUserCache();
+    await clearOfflineUserCache();
     route();
   });
 
   await initAuth();
-  await refreshVoiceStatus();
+  if (!isDemoMode()) {
+    ensureVoiceInitialized().catch(() => {});
+  }
   route();
 });

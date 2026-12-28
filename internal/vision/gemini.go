@@ -367,8 +367,10 @@ func (g *GeminiAnalyzer) analyzeSinglePass(ctx context.Context, imageBytes []byt
 		prompt = fullBookcasePrompt
 		maxTokens = 32768
 	}
+	callCtx, cancel := context.WithTimeout(ctx, g.tileTimeout())
+	defer cancel()
 	outText, err := g.runVisionInteractionWithConfig(
-		ctx,
+		callCtx,
 		prompt,
 		shelfSchema,
 		imageBytes,
@@ -470,8 +472,10 @@ func (g *GeminiAnalyzer) runSingleItemPass(
 	res interactions.MediaResolution,
 	maxOutputTokens int,
 ) (*DetectedBook, error) {
+	callCtx, cancel := context.WithTimeout(ctx, g.tileTimeout())
+	defer cancel()
 	outText, err := g.runVisionInteractionWithConfig(
-		ctx,
+		callCtx,
 		prompt,
 		shelfSchema,
 		imageBytes,
@@ -594,6 +598,12 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 			genCfg.ThinkingLevel = &t
 		}
 		reqBody.GenerationConfig = genCfg
+	}
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, max(g.tileTimeout(), 90*time.Second))
+		defer cancel()
 	}
 
 	resp, err := client.Interactions.Create(ctx, operations.CreateInteractionRequest{

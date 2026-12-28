@@ -1,4 +1,4 @@
-import { api, esc, safeColor, state, toast, refreshRefs, confirmDialog, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, esc, safeColor, state, toast, refreshRefs, confirmDialog, withSubmitLock } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { t } from '../i18n.js';
 
@@ -32,15 +32,16 @@ export async function renderLocations(container, signal) {
   const demo = isDemoMode();
 
   container.innerHTML = `
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:1rem;align-items:start;">
+    <h1 class="sr-only">${esc(t('locations.heading'))}</h1>
+    <div class="two-col-grid">
       <section class="panel">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-          <h2 style="margin-top:0;">${esc(t('locations.heading'))}</h2>
+        <div class="panel-title-row">
+          <h2 class="panel-heading-top">${esc(t('locations.heading'))}</h2>
           ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
         </div>
         <p class="muted">${esc(t('locations.subtitle'))}</p>
 
-        ${demo ? `<p class="muted" style="font-size:0.82rem;margin-bottom:1rem;">${esc(t('demo.readOnlyError'))}</p>` : `<form id="loc-form" class="form-grid" style="margin-bottom:1rem;">
+        ${demo ? `<p class="muted demo-ro-note">${esc(t('demo.readOnlyError'))}</p>` : `<form id="loc-form" class="form-grid form-mb">
           <label class="field">${esc(t('locations.fieldName'))}
             <input type="text" name="name" placeholder="${esc(t('locations.namePlaceholder'))}" required>
           </label>
@@ -85,7 +86,7 @@ export async function renderLocations(container, signal) {
                           <label class="field full">${esc(t('locations.fieldDesc'))}
                             <input type="text" name="description" value="${esc(l.description || '')}">
                           </label>
-                          <div class="full row-actions" style="justify-content:flex-end;">
+                          <div class="full row-actions row-actions-end">
                             <button type="button" class="btn btn-sm" data-cancel-edit-loc>${esc(t('locations.cancelBtn'))}</button>
                             <button type="submit" class="btn btn-sm btn-primary">${esc(t('locations.saveBtn'))}</button>
                           </div>
@@ -98,11 +99,11 @@ export async function renderLocations(container, signal) {
                   <tr>
                     <td>
                       <strong>${esc(l.path)}</strong>
-                      ${l.description ? `<div class="muted" style="font-size:0.76rem;">${esc(l.description)}</div>` : ''}
+                      ${l.description ? `<div class="muted loc-desc-note">${esc(l.description)}</div>` : ''}
                     </td>
                     <td>${l.total_count}</td>
-                    <td style="text-align:right;white-space:nowrap;">
-                      ${demo ? '' : `<div class="row-actions" style="justify-content:flex-end;">
+                    <td class="table-actions-cell">
+                      ${demo ? '' : `<div class="row-actions row-actions-end">
                         <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}">${esc(t('locations.editBtn'))}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}">${esc(t('locations.deleteBtn'))}</button>
                       </div>`}
@@ -116,18 +117,18 @@ export async function renderLocations(container, signal) {
       </section>
 
       <section class="panel">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-          <h2 style="margin-top:0;">${esc(t('locations.labelsHeading'))}</h2>
+        <div class="panel-title-row">
+          <h2 class="panel-heading-top">${esc(t('locations.labelsHeading'))}</h2>
           ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
         </div>
         <p class="muted">${esc(t('locations.labelsSubtitle'))}</p>
 
-        ${demo ? '' : `<form id="lbl-form" class="form-grid" style="margin-bottom:1rem;">
+        ${demo ? '' : `<form id="lbl-form" class="form-grid form-mb">
           <label class="field">${esc(t('locations.fieldLabelName'))}
             <input type="text" name="name" placeholder="${esc(t('locations.labelPlaceholder'))}" required>
           </label>
           <label class="field">${esc(t('locations.fieldColor'))}
-            <input type="color" name="color" value="#b45309" style="height:36px;padding:2px;">
+            <input type="color" name="color" value="#b45309" class="color-swatch-input">
           </label>
           <div class="full">
             <button type="submit" class="btn btn-primary">${esc(t('locations.addLabelBtn'))}</button>
@@ -149,9 +150,9 @@ export async function renderLocations(container, signal) {
                             <input type="text" name="name" value="${esc(lb.name)}" required>
                           </label>
                           <label class="field">${esc(t('locations.fieldColor'))}
-                            <input type="color" name="color" value="${esc(lb.color || '#b45309')}" style="height:36px;padding:2px;">
+                            <input type="color" name="color" value="${esc(lb.color || '#b45309')}" class="color-swatch-input">
                           </label>
-                          <div class="full row-actions" style="justify-content:flex-end;">
+                          <div class="full row-actions row-actions-end">
                             <button type="button" class="btn btn-sm" data-cancel-edit-lbl>${esc(t('locations.cancelBtn'))}</button>
                             <button type="submit" class="btn btn-sm btn-primary">${esc(t('locations.saveBtn'))}</button>
                           </div>
@@ -162,10 +163,10 @@ export async function renderLocations(container, signal) {
                 }
                 return `
                   <tr>
-                    <td><span class="label-dot" style="background:${esc(safeColor(lb.color))};"></span><strong>${esc(lb.name)}</strong></td>
+                    <td><span class="label-dot" data-bg-color="${esc(safeColor(lb.color))}"></span><strong>${esc(lb.name)}</strong></td>
                     <td>${lb.item_count}</td>
-                    <td style="text-align:right;white-space:nowrap;">
-                      ${demo ? '' : `<div class="row-actions" style="justify-content:flex-end;">
+                    <td class="table-actions-cell">
+                      ${demo ? '' : `<div class="row-actions row-actions-end">
                         <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}">${esc(t('locations.editBtn'))}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}">${esc(t('locations.deleteBtn'))}</button>
                       </div>`}
@@ -179,6 +180,7 @@ export async function renderLocations(container, signal) {
       </section>
     </div>
   `;
+  applyDynamicVisuals(container);
 
   const reloadView = async () => {
     await refreshRefs({ signal });

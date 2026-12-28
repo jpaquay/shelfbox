@@ -43,13 +43,30 @@ type User struct {
 	EmailVerified bool   `json:"email_verified"`
 	Name          string `json:"name,omitempty"`
 	Picture       string `json:"picture,omitempty"`
+	AuthTime      int64  `json:"-"`
+	IssuedAt      int64  `json:"-"`
 }
 
 type authUserContextKey struct{}
+type sessionIssuedAtContextKey struct{}
 
 // WithUser attaches User to ctx.
 func WithUser(ctx context.Context, u *User) context.Context {
 	return context.WithValue(ctx, authUserContextKey{}, u)
+}
+
+// WithSessionIssuedAt attaches the session issuance timestamp (Unix nanoseconds) to ctx.
+func WithSessionIssuedAt(ctx context.Context, issuedAtNano int64) context.Context {
+	return context.WithValue(ctx, sessionIssuedAtContextKey{}, issuedAtNano)
+}
+
+// SessionIssuedAtFromContext returns the session issuance timestamp (Unix nanoseconds) if present.
+func SessionIssuedAtFromContext(ctx context.Context) (int64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(sessionIssuedAtContextKey{}).(int64)
+	return v, ok
 }
 
 // UserFromContext returns the authenticated User if present in ctx.
@@ -202,6 +219,8 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		EmailVerified: claims.EmailVerified,
 		Name:          strings.TrimSpace(claims.Name),
 		Picture:       strings.TrimSpace(claims.Picture),
+		AuthTime:      claims.AuthTim,
+		IssuedAt:      claims.Iat,
 	}, nil
 }
 
@@ -586,15 +605,20 @@ func (m *SessionManager) UserFromRequest(r *http.Request) (*User, bool) {
 // UserFromRequestWithSource resolves the authenticated User and reports whether authentication
 // came from a verified Authorization Bearer ID token (vs a session cookie).
 func (m *SessionManager) UserFromRequestWithSource(r *http.Request) (user *User, fromBearer bool, ok bool) {
+	u, _, fb, ok := m.userFromRequestDetailed(r)
+	return u, fb, ok
+}
+
+func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, issuedAtNano int64, fromBearer bool, ok bool) {
 	if m == nil || m.configErr != nil {
-		return nil, false, false
+		return nil, 0, false, false
 	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
 		if u, iatNano, vErr := m.VerifyTokenWithIssuedAt(c.Value); vErr == nil {
 			if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNano) {
 				// Revoked cookie; fall through in case a fresh Bearer token was supplied.
 			} else {
-				return u, false, true
+				return u, iatNano, false, true
 			}
 		}
 	}
@@ -602,11 +626,15 @@ func (m *SessionManager) UserFromRequestWithSource(r *http.Request) (user *User,
 		raw := strings.TrimSpace(authHdr[7:])
 		if raw != "" && m.Verifier != nil {
 			if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
-				return u, true, true
+				iatNs := u.IssuedAt*1_000_000_000 + 999_999_999
+				if u.IssuedAt <= 0 {
+					iatNs = 0
+				}
+				return u, iatNs, true, true
 			}
 		}
 	}
-	return nil, false, false
+	return nil, 0, false, false
 }
 
 // Middleware enforces authentication on protected API/WS routes when AuthMode == "firebase"
@@ -630,9 +658,9 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		user, ok := m.UserFromRequest(r)
+		user, iatNano, _, ok := m.userFromRequestDetailed(r)
 		if ok && user != nil {
-			ctx := WithUser(db.WithUserID(r.Context(), user.UID), user)
+			ctx := WithSessionIssuedAt(WithUser(db.WithUserID(r.Context(), user.UID), user), iatNano)
 			r = r.WithContext(ctx)
 		}
 

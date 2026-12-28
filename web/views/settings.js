@@ -61,18 +61,18 @@ export async function renderSettings(container, signal) {
       <div class="byok-card-head">
         <div>
           <strong>${esc(t('settings.vaultTitle'))}</strong>
-          <div class="muted" style="font-size:0.78rem;margin-top:0.15rem;">
+          <div class="muted settings-sub-meta">
             ${t('settings.vaultFingerprintHtml', { fp: esc(quota.user_key_fingerprint || 'AIza…') })}
           </div>
         </div>
         ${renderQuotaPill(quota)}
       </div>
       ${quota.user_key_status === 'invalid' ? `
-        <div class="byok-banner danger" style="margin-top:0.6rem;margin-bottom:0.6rem;">
+        <div class="byok-banner danger settings-invalid-banner">
           <span>${esc(t('settings.vaultInvalidBanner'))}</span>
         </div>
       ` : ''}
-      <div class="row-actions" style="margin-top:0.65rem;">
+      <div class="row-actions settings-card-actions">
         <button type="button" class="btn btn-sm btn-secondary" id="btn-test-saved-key">${esc(t('settings.testSavedKey'))}</button>
         <button type="button" class="btn btn-sm btn-primary" id="btn-open-byok-wizard">${esc(t('settings.replaceKey'))}</button>
         <button type="button" class="btn btn-sm btn-danger" id="btn-delete-user-key">${esc(t('settings.removeKey'))}</button>
@@ -84,7 +84,7 @@ export async function renderSettings(container, signal) {
       <div class="byok-card-head">
         <div>
           <strong>${esc(t('settings.byokPromptTitle'))}</strong>
-          <div class="muted" style="font-size:0.78rem;margin-top:0.15rem;">
+          <div class="muted settings-sub-meta">
             ${esc(quota.server_key_available
               ? (quota.unlimited
                 ? t('settings.byokUnlimitedInfo')
@@ -101,23 +101,24 @@ export async function renderSettings(container, signal) {
         </div>
         ${renderQuotaPill(quota)}
       </div>
-      <div class="row-actions" style="margin-top:0.65rem;">
+      <div class="row-actions settings-card-actions">
         <button type="button" class="btn btn-primary" id="btn-open-byok-wizard">${esc(t('settings.connectFreeKeyBtn'))}</button>
       </div>
     </div>
   `;
 
   container.innerHTML = `
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:1rem;align-items:start;">
+    <h1 class="sr-only">${esc(t('nav.settings'))}</h1>
+    <div class="two-col-grid">
       <section class="panel">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-          <h2 style="margin-top:0;">${esc(t('settings.aiSectionTitle'))}</h2>
+        <div class="panel-title-row">
+          <h2 class="panel-heading-top">${esc(t('settings.aiSectionTitle'))}</h2>
           ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
         </div>
-        ${demo ? `<p class="muted" style="font-size:0.84rem;">${esc(t('demo.readOnlyError'))}</p>` : vaultCard}
+        ${demo ? `<p class="muted settings-demo-note">${esc(t('demo.readOnlyError'))}</p>` : vaultCard}
 
         <form id="settings-form" class="form-grid">
-          <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
+          <fieldset ${demo ? 'disabled' : ''} class="fieldset-contents">
           <label class="field full">${esc(t('settings.fieldPasteKey'))}
             <input type="password" name="gemini_api_key" placeholder="${esc(t('settings.pasteKeyPlaceholder'))}" autocomplete="off">
           </label>
@@ -142,11 +143,11 @@ export async function renderSettings(container, signal) {
         </form>
       </section>
 
-      <div style="display:flex;flex-direction:column;gap:1rem;">
+      <div class="settings-right-col">
         <section class="panel">
-          <h2 style="margin-top:0;">${esc(t('settings.prefsTitle'))}</h2>
-          <p class="muted" style="margin-top:0;font-size:0.84rem;">${esc(t('settings.prefsDesc'))}</p>
-          <div style="display:flex;flex-direction:column;gap:0.75rem;">
+          <h2 class="panel-heading-top">${esc(t('settings.prefsTitle'))}</h2>
+          <p class="muted settings-prefs-desc">${esc(t('settings.prefsDesc'))}</p>
+          <div class="settings-prefs-fields">
             <label class="field">${esc(t('locale.label'))}
               <select id="ui-locale-select">
                 <option value="en" ${currentLocale === 'en' ? 'selected' : ''}>${esc(t('locale.optionEn'))}</option>
@@ -164,16 +165,16 @@ export async function renderSettings(container, signal) {
         </section>
 
         <section class="panel">
-          <h2 style="margin-top:0;">${esc(t('settings.enrichSectionTitle'))}</h2>
+          <h2 class="panel-heading-top">${esc(t('settings.enrichSectionTitle'))}</h2>
           <p class="muted">
             ${t('settings.missingStatsHtml', { covers: st.missing_covers || 0, summaries: st.missing_summaries || 0 })}
           </p>
-          <div style="margin-bottom:1.25rem;">
+          <div class="settings-enrich-actions">
             <button type="button" class="btn btn-blue" id="btn-enrich-all" ${demo ? 'disabled' : ''}>${esc(t('settings.fetchMissingBtn'))}</button>
           </div>
 
-          <h3 style="margin-bottom:0.5rem;">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' || demo ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
-          <p class="muted" style="margin-top:0;font-size:0.8rem;">
+          <h3 class="settings-export-title">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' || demo ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
+          <p class="muted settings-backend-note">
             ${t('settings.storageBackendHtml', { backend: esc(backendLabel) })}
           </p>
           <div class="row-actions">

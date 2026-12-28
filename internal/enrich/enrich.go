@@ -10,9 +10,9 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	_ "image/gif"
+	"image/gif"
 	"image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"log"
 	"net"
@@ -165,10 +165,16 @@ func (s *Service) DroppedJobs() int64 {
 }
 
 // ReserveDailyBulk reserves up to requested slots within a 24-hour window capped at cap.
-// If cap <= 0, no daily cap is applied.
+// A cap == 0 fails closed (reserves 0); pass cap < 0 only to explicitly disable the cap.
 func (s *Service) ReserveDailyBulk(cap, requested int) int {
-	if s == nil || cap <= 0 || requested <= 0 {
+	if s == nil || requested <= 0 {
+		return 0
+	}
+	if cap < 0 {
 		return requested
+	}
+	if cap == 0 {
+		return 0
 	}
 	now := time.Now()
 	s.dailyMu.Lock()
@@ -342,6 +348,17 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 	pubYear := it.PublishedYear
 	pageCount := it.PageCount
 
+	// Track ONLY authoritative metadata & shared covers obtained from public APIs / Gemini fallback
+	// (never user-supplied summary/cover_source_url/publisher) so one tenant cannot poison catalog_cache.
+	var (
+		cacheEntryCoverPath string
+		cacheEntryCoverURL  string
+		cacheEntrySummary   string
+		cacheEntryPublisher string
+		cacheEntryPubYear   *int
+		cacheEntryPageCount *int
+	)
+
 	var existingCache *db.CatalogCacheEntry
 	if (coverPath == "" || summary == "") && isbn13 != "" {
 		if cached, cErr := s.Store.GetCatalogCache(ctx, isbn13, it.Language); cErr == nil && cached != nil {
@@ -388,8 +405,13 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			hadTransientErr = true
 		}
 		for _, m := range matches {
-			if summary == "" && m.Summary != "" {
-				summary = m.Summary
+			if m.Summary != "" {
+				if cacheEntrySummary == "" {
+					cacheEntrySummary = m.Summary
+				}
+				if summary == "" {
+					summary = m.Summary
+				}
 			}
 			if isbn10 == "" && m.ISBN10 != "" {
 				isbn10 = m.ISBN10
@@ -397,19 +419,38 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			if isbn13 == "" && m.ISBN13 != "" {
 				isbn13 = m.ISBN13
 			}
-			if publisher == "" && m.Publisher != "" {
-				publisher = m.Publisher
+			if m.Publisher != "" {
+				if cacheEntryPublisher == "" {
+					cacheEntryPublisher = m.Publisher
+				}
+				if publisher == "" {
+					publisher = m.Publisher
+				}
 			}
-			if pubYear == nil && m.PublishedYear != nil {
-				pubYear = m.PublishedYear
+			if m.PublishedYear != nil {
+				if cacheEntryPubYear == nil {
+					cacheEntryPubYear = m.PublishedYear
+				}
+				if pubYear == nil {
+					pubYear = m.PublishedYear
+				}
 			}
-			if pageCount == nil && m.PageCount != nil {
-				pageCount = m.PageCount
+			if m.PageCount != nil {
+				if cacheEntryPageCount == nil {
+					cacheEntryPageCount = m.PageCount
+				}
+				if pageCount == nil {
+					pageCount = m.PageCount
+				}
 			}
 			if coverPath == "" && m.CoverURL != "" {
 				if downloaded, dlErr := s.DownloadAndCacheCover(ctx, it.ID, m.CoverURL); dlErr == nil {
 					coverPath = downloaded
 					coverSource = m.CoverURL
+					if strings.HasPrefix(downloaded, "shared:") {
+						cacheEntryCoverPath = downloaded
+						cacheEntryCoverURL = m.CoverURL
+					}
 				}
 			}
 			if coverPath != "" && summary != "" {
@@ -426,6 +467,7 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 				target, sumModel := s.ResolveGeminiTarget(ctx)
 				if genSum, genErr := s.GeminiSummary.FetchSummaryForTarget(ctx, q, target, sumModel); genErr == nil && genSum != "" {
 					summary = genSum
+					cacheEntrySummary = genSum
 				} else if genErr != nil {
 					hadTransientErr = true
 				}
@@ -439,6 +481,7 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 				}
 				if genSum, genErr := s.GeminiSummary.FetchSummary(ctx, q, apiKey, sumModel); genErr == nil && genSum != "" {
 					summary = genSum
+					cacheEntrySummary = genSum
 				} else if genErr != nil {
 					hadTransientErr = true
 				}
@@ -456,15 +499,12 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			status = "failed"
 			errMsg = "no cover or summary found online"
 		}
-	} else if isbn13 != "" {
-		// Never store private per-item cover filenames in cross-tenant catalog_cache,
+	} else if isbn13 != "" && (cacheEntryCoverPath != "" || cacheEntrySummary != "" || cacheEntryPublisher != "" || cacheEntryPubYear != nil || cacheEntryPageCount != nil) {
+		// Never store user-supplied metadata or private per-item cover filenames in cross-tenant catalog_cache,
 		// and never overwrite an existing shared:... cover with a private or empty path.
-		cacheCoverPath := ""
-		cacheCoverSource := ""
-		if strings.HasPrefix(coverPath, "shared:") {
-			cacheCoverPath = coverPath
-			cacheCoverSource = coverSource
-		} else {
+		cacheCoverPath := cacheEntryCoverPath
+		cacheCoverSource := cacheEntryCoverURL
+		if cacheCoverPath == "" {
 			if existingCache == nil {
 				if cached, cErr := s.Store.GetCatalogCache(ctx, isbn13, it.Language); cErr == nil && cached != nil {
 					existingCache = cached
@@ -480,10 +520,10 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			Language:       it.Language,
 			CoverPath:      cacheCoverPath,
 			CoverSourceURL: cacheCoverSource,
-			Summary:        summary,
-			Publisher:      publisher,
-			PublishedYear:  pubYear,
-			PageCount:      pageCount,
+			Summary:        cacheEntrySummary,
+			Publisher:      cacheEntryPublisher,
+			PublishedYear:  cacheEntryPubYear,
+			PageCount:      cacheEntryPageCount,
 		})
 	}
 
@@ -558,7 +598,10 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 	if err := validateCoverSrcBounds(data); err != nil {
 		return "", err
 	}
-	data, ext, mimeType = compressCoverIfLarge(data, ext, mimeType)
+	data, ext, mimeType, err = compressAndSanitizeCover(data, ext, mimeType)
+	if err != nil {
+		return "", err
+	}
 
 	sum := sha256.Sum256(data)
 	hashName := hex.EncodeToString(sum[:]) + ext
@@ -580,15 +623,32 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 		return "", err
 	}
 	destPath := filepath.Join(s.CoversDir, filename)
-	tmpPath := destPath + ".tmp"
-
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(s.CoversDir, safeID+".*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return "", err
 	}
+	cleanup = false
 	return filename, nil
 }
 
@@ -604,47 +664,72 @@ func validateCoverSrcBounds(data []byte) error {
 }
 
 func compressCoverIfLarge(data []byte, ext, mimeType string) ([]byte, string, string) {
-	// Skip GIF to preserve animations.
-	if ext == ".gif" {
+	out, outExt, outMime, err := compressAndSanitizeCover(data, ext, mimeType)
+	if err != nil {
 		return data, ext, mimeType
 	}
+	return out, outExt, outMime
+}
+
+// compressAndSanitizeCover decodes and re-encodes every downloaded cover image to strip EXIF metadata,
+// trailing polyglot bytes, and corrupt frames while capping size to <= 480x720.
+func compressAndSanitizeCover(data []byte, ext, mimeType string) ([]byte, string, string, error) {
 	if err := validateCoverSrcBounds(data); err != nil {
-		return data, ext, mimeType
+		return nil, "", "", err
+	}
+	if ext == ".gif" {
+		g, err := gif.DecodeAll(bytes.NewReader(data))
+		if err != nil || len(g.Image) == 0 {
+			return nil, "", "", fmt.Errorf("invalid gif cover image: %v", err)
+		}
+		var out bytes.Buffer
+		if err := gif.EncodeAll(&out, g); err != nil {
+			return nil, "", "", fmt.Errorf("re-encode gif cover: %w", err)
+		}
+		return out.Bytes(), ".gif", "image/gif", nil
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return data, ext, mimeType
+		return nil, "", "", fmt.Errorf("invalid cover image payload: %w", err)
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	const maxW, maxH = 480, 720
-	if w <= maxW && h <= maxH {
-		return data, ext, mimeType
+	nw, nh := w, h
+	if w > maxW || h > maxH {
+		scale := float64(maxW) / float64(w)
+		if sh := float64(maxH) / float64(h); sh < scale {
+			scale = sh
+		}
+		nw = max(1, int(float64(w)*scale+0.5))
+		nh = max(1, int(float64(h)*scale+0.5))
 	}
-	scale := float64(maxW) / float64(w)
-	if sh := float64(maxH) / float64(h); sh < scale {
-		scale = sh
-	}
-	nw := max(1, int(float64(w)*scale+0.5))
-	nh := max(1, int(float64(h)*scale+0.5))
 
-	// Scale directly into target dimensions first, then composite onto opaque white
-	// so large PNG/WebP covers never allocate a full-resolution RGBA buffer.
-	scaled := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	xdraw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), img, b, xdraw.Src, nil)
+	var target image.Image
+	if nw != w || nh != h {
+		scaled := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		xdraw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), img, b, xdraw.Src, nil)
+		target = scaled
+	} else {
+		target = img
+	}
+
+	if ext == ".png" && nw == w && nh == h {
+		var pngOut bytes.Buffer
+		if err := png.Encode(&pngOut, target); err == nil {
+			return pngOut.Bytes(), ".png", "image/png", nil
+		}
+	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
 	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
-	draw.Draw(dst, dst.Bounds(), scaled, image.Point{}, draw.Over)
+	draw.Draw(dst, dst.Bounds(), target, target.Bounds().Min, draw.Over)
 
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 82}); err != nil {
-		return data, ext, mimeType
+		return nil, "", "", fmt.Errorf("encode cover jpeg: %w", err)
 	}
-	if out.Len() >= len(data) && ext == ".jpg" {
-		return data, ext, mimeType
-	}
-	return out.Bytes(), ".jpg", "image/jpeg"
+	return out.Bytes(), ".jpg", "image/jpeg", nil
 }
 
 func newSSRFSafeClient(timeout time.Duration) *http.Client {
@@ -659,6 +744,9 @@ func newSSRFSafeClient(timeout time.Duration) *http.Client {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
+			}
+			if !isAllowedCoverPort(port) {
+				return nil, fmt.Errorf("blocked cover port %q", port)
 			}
 			if isBlockedHostname(host) {
 				return nil, fmt.Errorf("blocked host %q", host)
@@ -695,6 +783,9 @@ func newSSRFSafeClient(timeout time.Duration) *http.Client {
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return errors.New("blocked redirect scheme")
 			}
+			if !isAllowedCoverPort(req.URL.Port()) {
+				return errors.New("blocked redirect port")
+			}
 			if req.URL.User != nil || isBlockedHostname(req.URL.Hostname()) {
 				return errors.New("blocked redirect target")
 			}
@@ -703,14 +794,23 @@ func newSSRFSafeClient(timeout time.Duration) *http.Client {
 	}
 }
 
+func isAllowedCoverPort(port string) bool {
+	return port == "" || port == "80" || port == "443"
+}
+
 var (
 	_, coverCGNATNet, _      = net.ParseCIDR("100.64.0.0/10")
 	_, coverThisNet, _       = net.ParseCIDR("0.0.0.0/8")
 	_, coverLinkLocal4, _    = net.ParseCIDR("169.254.0.0/16")
+	_, coverIETFProto4, _    = net.ParseCIDR("192.0.0.0/24")
+	_, coverTestNet1, _      = net.ParseCIDR("192.0.2.0/24")
+	_, coverTestNet2, _      = net.ParseCIDR("198.51.100.0/24")
+	_, coverTestNet3, _      = net.ParseCIDR("203.0.113.0/24")
 	_, coverBenchmark4Net, _ = net.ParseCIDR("198.18.0.0/15")
 	_, coverReserved4Net, _  = net.ParseCIDR("240.0.0.0/4")
 	_, coverULA6Net, _       = net.ParseCIDR("fc00::/7")
 	_, coverNAT64Net, _      = net.ParseCIDR("64:ff9b::/96")
+	_, coverNAT64LocalNet, _ = net.ParseCIDR("64:ff9b:1::/48")
 	_, coverIPv4Compat6, _   = net.ParseCIDR("::/96")
 	_, cover6to4Net, _       = net.ParseCIDR("2002::/16")
 	_, coverTeredoNet, _     = net.ParseCIDR("2001::/32")
@@ -720,7 +820,7 @@ var (
 )
 
 func isBlockedHostname(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
 		strings.HasSuffix(h, ".localdomain") || strings.HasSuffix(h, ".corp") ||
@@ -749,10 +849,15 @@ func isBlockedIP(ip net.IP) bool {
 	return coverLinkLocal4.Contains(ip) ||
 		coverCGNATNet.Contains(ip) ||
 		coverThisNet.Contains(ip) ||
+		coverIETFProto4.Contains(ip) ||
+		coverTestNet1.Contains(ip) ||
+		coverTestNet2.Contains(ip) ||
+		coverTestNet3.Contains(ip) ||
 		coverBenchmark4Net.Contains(ip) ||
 		coverReserved4Net.Contains(ip) ||
 		coverULA6Net.Contains(ip) ||
 		coverNAT64Net.Contains(ip) ||
+		coverNAT64LocalNet.Contains(ip) ||
 		coverIPv4Compat6.Contains(ip) ||
 		cover6to4Net.Contains(ip) ||
 		coverTeredoNet.Contains(ip) ||

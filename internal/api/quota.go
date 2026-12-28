@@ -3,10 +3,13 @@ package api
 import (
 	"context"
 	"errors"
+	"hash/fnv"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -144,17 +147,9 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 }
 
 func (s *Server) userQuotaLock(uid string) *sync.Mutex {
-	s.userQuotaMu.Lock()
-	defer s.userQuotaMu.Unlock()
-	if s.userQuotaLocks == nil {
-		s.userQuotaLocks = make(map[string]*sync.Mutex)
-	}
-	mu := s.userQuotaLocks[uid]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		s.userQuotaLocks[uid] = mu
-	}
-	return mu
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(uid))
+	return &s.userQuotaStripes[h.Sum32()%uint32(len(s.userQuotaStripes))]
 }
 
 func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kind string) (apiKey string, keySource string, commit func(), release func(), block *quotaBlockError) {
@@ -246,7 +241,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		capMsg = "Shared single-cover scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
 	}
 
-	// Per-UID lock serializes store read+write without blocking unrelated users across Firestore RPCs.
+	// Per-UID striped lock serializes store read+write without blocking unrelated users across Firestore RPCs.
 	uidMu := s.userQuotaLock(uid)
 	uidMu.Lock()
 	used := s.getIntSetting(ctx, settingKey)
@@ -260,7 +255,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		s.inFlightDaily = make(map[string]int)
 	}
 	inFlight := s.inFlightStarter[slotKey]
-	if limit > 0 && used+inFlight >= limit {
+	if limit <= 0 || used+inFlight >= limit {
 		s.quotaMu.Unlock()
 		uidMu.Unlock()
 		return "", "", noop, noop, &quotaBlockError{
@@ -289,10 +284,30 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	releaseSlot := func(persist bool) {
 		finalizeOnce.Do(func() {
 			if persist {
-				uidMu.Lock()
-				cur := s.getIntSetting(ctx, settingKey)
-				_ = s.Store.SetSetting(ctx, settingKey, strconv.Itoa(cur+1))
-				uidMu.Unlock()
+				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok {
+					if _, allowed, qErr := atomicStore.IncrementQuotaIfUnderLimit(persistCtx, settingKey, limit); qErr != nil {
+						log.Printf("quota increment error (uid=%s key=%s): %v", uid, settingKey, qErr)
+					} else if !allowed {
+						log.Printf("quota atomic cap reached on commit (uid=%s key=%s limit=%d)", uid, settingKey, limit)
+					}
+					if dailyLimiter != nil && dailyLimiter.limit > 0 {
+						day := time.Now().UTC().Format("2006-01-02")
+						if allowed, dErr := atomicStore.ReserveGlobalDailyCap(persistCtx, dailyKey, day, dailyLimiter.limit); dErr != nil {
+							log.Printf("daily cap reserve error (key=%s): %v", dailyKey, dErr)
+						} else if !allowed {
+							log.Printf("daily cap reached on commit (key=%s limit=%d)", dailyKey, dailyLimiter.limit)
+						}
+					}
+				} else {
+					uidMu.Lock()
+					cur := s.getIntSetting(persistCtx, settingKey)
+					if err := s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur+1)); err != nil {
+						log.Printf("quota persist error (uid=%s key=%s): %v", uid, settingKey, err)
+					}
+					uidMu.Unlock()
+				}
+				cancel()
 			}
 			s.quotaMu.Lock()
 			if persist && dailyLimiter != nil {

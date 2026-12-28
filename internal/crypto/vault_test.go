@@ -148,6 +148,26 @@ func TestFormatFingerprintAndRedact(t *testing.T) {
 	if strings.Contains(oauthRedacted, "ya29.") || !strings.Contains(oauthRedacted, "[REDACTED_TOKEN]") {
 		t.Fatalf("expected OAuth/Bearer token redaction, got %q", oauthRedacted)
 	}
+
+	jwtRedacted := RedactSecrets("id_token=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1aWQifQ.sig1234567890")
+	if strings.Contains(jwtRedacted, "eyJhbGci") || !strings.Contains(jwtRedacted, "[REDACTED_JWT]") {
+		t.Fatalf("expected JWT redaction, got %q", jwtRedacted)
+	}
+
+	refreshRedacted := RedactSecrets("refresh=1//04abcdefGHIJK1234567890")
+	if strings.Contains(refreshRedacted, "1//") || !strings.Contains(refreshRedacted, "[REDACTED_TOKEN]") {
+		t.Fatalf("expected refresh token redaction, got %q", refreshRedacted)
+	}
+
+	cookieRedacted := RedactSecrets("Cookie: shelfbox_session=abc123.def456; other=ok")
+	if strings.Contains(cookieRedacted, "abc123.def456") || !strings.Contains(cookieRedacted, "shelfbox_session=[REDACTED_SESSION]") {
+		t.Fatalf("expected session cookie redaction, got %q", cookieRedacted)
+	}
+
+	pemRedacted := RedactSecrets("key:\n-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG\n-----END " + "PRIVATE KEY-----")
+	if strings.Contains(pemRedacted, "MIIEvQIBADANBgkqhkiG") || !strings.Contains(pemRedacted, "[REDACTED_PRIVATE_KEY]") {
+		t.Fatalf("expected PEM key redaction, got %q", pemRedacted)
+	}
 }
 
 func TestKeyVaultV3LengthPrefixedAADCollisionResistance(t *testing.T) {

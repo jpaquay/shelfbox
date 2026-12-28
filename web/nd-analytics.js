@@ -34,7 +34,7 @@
       ga4StreamId: '4459211697',
       ga4StreamLabel: 'netdev-ga4',
       cookieDomain: 'netdev.be',
-      stripQuery: false,
+      stripQuery: true,
       allowConsentBanner: true
     },
     paquay: {
@@ -42,7 +42,7 @@
       ga4StreamId: '16572950273',
       ga4StreamLabel: 'paquay-org',
       cookieDomain: 'paquay.org',
-      stripQuery: false,
+      stripQuery: true,
       allowConsentBanner: true
     }
   };
@@ -443,35 +443,60 @@
     bar.setAttribute('role', 'region');
     bar.setAttribute('aria-label', 'Cookie consent');
     bar.setAttribute('data-nd-banner', '1');
-    bar.style.cssText =
-      'position:fixed;bottom:16px;right:16px;left:16px;max-width:520px;margin:0 auto;z-index:2147483647;' +
-      'background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:14px 16px;' +
-      'box-shadow:0 12px 32px rgba(0,0,0,0.45);font:13px/1.45 system-ui,-apple-system,sans-serif;' +
-      'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;';
+    bar.style.position = 'fixed';
+    bar.style.bottom = '16px';
+    bar.style.right = '16px';
+    bar.style.left = '16px';
+    bar.style.maxWidth = '520px';
+    bar.style.margin = '0 auto';
+    bar.style.zIndex = '2147483647';
+    bar.style.background = '#0f172a';
+    bar.style.color = '#f8fafc';
+    bar.style.border = '1px solid #334155';
+    bar.style.borderRadius = '12px';
+    bar.style.padding = '14px 16px';
+    bar.style.boxShadow = '0 12px 32px rgba(0,0,0,0.45)';
+    bar.style.font = '13px/1.45 system-ui,-apple-system,sans-serif';
+    bar.style.display = 'flex';
+    bar.style.flexWrap = 'wrap';
+    bar.style.alignItems = 'center';
+    bar.style.justifyContent = 'space-between';
+    bar.style.gap = '12px';
 
     var msg = document.createElement('span');
-    msg.style.cssText = 'flex:1 1 260px;color:#e2e8f0;';
+    msg.style.flex = '1 1 260px';
+    msg.style.color = '#e2e8f0';
     msg.textContent =
       'Analytics cookies help measure what resonates across *.' +
       hostInfo.cookieDomain +
       ' (zero ads, zero cross-site tracking).';
 
     var actions = document.createElement('div');
-    actions.style.cssText = 'display:flex;gap:8px;flex-shrink:0;';
+    actions.style.display = 'flex';
+    actions.style.gap = '8px';
+    actions.style.flexShrink = '0';
 
-    var btnBase =
-      'cursor:pointer;border-radius:8px;padding:7px 14px;font:600 12px/1 system-ui,-apple-system,sans-serif;border:1px solid #475569;';
+    function styleConsentBtn(btn) {
+      btn.style.cursor = 'pointer';
+      btn.style.borderRadius = '8px';
+      btn.style.padding = '10px 14px';
+      btn.style.minHeight = '40px';
+      btn.style.font = '600 12px/1 system-ui,-apple-system,sans-serif';
+      btn.style.border = '1px solid #475569';
+      btn.style.background = '#1e293b';
+      btn.style.color = '#f8fafc';
+    }
 
     var declineBtn = document.createElement('button');
     declineBtn.type = 'button';
     declineBtn.setAttribute('data-nd-action', 'decline');
-    declineBtn.style.cssText = btnBase + 'background:#1e293b;color:#f8fafc;';
+    styleConsentBtn(declineBtn);
     declineBtn.textContent = 'Decline';
 
     var acceptBtn = document.createElement('button');
     acceptBtn.type = 'button';
     acceptBtn.setAttribute('data-nd-action', 'accept');
-    acceptBtn.style.cssText = btnBase + 'background:#1e293b;color:#f8fafc;';
+    styleConsentBtn(acceptBtn);
     acceptBtn.textContent = 'Accept';
 
     declineBtn.addEventListener('click', function () {

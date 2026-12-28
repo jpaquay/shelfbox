@@ -58,3 +58,23 @@ type Store interface {
 	GetCatalogCache(ctx context.Context, isbn13, lang string) (*CatalogCacheEntry, error)
 	PutCatalogCache(ctx context.Context, entry CatalogCacheEntry) error
 }
+
+// AtomicQuotaStore is an optional extension of Store providing multi-instance atomic
+// quota and global daily cap reservations backed by database transactions.
+type AtomicQuotaStore interface {
+	IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (newVal int, allowed bool, err error)
+	ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (allowed bool, err error)
+}
+
+// ScanCandidateConfirm describes one candidate confirmation in a batch confirm operation.
+type ScanCandidateConfirm struct {
+	CandidateID string
+	ItemID      string
+	Edited      ItemInput
+}
+
+// BatchScanStore is an optional extension of Store for batch scan candidate confirmation
+// without per-item session status recalculation.
+type BatchScanStore interface {
+	ConfirmScanCandidatesBatch(ctx context.Context, sessionID string, confirms []ScanCandidateConfirm) error
+}

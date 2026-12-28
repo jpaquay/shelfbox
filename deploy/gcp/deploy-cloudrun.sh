@@ -66,7 +66,7 @@ VISION_BOOKS_PER_TILE="${VISION_BOOKS_PER_TILE:-20}"
 VISION_MAX_TILES="${VISION_MAX_TILES:-14}"
 VISION_TRIAGE_TIMEOUT_SEC="${VISION_TRIAGE_TIMEOUT_SEC:-12}"
 VISION_SINGLE_TRIAGE_TIMEOUT_SEC="${VISION_SINGLE_TRIAGE_TIMEOUT_SEC:-8}"
-HTTP_WRITE_TIMEOUT_SEC="${HTTP_WRITE_TIMEOUT_SEC:-240}"
+HTTP_WRITE_TIMEOUT_SEC="${HTTP_WRITE_TIMEOUT_SEC:-60}"
 
 TAG="${TAG:-$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M)}"
 
@@ -138,7 +138,7 @@ Environment variables:
   VISION_MAX_TILES                 Hard cap on horizontal tiles per shelf scan (default: 14)
   VISION_TRIAGE_TIMEOUT_SEC        Pass 0 bookshelf triage timeout in seconds (default: 12)
   VISION_SINGLE_TRIAGE_TIMEOUT_SEC Pass 0 single-cover triage timeout in seconds (default: 8)
-  HTTP_WRITE_TIMEOUT_SEC           HTTP server WriteTimeout in seconds (default: 240)
+  HTTP_WRITE_TIMEOUT_SEC           HTTP server WriteTimeout in seconds (default: 60)
   MOUNT_GEMINI_API_KEY_SECRET      auto (skips AI Studio secret in vertex mode), true, or false
   TAG                              Image tag (default: git short SHA)
 EOF
@@ -307,10 +307,10 @@ DEPLOY_ARGS=(
   --allow-unauthenticated
   --min-instances=0
   --max-instances=2
-  --concurrency=80
-  --timeout=3600
+  --concurrency=20
+  --timeout=900
   --cpu=1
-  --memory=512Mi
+  --memory=1Gi
   --cpu-boost
   --session-affinity
   --set-env-vars="^|^${ENV_VARS}"

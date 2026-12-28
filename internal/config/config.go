@@ -57,15 +57,15 @@ const (
 	DefaultScanStreamKeepaliveSec  = 10
 
 	// Vision pipeline concurrency, tiling, and timeout defaults.
-	DefaultVisionTileTimeoutSec          = 75
-	DefaultVisionTileMaxRetries          = 2
-	DefaultVisionTileRetryBaseMs         = 500
-	DefaultVisionTileWorkers             = 4
-	DefaultVisionBooksPerTile            = 20
-	DefaultVisionMaxTiles                = 14
-	DefaultVisionTriageTimeoutSec        = 12
-	DefaultVisionSingleTriageTimeoutSec  = 8
-	DefaultHTTPWriteTimeoutSec           = 240
+	DefaultVisionTileTimeoutSec         = 75
+	DefaultVisionTileMaxRetries         = 2
+	DefaultVisionTileRetryBaseMs        = 500
+	DefaultVisionTileWorkers            = 4
+	DefaultVisionBooksPerTile           = 20
+	DefaultVisionMaxTiles               = 14
+	DefaultVisionTriageTimeoutSec       = 12
+	DefaultVisionSingleTriageTimeoutSec = 8
+	DefaultHTTPWriteTimeoutSec          = 60
 
 	// Cost-guardrail defaults.
 	DefaultEnableGeminiSearchGrounding  = false

@@ -1,7 +1,7 @@
 /* ShelfBox Read-Only Offline Service Worker */
-const SHELL_CACHE = 'shelfbox-shell-v6';
+const SHELL_CACHE = 'shelfbox-shell-v7';
 const DATA_CACHE_PREFIX = 'shelfbox-data-';
-const DATA_CACHE = `${DATA_CACHE_PREFIX}v2`;
+const DATA_CACHE = `${DATA_CACHE_PREFIX}v3`;
 const SHELL_FETCH_TIMEOUT_MS = 2800;
 
 let dataCacheGeneration = 0;
@@ -13,12 +13,14 @@ const SHELL_ASSETS = [
   './favicon.svg',
   './manifest.webmanifest',
   './init.js',
+  './nd-analytics.js',
   './app.js',
   './auth.js',
   './demo_data.js',
   './byok_wizard.js',
   './i18n.js',
   './voice.js',
+  './voice-worklet.js',
   './locales/en.js',
   './locales/fr.js',
   './views/collection.js',
@@ -64,16 +66,23 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function clearAllDataCaches() {
+  dataCacheGeneration += 1;
+  return caches.keys().then((keys) => Promise.all(
+    keys
+      .filter((k) => k.startsWith(DATA_CACHE_PREFIX))
+      .map((k) => caches.delete(k)),
+  ));
+}
+
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'CLEAR_USER_CACHE') {
-    dataCacheGeneration += 1;
-    event.waitUntil(
-      caches.keys().then((keys) => Promise.all(
-        keys
-          .filter((k) => k.startsWith(DATA_CACHE_PREFIX))
-          .map((k) => caches.delete(k)),
-      )),
-    );
+    const p = clearAllDataCaches().then(() => {
+      if (event.ports && event.ports[0]) {
+        event.ports[0].postMessage({ ok: true });
+      }
+    });
+    event.waitUntil(p);
   }
 });
 
@@ -104,6 +113,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((res) => {
+          if (res.status === 401 || res.status === 403) {
+            clearAllDataCaches().catch(() => {});
+            return res;
+          }
           if (res.ok && reqGen === dataCacheGeneration) {
             const copy = res.clone();
             caches.open(DATA_CACHE)
@@ -117,8 +130,10 @@ self.addEventListener('fetch', (event) => {
           return res;
         })
         .catch(async () => {
-          const cached = await caches.match(request);
-          if (cached) return cached;
+          if (reqGen === dataCacheGeneration) {
+            const cached = await caches.match(request);
+            if (cached) return cached;
+          }
           return new Response(
             JSON.stringify({ error: 'Offline: read-only cached data unavailable for this request.' }),
             { status: 503, headers: { 'Content-Type': 'application/json; charset=utf-8' } },

@@ -380,6 +380,67 @@ func (s *SQLiteStore) ConfirmScanCandidate(ctx context.Context, sessionID, candi
 	return s.refreshScanSessionStatus(ctx, sessionID)
 }
 
+// ConfirmScanCandidatesBatch marks multiple scan candidates as confirmed in one transaction
+// and refreshes the session status once at the end.
+func (s *SQLiteStore) ConfirmScanCandidatesBatch(ctx context.Context, sessionID string, confirms []ScanCandidateConfirm) error {
+	if len(confirms) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE scan_candidates SET
+			status = 'confirmed',
+			confirmed_item_id = ?,
+			title = ?,
+			subtitle = ?,
+			series_name = ?,
+			volume_number = ?,
+			authors = ?,
+			illustrators = ?,
+			publisher = ?,
+			item_type = ?,
+			language = ?,
+			isbn = ?,
+			updated_at = ?
+		WHERE session_id = ? AND id = ?
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := nowRFC3339()
+	for _, cf := range confirms {
+		if _, err := stmt.ExecContext(ctx,
+			cf.ItemID,
+			strings.TrimSpace(cf.Edited.Title),
+			strings.TrimSpace(cf.Edited.Subtitle),
+			strings.TrimSpace(cf.Edited.SeriesName),
+			strings.TrimSpace(cf.Edited.VolumeNumber),
+			strings.TrimSpace(cf.Edited.Authors),
+			strings.TrimSpace(cf.Edited.Illustrators),
+			strings.TrimSpace(cf.Edited.Publisher),
+			normalizeItemType(cf.Edited.ItemType),
+			strings.ToLower(strings.TrimSpace(cf.Edited.Language)),
+			pickCandidateISBN(cf.Edited),
+			now,
+			sessionID,
+			cf.CandidateID,
+		); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.refreshScanSessionStatus(ctx, sessionID)
+}
+
 // SetScanCandidateStatus updates a candidate's status to skipped or pending.
 func (s *SQLiteStore) SetScanCandidateStatus(ctx context.Context, sessionID, candidateID, status string) error {
 	if status != "skipped" && status != "pending" {

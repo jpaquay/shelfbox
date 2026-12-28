@@ -82,7 +82,7 @@ func TestFirebaseVerifierAndSessionMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected valid JWT to verify, got: %v", err)
 	}
-	if u.UID != "uid-abc" || u.Email != "reader@example.com" {
+	if u.UID != "uid-abc" || u.Email != "reader@example.com" || u.IssuedAt <= 0 {
 		t.Fatalf("unexpected user: %+v", u)
 	}
 

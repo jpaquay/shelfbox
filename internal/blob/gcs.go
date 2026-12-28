@@ -50,6 +50,9 @@ func (g *GCSStore) objectKey(ctx context.Context, kind, filename string) (string
 	if uid == "" || uid == db.DefaultUserID {
 		return k + "/" + base, nil
 	}
+	if len(uid) > 128 || uid == "." || uid == ".." || strings.Contains(uid, "..") || strings.ContainsAny(uid, "/\\ \t\r\n") {
+		return "", errors.New("invalid tenant user id")
+	}
 	// Put scans under scans/<uid>/<file> so GCS lifecycle prefix "scans/" deletes raw scan photos cleanly after 30 days without affecting covers.
 	if k == KindScans {
 		return "scans/" + uid + "/" + base, nil

@@ -23,6 +23,7 @@ func TestEmbeddedWebAssetsComplete(t *testing.T) {
 		"auth.js",
 		"byok_wizard.js",
 		"voice.js",
+		"voice-worklet.js",
 		"i18n.js",
 		"locales/en.js",
 		"locales/fr.js",
@@ -335,5 +336,57 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 	html := readAsset("index.html")
 	if !strings.Contains(html, "14 sample items: 13 owned + 1 wishlist") {
 		t.Errorf("index.html privacy fallback must state 14 sample items: 13 owned + 1 wishlist")
+	}
+	if strings.Contains(html, `<h1 class="brand-title">`) {
+		t.Errorf("index.html header brand-title must not be <h1>")
+	}
+	if !strings.Contains(html, `id="voice-text-input"`) || !strings.Contains(html, `data-i18n-aria-label="voice.inputAria"`) {
+		t.Errorf("index.html #voice-text-input must declare an accessible label")
+	}
+
+	// Verify Phase 2 CSP & security hardening invariants across all embedded web assets.
+	if err := fs.WalkDir(Assets, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		if strings.HasSuffix(p, ".go") {
+			return nil
+		}
+		b, rErr := fs.ReadFile(Assets, p)
+		if rErr != nil {
+			return rErr
+		}
+		content := string(b)
+		if strings.Contains(content, "style=") {
+			t.Errorf("%s must not contain inline style= attributes (required for style-src-attr 'none')", p)
+		}
+		if strings.Contains(content, "cssText") {
+			t.Errorf("%s must not assign style.cssText (required for style-src-attr 'none')", p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk web.Assets for CSP invariants: %v", err)
+	}
+
+	if !strings.Contains(appJS, "__shelfboxBooted") || !strings.Contains(appJS, "SAFE_HASH_ROUTE_RE") {
+		t.Errorf("app.js must guard against duplicate boot and validate voice navigation hashes")
+	}
+	if !strings.Contains(appJS, "isDemoMode() && /^data:image") {
+		t.Errorf("app.js must restrict data:image/svg+xml URLs strictly to demo mode")
+	}
+	i18nJS := readAsset("i18n.js")
+	if !strings.Contains(i18nJS, "localeBound") {
+		t.Errorf("i18n.js must guard #btn-locale-toggle against duplicate listener registration")
+	}
+	swJS := readAsset("sw.js")
+	if !strings.Contains(swJS, "'shelfbox-shell-v7'") || !strings.Contains(swJS, "'./voice-worklet.js'") {
+		t.Errorf("sw.js must bump SHELL_CACHE to v7 and precache ./voice-worklet.js")
+	}
+	if strings.Contains(voiceJS, "new Blob([workletCode]") {
+		t.Errorf("voice.js must load ./voice-worklet.js instead of inline Blob URL")
+	}
+	ndJS := readAsset("nd-analytics.js")
+	if !strings.Contains(ndJS, "stripQuery: true") {
+		t.Errorf("nd-analytics.js must set stripQuery: true")
 	}
 }

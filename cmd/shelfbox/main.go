@@ -13,6 +13,7 @@ import (
 
 	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/api"
+	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -22,12 +23,25 @@ import (
 	"github.com/jpaquay/shelfbox/web"
 )
 
+func validateStartupConfig(cfg config.Config) error {
+	if cfg.AuthMode == "firebase" && cfg.StorageBackend != "firestore" {
+		return errors.New("AUTH_MODE=firebase requires STORAGE_BACKEND=firestore (SQLite is single-tenant)")
+	}
+	if err := auth.ValidateSessionSecret(cfg.AuthMode, cfg.SessionSecret); err != nil {
+		return err
+	}
+	vaultRequired := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
+	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
+		return vErr
+	}
+	return nil
+}
+
 func main() {
 	cfg := config.Load()
 
-	vaultRequired := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
-	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
-		log.Fatalf("key vault config error: %v", vErr)
+	if err := validateStartupConfig(cfg); err != nil {
+		log.Fatalf("startup config error: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -44,10 +58,10 @@ func main() {
 		}
 		log.Printf("Using Firestore backend (project=%s database=%s)", cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
 	} else {
-		if err := os.MkdirAll(cfg.CoversDir, 0o755); err != nil {
+		if err := os.MkdirAll(cfg.CoversDir, 0o750); err != nil {
 			log.Fatalf("create covers dir: %v", err)
 		}
-		if err := os.MkdirAll(cfg.ScansDir, 0o755); err != nil {
+		if err := os.MkdirAll(cfg.ScansDir, 0o750); err != nil {
 			log.Fatalf("create scans dir: %v", err)
 		}
 		store, err = db.Open(ctx, cfg.DBPath)
@@ -126,6 +140,7 @@ func main() {
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      time.Duration(cfg.EffectiveHTTPWriteTimeoutSec()) * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go func() {

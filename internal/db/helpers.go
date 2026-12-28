@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // CoverURLForItem builds the item cover API URL, appending a short content-hash version
@@ -60,6 +61,85 @@ func foldLatin(s string) string {
 		}
 	}
 	return b.String()
+}
+
+const (
+	maxSearchQueryBytes  = 200
+	maxSearchQueryTokens = 12
+
+	maxItemTitleRunes   = 500
+	maxItemMetaRunes    = 500
+	maxItemSummaryRunes = 4096
+	maxItemNotesRunes   = 16384
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
+
+func boundedSearchTerms(q string) []string {
+	q = strings.TrimSpace(q)
+	if len(q) > maxSearchQueryBytes {
+		b := q[:maxSearchQueryBytes]
+		for len(b) > 0 && !utf8.ValidString(b) {
+			b = b[:len(b)-1]
+		}
+		q = b
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(q))
+	for _, r := range q {
+		if r == '"' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			cleaned.WriteByte(' ')
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	rawFields := strings.Fields(cleaned.String())
+	if len(rawFields) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, min(len(rawFields), maxSearchQueryTokens))
+	var out []string
+	for _, f := range rawFields {
+		f = strings.TrimSpace(f)
+		if f == "" || !hasAlnum(f) {
+			continue
+		}
+		if len(rawFields) > 4 && utf8.RuneCountInString(f) < 2 {
+			continue
+		}
+		low := strings.ToLower(f)
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		out = append(out, f)
+		if len(out) >= maxSearchQueryTokens {
+			break
+		}
+	}
+	return out
+}
+
+func sanitizeFTSQuery(q string) string {
+	fields := boundedSearchTerms(q)
+	if len(fields) == 0 {
+		return ""
+	}
+	terms := make([]string, 0, len(fields))
+	for _, f := range fields {
+		terms = append(terms, `"`+f+`"*`)
+	}
+	return strings.Join(terms, " AND ")
 }
 
 func hasAlnum(s string) bool {
@@ -238,7 +318,7 @@ func computeSeriesMetrics(sr *Series, items []Item, includeItems bool) {
 }
 
 func matchesSearchTokens(it Item, query string) bool {
-	fields := strings.Fields(strings.TrimSpace(query))
+	fields := boundedSearchTerms(query)
 	if len(fields) == 0 {
 		return true
 	}
@@ -255,7 +335,6 @@ func matchesSearchTokens(it Item, query string) bool {
 		it.Notes,
 	}, " "))
 	for _, tok := range fields {
-		tok = strings.ReplaceAll(tok, `"`, "")
 		tok = foldLatin(strings.TrimSpace(tok))
 		if tok == "" || !hasAlnum(tok) {
 			continue

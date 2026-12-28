@@ -2,10 +2,15 @@ import { api, clearOfflineUserCache, esc, resetUserState, safeHttpUrl, toast, se
 import { setLocale, t } from './i18n.js';
 
 const STORAGE_LAST_UID = 'shelfbox-last-uid';
+const STORAGE_LAST_AUTH_AT = 'shelfbox-last-auth-at';
+const STORAGE_LAST_EMAIL = 'shelfbox-last-email';
+const STORAGE_AUTH_REDIRECT = 'shelfbox-auth-redirect';
+const OFFLINE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 let authState = {
   auth_mode: 'none',
   authenticated: true,
+  offline: false,
   user: null,
 };
 
@@ -22,20 +27,96 @@ async function loadFirebaseAuthSDK() {
   return firebaseModulesPromise;
 }
 
+function recordSignedInMetadata(user) {
+  try {
+    const uid = user?.uid || user?.email || '';
+    if (uid) {
+      localStorage.setItem(STORAGE_LAST_UID, uid);
+      localStorage.setItem(STORAGE_LAST_AUTH_AT, String(Date.now()));
+    }
+    if (user?.email) {
+      localStorage.setItem(STORAGE_LAST_EMAIL, user.email);
+    } else {
+      localStorage.removeItem(STORAGE_LAST_EMAIL);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearSignedInMetadata() {
+  try {
+    localStorage.removeItem(STORAGE_LAST_UID);
+    localStorage.removeItem(STORAGE_LAST_AUTH_AT);
+    localStorage.removeItem(STORAGE_LAST_EMAIL);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function initAuth() {
-  const [me, cfg] = await Promise.all([
-    api('/api/auth/me'),
-    api('/api/auth/config').catch(() => ({ auth_mode: 'none' })),
-  ]);
+  let me = null;
+  let cfg = { auth_mode: 'none' };
+  try {
+    [me, cfg] = await Promise.all([
+      api('/api/auth/me'),
+      api('/api/auth/config').catch(() => ({ auth_mode: 'none' })),
+    ]);
+  } catch (err) {
+    // Offline cold-start or transient network outage: avoid crashing DOMContentLoaded.
+    let prevUid = '';
+    let prevAt = 0;
+    let prevEmail = '';
+    try {
+      prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
+      prevAt = Number(localStorage.getItem(STORAGE_LAST_AUTH_AT) || 0);
+      prevEmail = localStorage.getItem(STORAGE_LAST_EMAIL) || '';
+    } catch {
+      // ignore storage errors
+    }
+    const isOffline = (typeof navigator !== 'undefined' && navigator.onLine === false) || (!err?.status);
+    const cacheValid = Boolean(prevUid) && prevAt > 0 && (Date.now() - prevAt) < OFFLINE_CACHE_MAX_AGE_MS;
+    if (isOffline && cacheValid) {
+      authState = {
+        auth_mode: 'firebase',
+        authenticated: true,
+        offline: true,
+        user: { uid: prevUid, email: prevEmail },
+      };
+      renderUserChrome();
+      return authState;
+    }
+    await clearOfflineUserCache();
+    clearSignedInMetadata();
+    resetUserState();
+    authState = {
+      auth_mode: 'firebase',
+      authenticated: false,
+      offline: isOffline,
+      user: null,
+    };
+    renderUserChrome();
+    return authState;
+  }
+
   authState = {
     auth_mode: me.auth_mode || cfg.auth_mode || 'none',
     authenticated: Boolean(me.authenticated),
+    offline: false,
     user: me.user || null,
   };
   firebaseConfig = cfg.firebase || null;
 
-  // Complete Google Sign-In redirect flow if popup fell back to redirect.
-  if (authState.auth_mode === 'firebase' && !authState.authenticated && firebaseConfig?.apiKey) {
+  // Complete Google Sign-In redirect flow ONLY when a redirect was explicitly initiated.
+  let hasPendingRedirect = false;
+  try {
+    hasPendingRedirect = sessionStorage.getItem(STORAGE_AUTH_REDIRECT) === '1';
+    if (hasPendingRedirect) sessionStorage.removeItem(STORAGE_AUTH_REDIRECT);
+  } catch {
+    hasPendingRedirect = false;
+  }
+
+  if (authState.auth_mode === 'firebase' && !authState.authenticated && firebaseConfig?.apiKey && hasPendingRedirect) {
     try {
       const [{ initializeApp, getApps }, { getAuth, getRedirectResult }] = await loadFirebaseAuthSDK();
       const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
@@ -62,18 +143,18 @@ export async function initAuth() {
     try {
       const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
       if (!authState.authenticated) {
-        clearOfflineUserCache();
+        await clearOfflineUserCache();
         resetUserState();
-        localStorage.removeItem(STORAGE_LAST_UID);
+        clearSignedInMetadata();
       } else if (uid && prevUid && prevUid !== uid) {
-        clearOfflineUserCache();
+        await clearOfflineUserCache();
         resetUserState();
-        localStorage.setItem(STORAGE_LAST_UID, uid);
+        recordSignedInMetadata(authState.user);
       } else if (uid) {
-        localStorage.setItem(STORAGE_LAST_UID, uid);
+        recordSignedInMetadata(authState.user);
       }
     } catch {
-      if (!authState.authenticated) clearOfflineUserCache();
+      if (!authState.authenticated) await clearOfflineUserCache();
     }
   }
 
@@ -117,10 +198,10 @@ export async function signInWithGoogle() {
       const uid = authState.user?.uid || authState.user?.email || '';
       const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
       if (prevUid && uid && prevUid !== uid) {
-        clearOfflineUserCache();
+        await clearOfflineUserCache();
         resetUserState();
       }
-      if (uid) localStorage.setItem(STORAGE_LAST_UID, uid);
+      if (uid) recordSignedInMetadata(authState.user);
     } catch {
       // ignore storage errors
     }
@@ -128,6 +209,7 @@ export async function signInWithGoogle() {
     return authState;
   } catch (err) {
     if (err && (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment')) {
+      try { sessionStorage.setItem(STORAGE_AUTH_REDIRECT, '1'); } catch {}
       await signInWithRedirect(auth, provider);
       return authState;
     }
@@ -152,23 +234,20 @@ export async function signOutUser() {
     }
   }
   authState.authenticated = authState.auth_mode !== 'firebase';
+  authState.offline = false;
   authState.user = null;
-  try {
-    localStorage.removeItem(STORAGE_LAST_UID);
-  } catch {
-    // ignore storage errors
-  }
+  clearSignedInMetadata();
   resetUserState();
-  clearOfflineUserCache();
+  await clearOfflineUserCache();
   renderUserChrome();
 }
 
 export function renderAuthGate(container, onSignedIn) {
   container.innerHTML = `
     <section class="panel auth-gate">
-      <img src="./favicon.svg" alt="ShelfBox" width="52" height="52" style="border-radius:14px;margin-bottom:0.75rem;">
-      <h1 style="margin:0 0 0.4rem;">${esc(t('auth.welcomeTitle'))}</h1>
-      <p class="muted" style="margin:0;">
+      <img src="./favicon.svg" alt="ShelfBox" width="52" height="52" class="auth-gate-logo">
+      <h1 class="auth-gate-title">${esc(t('auth.welcomeTitle'))}</h1>
+      <p class="muted auth-gate-sub">
         ${esc(t('auth.welcomeSubtitle'))}
       </p>
       <div class="auth-gate-features">
@@ -185,13 +264,13 @@ export function renderAuthGate(container, onSignedIn) {
           <span>${esc(t('auth.featureVoice'))}</span>
         </div>
       </div>
-      <button type="button" class="btn btn-primary" id="btn-google-signin" style="width:100%;padding:0.7rem 1.2rem;font-size:0.95rem;">
+      <button type="button" class="btn btn-primary auth-gate-primary-btn" id="btn-google-signin">
         ${esc(t('auth.signInGoogle'))}
       </button>
-      <button type="button" class="btn" id="btn-browse-sample-shelf" style="width:100%;margin-top:0.6rem;padding:0.55rem 1rem;font-size:0.88rem;">
+      <button type="button" class="btn auth-gate-sample-btn" id="btn-browse-sample-shelf">
         ${esc(t('demo.browseSampleBtn'))}
       </button>
-      <p class="muted" style="margin:0.85rem 0 0;font-size:0.76rem;">
+      <p class="muted auth-gate-note">
         ${esc(t('auth.privacyNote'))}
       </p>
     </section>
@@ -236,7 +315,7 @@ export function renderUserChrome() {
     if (slot) {
       if (isDemoMode()) {
         slot.hidden = false;
-        slot.innerHTML = `<button type="button" class="btn btn-primary btn-sm" id="btn-topbar-signin">${esc(t('demo.signInShort'))}</button>`;
+        slot.innerHTML = `<button type="button" class="btn btn-primary btn-sm topbar-signin-btn" id="btn-topbar-signin"><span class="signin-label-full">${esc(t('demo.signInShort'))}</span><span class="signin-label-compact">${esc(t('demo.signInCompact'))}</span></button>`;
         document.getElementById('btn-topbar-signin')?.addEventListener('click', async (e) => {
           const btn = e.currentTarget;
           btn.disabled = true;

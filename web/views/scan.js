@@ -1,4 +1,4 @@
-import { api, esc, safeColor, safeHttpUrl, url, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, esc, safeColor, safeHttpUrl, safeImageUrl, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { isDemoMode } from '../auth.js';
 import { t, tItemType, tConfidence, tScanStatus } from '../i18n.js';
@@ -82,7 +82,7 @@ function renderInProgressSummaryLine(progress) {
   if (progress.detected_so_far > 0) {
     parts.push(t('scan.progressSpinesSoFar', { count: progress.detected_so_far }));
   }
-  return `<div class="muted" style="font-size:0.74rem;margin-top:0.18rem;">${esc(parts.join(' · '))}</div>`;
+  return `<div class="muted scan-summary-line">${esc(parts.join(' · '))}</div>`;
 }
 
 function renderScanProgressCard(progress, opts = {}) {
@@ -148,8 +148,8 @@ function renderScanProgressCard(progress, opts = {}) {
         </div>
         ${elapsedSec !== null ? `<span class="scan-live-elapsed" data-elapsed-label>${esc(t('scan.progressElapsed', { sec: elapsedSec }))}</span>` : ''}
       </div>
-      <div class="progress-track scan-live-bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
-        <div class="progress-fill" style="width:${pct}%"></div>
+      <div class="progress-track scan-live-bar" role="progressbar" aria-label="${esc(metaParts[0])}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="progress-fill" data-progress-pct="${pct}"></div>
       </div>
       <div class="scan-stage-steps" aria-label="${esc(t('scan.stageAlt'))}">
         ${steps.map((label, idx) => {
@@ -332,7 +332,7 @@ function renderTriageSummaryLine(triage) {
     parts.push(`${triage.tile_count} ${triage.tile_count === 1 ? t('scan.tileSingular') : t('scan.tilePlural')}`);
   }
   if (triage.reader_model) parts.push(formatModelShort(triage.reader_model));
-  return `<div class="muted" style="font-size:0.72rem;margin-top:0.15rem;">${esc(parts.join(' · '))}</div>`;
+  return `<div class="muted scan-triage-summary">${esc(parts.join(' · '))}</div>`;
 }
 
 function isSuboptimalGeometry(sess, triage) {
@@ -484,9 +484,9 @@ async function renderUploadView(container, signal) {
   container.innerHTML = `
     <div class="scan-landing-grid">
       <section class="panel">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.5rem;">
-          <h2 style="margin:0;">${esc(t('scan.landingTitle'))}</h2>
-          <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+        <div class="scan-landing-head">
+          <h1 class="page-heading">${esc(t('scan.landingTitle'))}</h1>
+          <div class="scan-landing-badges">
             ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : renderQuotaPill(quota)}
             ${!demo && ((!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid') ? `
               <button type="button" class="btn btn-sm btn-secondary" id="scan-btn-byok">
@@ -501,7 +501,7 @@ async function renderUploadView(container, signal) {
           <div class="byok-banner ${quota.user_key_status === 'invalid' ? 'danger' : 'warn'}">
             <div>
               <strong>${esc(quota.user_key_status === 'invalid' ? t('scan.keyRejected') : t('scan.keyRequired'))}</strong>
-              <span style="margin-left:0.35rem;">${esc(t('scan.connectKeyShort'))}</span>
+              <span class="scan-setup-hint">${esc(t('scan.connectKeyShort'))}</span>
             </div>
             <button type="button" class="btn btn-sm btn-primary" id="scan-banner-byok">${esc(t('scan.guidedSetup'))}</button>
           </div>
@@ -527,11 +527,11 @@ async function renderUploadView(container, signal) {
         </div>
 
         ${demo ? `
-          <div class="dropzone" style="opacity:0.78;cursor:default;">
-            <p style="margin:0 0 0.45rem;font-weight:700;">${esc(t('demo.readOnlyBadge'))}</p>
-            <p class="muted" style="margin:0;font-size:0.84rem;">${esc(t('demo.readOnlyError'))}</p>
+          <div class="dropzone dropzone-readonly">
+            <p class="dropzone-title">${esc(t('demo.readOnlyBadge'))}</p>
+            <p class="muted dropzone-ro-msg">${esc(t('demo.readOnlyError'))}</p>
           </div>
-        ` : `<div class="form-grid" style="margin-bottom:0.9rem;">
+        ` : `<div class="form-grid scan-mode-grid">
           <label class="field">${esc(t('scan.fieldMode'))}
             <select id="scan-mode-select">
               ${modes.map((m) => `<option value="${esc(m.id)}" ${m.id === defaultMode ? 'selected' : ''}>${esc(scanModeOptionLabel(m))}</option>`).join('')}
@@ -545,40 +545,40 @@ async function renderUploadView(container, signal) {
           </label>
         </div>
 
-        <div id="scan-dropzone" class="dropzone" role="button" tabindex="0" aria-label="${esc(t('scan.dropzoneAria'))}">
-          <p style="margin:0 0 0.45rem;font-weight:700;">${esc(t('scan.dropTitle'))}</p>
-          <p class="muted" style="margin:0 0 0.95rem;font-size:0.82rem;">${esc(t('scan.dropSubtitle'))}</p>
-          <div class="row-actions" style="justify-content:center;">
-            <label class="btn btn-primary" style="cursor:pointer;">
+        <div id="scan-dropzone" class="dropzone" aria-label="${esc(t('scan.dropzoneAria'))}">
+          <p class="dropzone-title">${esc(t('scan.dropTitle'))}</p>
+          <p class="muted dropzone-sub">${esc(t('scan.dropSubtitle'))}</p>
+          <div class="row-actions dropzone-actions">
+            <label class="btn btn-primary file-btn-label">
               ${esc(t('scan.takePhoto'))}
               <input type="file" id="scan-camera-input" class="sr-only" accept="image/*" capture="environment">
             </label>
-            <label class="btn btn-blue" style="cursor:pointer;">
+            <label class="btn btn-blue file-btn-label">
               ${esc(t('scan.choosePhotos'))}
               <input type="file" id="scan-batch-input" class="sr-only" accept="image/*" multiple>
             </label>
           </div>
         </div>`}
 
-        <div id="scan-progress" role="status" aria-live="polite" hidden style="margin-top:0.9rem;"></div>
-        <div id="scan-error-box" class="byok-banner danger" role="alert" hidden style="margin-top:0.9rem;margin-bottom:0;"></div>
+        <div id="scan-progress" class="scan-progress-slot" role="status" aria-live="polite" hidden></div>
+        <div id="scan-error-box" class="byok-banner danger scan-error-slot" role="alert" hidden></div>
       </section>
 
       <section class="panel">
-        <h3 style="margin-top:0;">${esc(t('scan.recentTitle'))}</h3>
+        <h2 class="panel-heading-top">${esc(t('scan.recentTitle'))}</h2>
         ${scans.length === 0 ? `<p class="muted">${esc(t('scan.noScans'))}</p>` : `
-          <div style="display:flex;flex-direction:column;gap:0.6rem;">
+          <div class="recent-scans-list">
             ${scans.map((sc) => {
               const active = isScanInProgress(sc);
               return `
-              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;padding:0.6rem;border:1px solid var(--border);border-radius:10px;">
-                <div style="min-width:0;">
-                  <div style="font-weight:700;font-size:0.88rem;">
+              <div class="recent-scan-row">
+                <div class="recent-scan-info">
+                  <div class="recent-scan-title">
                     ${active ? esc(t('scan.analyzingTitle')) : esc(t('scan.recentDetected', { count: sc.total_candidates }))} · <span class="badge">${esc(tScanStatus(sc.status))}</span>
                   </div>
                   ${active
                     ? renderInProgressSummaryLine(sc.progress)
-                    : `<div class="muted" style="font-size:0.76rem;">
+                    : `<div class="muted recent-scan-stats">
                         ${esc(t('scan.recentStats', { confirmed: sc.confirmed_count, skipped: sc.skipped_count, pending: sc.pending_count }))}
                       </div>
                       ${renderTriageSummaryLine(sc.triage)}`}
@@ -629,6 +629,7 @@ async function renderUploadView(container, signal) {
             batchTotal: files.length,
             startedAtMs,
           });
+          applyDynamicVisuals(prog);
         };
         renderBatchProgress({
           stage: 'preparing',
@@ -699,12 +700,6 @@ async function renderUploadView(container, signal) {
 
   cameraInput?.addEventListener('change', (e) => submitFiles(e.target.files));
   batchInput?.addEventListener('change', (e) => submitFiles(e.target.files));
-  dz?.addEventListener('keydown', (e) => {
-    if (e.target === dz && (e.key === 'Enter' || e.key === ' ')) {
-      e.preventDefault();
-      batchInput?.click();
-    }
-  });
   dz?.addEventListener('dragover', (e) => {
     e.preventDefault();
     dz.classList.add('dragover');
@@ -773,11 +768,12 @@ async function renderReviewWorkspace(container, sess, signal) {
       reader_model: sess.model_used || '',
     };
 
+    const scanImgSrc = safeImageUrl(sess.image_url);
     container.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.7rem;margin-bottom:0.85rem;">
+      <div class="scan-workspace-head">
         <div>
-          <h2 style="margin:0;">${esc(t('scan.analyzingTitle'))}</h2>
-          <p class="muted" style="margin:0.25rem 0 0;font-size:0.84rem;">${esc(t('scan.analyzingHint'))}</p>
+          <h1 class="page-heading">${esc(t('scan.analyzingTitle'))}</h1>
+          <p class="muted scan-analyzing-hint">${esc(t('scan.analyzingHint'))}</p>
         </div>
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-refresh-scan">${esc(t('scan.refreshNowBtn'))}</button>
@@ -785,18 +781,19 @@ async function renderReviewWorkspace(container, sess, signal) {
         </div>
       </div>
 
-      <div id="review-live-progress" role="status" aria-live="polite" style="margin-bottom:0.9rem;">
+      <div id="review-live-progress" class="review-live-progress" role="status" aria-live="polite">
         ${renderScanProgressCard(prog, { startedAtMs: createdMs })}
       </div>
 
-      ${sess.image_url ? `
-        <div class="panel" style="padding:0.75rem;">
+      ${scanImgSrc ? `
+        <div class="panel scan-stage-panel">
           <div class="shelf-stage">
-            <img src="${esc(url(sess.image_url))}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" style="aspect-ratio:${Number(sess.image_width)}/${Number(sess.image_height)};"` : ''} decoding="async">
+            <img src="${esc(scanImgSrc)}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" data-aspect-w="${Number(sess.image_width)}" data-aspect-h="${Number(sess.image_height)}"` : ''} decoding="async">
           </div>
         </div>
       ` : ''}
     `;
+    applyDynamicVisuals(container);
 
     startElapsedTicker(container, createdMs);
 
@@ -823,6 +820,7 @@ async function renderReviewWorkspace(container, sess, signal) {
         const liveHost = document.getElementById('review-live-progress');
         if (liveHost) {
           liveHost.innerHTML = renderScanProgressCard(latest.progress || prog, { startedAtMs: createdMs });
+          applyDynamicVisuals(liveHost);
         }
       } catch (err) {
         if (isAbortError(err) || signal?.aborted) return;
@@ -850,9 +848,9 @@ async function renderReviewWorkspace(container, sess, signal) {
   if (!cands.length) {
     container.innerHTML = `
       <div class="panel empty-state">
-        <h3>${esc(t('scan.noSpinesTitle'))}</h3>
+        <h1>${esc(t('scan.noSpinesTitle'))}</h1>
         <p>${esc(sess.error_message || t('scan.noSpinesHint'))}</p>
-        <div class="row-actions" style="justify-content:center;margin-top:1rem;">
+        <div class="row-actions empty-actions">
           <button type="button" class="btn btn-primary" id="btn-scan-another">${esc(t('scan.uploadAnother'))}</button>
         </div>
       </div>
@@ -877,18 +875,25 @@ async function renderReviewWorkspace(container, sess, signal) {
 
   const doneCount = sess.confirmed_count + sess.skipped_count;
   const pct = sess.total_candidates > 0 ? Math.round((doneCount / sess.total_candidates) * 100) : 0;
+  const workspaceImgSrc = safeImageUrl(sess.image_url);
+  const clampCoord = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(1000, Math.round(n)));
+  };
+  const safeCandStatus = (raw) => (raw === 'confirmed' || raw === 'skipped' ? raw : 'pending');
 
   container.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.7rem;margin-bottom:0.85rem;">
+    <div class="scan-workspace-head">
       <div>
-        <h2 style="margin:0;">${esc(reviewMode === 'batch' ? t('scan.workspaceBatchTitle') : t('scan.workspaceGuidedTitle'))}</h2>
-        <div class="muted" style="font-size:0.82rem;">
+        <h1 class="page-heading">${esc(reviewMode === 'batch' ? t('scan.workspaceBatchTitle') : t('scan.workspaceGuidedTitle'))}</h1>
+        <div class="muted scan-workspace-counts">
           ${reviewMode === 'batch'
             ? t('scan.workspaceBatchCount', { total: cands.length })
             : t('scan.workspaceBookOf', { current: currentIdx + 1, total: cands.length })}
-          · <span style="color:var(--success);font-weight:600;">${esc(t('scan.workspaceConfirmed', { count: sess.confirmed_count }))}</span>
+          · <span class="scan-count-confirmed">${esc(t('scan.workspaceConfirmed', { count: sess.confirmed_count }))}</span>
           · <span>${esc(t('scan.workspaceSkipped', { count: sess.skipped_count }))}</span>
-          · <span style="color:var(--accent);font-weight:600;">${esc(t('scan.workspaceRemaining', { count: sess.pending_count }))}</span>
+          · <span class="scan-count-remaining">${esc(t('scan.workspaceRemaining', { count: sess.pending_count }))}</span>
         </div>
       </div>
       <div class="row-actions">
@@ -904,26 +909,29 @@ async function renderReviewWorkspace(container, sess, signal) {
       </div>
     </div>
 
-    <div class="progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" style="margin-bottom:0.65rem;"><div class="progress-fill" style="width:${pct}%"></div></div>
+    <div class="progress-track scan-workspace-progress" role="progressbar" aria-label="${esc(t('scan.workspaceGuidedTitle'))}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" data-progress-pct="${pct}"></div></div>
     ${renderTriageStrip(sess.triage, sess)}
     ${renderCaptureCoaching(sess)}
 
     <div class="scan-workspace">
-      <div class="panel" style="padding:0.75rem;">
+      <div class="panel scan-stage-panel">
         <div class="shelf-stage">
-          <img id="shelf-photo-img" src="${esc(url(sess.image_url))}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" style="aspect-ratio:${Number(sess.image_width)}/${Number(sess.image_height)};"` : ''} decoding="async">
+          <img id="shelf-photo-img" src="${esc(workspaceImgSrc)}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" data-aspect-w="${Number(sess.image_width)}" data-aspect-h="${Number(sess.image_height)}"` : ''} decoding="async">
           <svg class="shelf-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="${esc(t('scan.stageAlt'))}">
             ${cands.map((c, idx) => {
-              const x = c.box_xmin;
-              const y = c.box_ymin;
-              const w = Math.max(8, c.box_xmax - c.box_xmin);
-              const h = Math.max(8, c.box_ymax - c.box_ymin);
+              const x = clampCoord(c.box_xmin);
+              const y = clampCoord(c.box_ymin);
+              const xmax = clampCoord(c.box_xmax);
+              const ymax = clampCoord(c.box_ymax);
+              const w = Math.max(8, xmax - x);
+              const h = Math.max(8, ymax - y);
+              const st = safeCandStatus(c.status);
               const isActive = reviewMode === 'guided' && c.id === cand.id;
-              const cls = `spine-box ${c.status} ${isActive ? 'active' : ''}`;
+              const cls = `spine-box ${st} ${isActive ? 'active' : ''}`;
               return `
-                <g class="spine-box-group" data-pick-cand="${esc(c.id)}" role="button" tabindex="0" aria-label="${esc(t('scan.spineOverlayAria', { num: idx + 1, title: c.title }))}" aria-pressed="${isActive ? 'true' : 'false'}" style="cursor:pointer;">
+                <g class="spine-box-group" data-pick-cand="${esc(c.id)}" role="button" tabindex="0" aria-label="${esc(t('scan.spineOverlayAria', { num: idx + 1, title: c.title }))}" aria-pressed="${isActive ? 'true' : 'false'}">
                   <rect class="${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="4"></rect>
-                  <rect x="${x}" y="${Math.max(0, y - 22)}" width="28" height="22" rx="4" fill="${isActive ? '#2563eb' : (c.status === 'confirmed' ? '#16a34a' : '#18181b')}"></rect>
+                  <rect x="${x}" y="${Math.max(0, y - 22)}" width="28" height="22" rx="4" fill="${isActive ? '#1d4ed8' : (st === 'confirmed' ? '#15803d' : '#18181b')}"></rect>
                   <text x="${x + 14}" y="${Math.max(15, y - 6)}" text-anchor="middle" fill="#fff" font-size="14" font-weight="bold">${idx + 1}</text>
                 </g>
               `;
@@ -931,13 +939,14 @@ async function renderReviewWorkspace(container, sess, signal) {
           </svg>
         </div>
 
-        <div style="display:flex;flex-wrap:wrap;gap:0.3rem;margin-top:0.7rem;">
+        <div class="cand-pick-strip">
           ${cands.map((c, idx) => {
+            const st = safeCandStatus(c.status);
             const isActive = reviewMode === 'guided' && c.id === cand.id;
+            const statusCls = isActive ? 'btn-blue' : (st === 'confirmed' ? 'is-confirmed' : (st === 'skipped' ? 'is-skipped' : ''));
             return `
-              <button type="button" class="btn btn-sm ${isActive ? 'btn-blue' : ''}" data-pick-cand="${esc(c.id)}" aria-pressed="${isActive ? 'true' : 'false'}"
-                style="${c.status === 'confirmed' ? 'border-color:var(--success);color:var(--success);' : (c.status === 'skipped' ? 'opacity:0.5;' : '')}">
-                #${idx + 1} ${c.status === 'confirmed' ? '✓' : (c.status === 'skipped' ? '—' : '')}
+              <button type="button" class="btn btn-sm cand-pick-btn ${statusCls}" data-pick-cand="${esc(c.id)}" aria-pressed="${isActive ? 'true' : 'false'}">
+                #${idx + 1} ${st === 'confirmed' ? '✓' : (st === 'skipped' ? '—' : '')}
               </button>
             `;
           }).join('')}
@@ -973,7 +982,7 @@ async function renderReviewWorkspace(container, sess, signal) {
               ${['book', 'comic', 'manga', 'graphic_novel', 'magazine'].map((tp) => `<option value="${tp}">${esc(tItemType(tp))}</option>`).join('')}
             </select>
           </label>
-          <div class="full row-actions" style="justify-content:flex-end;margin-top:0.35rem;">
+          <div class="full row-actions row-actions-end missed-form-actions">
             <button type="button" class="btn" id="btn-cancel-missed-modal">${esc(t('byok.cancel'))}</button>
             <button type="submit" class="btn btn-primary">${esc(t('scan.missedSubmitBtn'))}</button>
           </div>
@@ -981,6 +990,7 @@ async function renderReviewWorkspace(container, sess, signal) {
       </div>
     </dialog>
   `;
+  applyDynamicVisuals(container);
 
   container.querySelectorAll('[data-set-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1016,6 +1026,7 @@ async function renderReviewWorkspace(container, sess, signal) {
 
   const missedModal = document.getElementById('missed-spine-modal');
   const missedForm = document.getElementById('missed-spine-form');
+  let missedOpenerEl = null;
   const closeMissedModal = () => {
     try {
       if (missedModal?.open) missedModal.close();
@@ -1023,6 +1034,12 @@ async function renderReviewWorkspace(container, sess, signal) {
       // ignore
     }
   };
+  missedModal?.addEventListener('close', () => {
+    if (missedOpenerEl && missedOpenerEl.isConnected) {
+      missedOpenerEl.focus();
+    }
+    missedOpenerEl = null;
+  });
   document.getElementById('btn-close-missed-modal')?.addEventListener('click', closeMissedModal);
   document.getElementById('btn-cancel-missed-modal')?.addEventListener('click', closeMissedModal);
   missedModal?.addEventListener('click', (e) => {
@@ -1031,6 +1048,7 @@ async function renderReviewWorkspace(container, sess, signal) {
 
   document.getElementById('btn-add-missed')?.addEventListener('click', () => {
     if (!missedModal || !missedForm) return;
+    missedOpenerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     missedForm.reset();
     if (!missedModal.open) missedModal.showModal();
     missedForm.querySelector('input[name="title"]')?.focus();
@@ -1079,20 +1097,20 @@ function renderBatchPaneHTML(sess, cands) {
   const demo = isDemoMode();
   return `
     <div class="batch-toolbar">
-      <div style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center;justify-content:space-between;">
+      <div class="batch-toolbar-top">
         <div class="pill-bar">
           <button type="button" class="pill" id="btn-sel-all" ${demo ? 'disabled' : ''}>${esc(t('scan.batchAllPending', { count: pendingCands.length }))}</button>
           <button type="button" class="pill" id="btn-sel-high" ${demo ? 'disabled' : ''}>${esc(t('scan.batchHighConf', { count: highPendingCount }))}</button>
           <button type="button" class="pill" id="btn-sel-none" ${demo ? 'disabled' : ''}>${esc(t('scan.batchClear'))}</button>
         </div>
-        <select id="batch-loc-select" style="width:auto;min-width:170px;" aria-label="${esc(t('scan.batchLocAria'))}" ${demo ? 'disabled' : ''}>
+        <select id="batch-loc-select" class="batch-loc-select" aria-label="${esc(t('scan.batchLocAria'))}" ${demo ? 'disabled' : ''}>
           <option value="">${esc(t('scan.batchDefaultLoc'))}</option>
           ${state.locations.map((l) => `<option value="${esc(l.id)}" ${sess.default_location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
         </select>
       </div>
 
-      ${demo ? `<p class="muted" style="margin:0.5rem 0 0;font-size:0.8rem;">${esc(t('demo.readOnlyError'))}</p>` : `
-      <div class="row-actions" style="margin-top:0.6rem;">
+      ${demo ? `<p class="muted demo-ro-sub">${esc(t('demo.readOnlyError'))}</p>` : `
+      <div class="row-actions batch-action-bar">
         <button type="button" class="btn btn-primary" id="btn-confirm-high" ${highPendingCount === 0 ? 'disabled' : ''}>
           ${esc(t('scan.batchConfirmHigh', { count: highPendingCount }))}
         </button>
@@ -1107,26 +1125,27 @@ function renderBatchPaneHTML(sess, cands) {
 
     <div class="batch-list">
       ${cands.map((c, idx) => {
-        const isPending = c.status === 'pending';
+        const st = c.status === 'confirmed' || c.status === 'skipped' ? c.status : 'pending';
+        const isPending = st === 'pending';
         const checked = isPending && selectedBatchIds.has(c.id);
         return `
-          <div class="batch-row ${c.status !== 'pending' ? 'is-' + c.status : ''}">
+          <div class="batch-row ${st !== 'pending' ? 'is-' + st : ''}">
             <label class="batch-check">
-              <input type="checkbox" data-batch-check="${esc(c.id)}" ${checked ? 'checked' : ''} ${!isPending ? 'disabled' : ''}>
+              <input type="checkbox" data-batch-check="${esc(c.id)}" aria-label="${esc(t('scan.batchSelectSpineAria', { num: idx + 1, title: c.title }))}" ${checked ? 'checked' : ''} ${!isPending ? 'disabled' : ''}>
               <span class="batch-pos">#${idx + 1}</span>
             </label>
             <div class="batch-info">
               <div class="batch-title">${esc(c.title)}</div>
-              <div class="muted" style="font-size:0.78rem;">
+              <div class="muted batch-sub">
                 ${c.series_name ? `<strong>${esc(c.series_name)}${c.volume_number ? ' #' + esc(c.volume_number) : ''}</strong> · ` : ''}
                 ${esc(c.authors || c.illustrators || c.publisher || tItemType(c.item_type))}
                 ${c.language ? ` · ${esc(c.language)}` : ''}
               </div>
-              ${c.raw_spine_text && c.confidence === 'low' ? `<div class="muted" style="font-size:0.73rem;">OCR: "${esc(c.raw_spine_text)}"</div>` : ''}
+              ${c.raw_spine_text && c.confidence === 'low' ? `<div class="muted batch-ocr">OCR: "${esc(c.raw_spine_text)}"</div>` : ''}
             </div>
             <div class="batch-actions">
               <span class="badge conf-${esc(c.confidence)}">${esc(tConfidence(c.confidence))}</span>
-              ${c.status !== 'pending' ? `<span class="badge badge-${c.status === 'confirmed' ? 'read' : ''}">${esc(tScanStatus(c.status))}</span>` : ''}
+              ${st !== 'pending' ? `<span class="badge badge-${st === 'confirmed' ? 'read' : ''}">${esc(tScanStatus(st))}</span>` : ''}
               <button type="button" class="btn btn-sm" data-edit-cand="${esc(c.id)}">${esc(t('scan.batchEditBtn'))}</button>
             </div>
           </div>
@@ -1246,18 +1265,18 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
   return `
     <div class="spine-crop-bar">
       <canvas id="spine-crop-canvas" class="spine-crop-canvas"></canvas>
-      <div style="flex:1;min-width:0;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+      <div class="spine-crop-meta">
+        <div class="spine-crop-head">
           <strong>${esc(t('scan.spineTitle', { num: currentIdx + 1 }))}</strong>
           <span class="badge conf-${esc(cand.confidence)}">${esc(tConfidence(cand.confidence))} · ${esc(tScanStatus(cand.status))}</span>
         </div>
-        ${cand.raw_spine_text ? `<div class="muted" style="font-size:0.78rem;margin-top:0.25rem;">OCR: "${esc(cand.raw_spine_text)}"</div>` : ''}
-        <button type="button" class="btn btn-sm" id="btn-rotate-crop" style="margin-top:0.45rem;">${esc(t('scan.rotateBtn'))}</button>
+        ${cand.raw_spine_text ? `<div class="muted spine-ocr-line">OCR: "${esc(cand.raw_spine_text)}"</div>` : ''}
+        <button type="button" class="btn btn-sm spine-rotate-btn" id="btn-rotate-crop">${esc(t('scan.rotateBtn'))}</button>
       </div>
     </div>
 
     <form id="cand-confirm-form" class="form-grid">
-      <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
+      <fieldset ${demo ? 'disabled' : ''} class="fieldset-contents">
       <label class="field full">${esc(t('scan.fieldTitleReq'))}
         <input type="text" name="title" value="${esc(cand.title)}" required autofocus>
       </label>
@@ -1295,12 +1314,12 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
       </label>
       ${state.labels.length ? `
         <div class="full">
-          <span style="font-size:0.8rem;font-weight:600;color:var(--text-muted);display:block;margin-bottom:0.3rem;">${esc(t('scan.labelsHeading'))}</span>
-          <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">
+          <span class="labels-group-heading">${esc(t('scan.labelsHeading'))}</span>
+          <div class="labels-pill-list">
             ${state.labels.map((lb) => `
-              <label style="display:inline-flex;align-items:center;gap:0.3rem;padding:0.18rem 0.5rem;border:1px solid var(--border);border-radius:999px;font-size:0.78rem;cursor:pointer;">
+              <label class="label-check-pill">
                 <input type="checkbox" name="label_ids" value="${esc(lb.id)}">
-                <span class="label-dot" style="background:${esc(safeColor(lb.color))};margin:0;"></span>${esc(lb.name)}
+                <span class="label-dot label-dot-pill" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
               </label>
             `).join('')}
           </div>
@@ -1318,7 +1337,7 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
           <button type="button" class="btn btn-sm" id="btn-next-cand" ${currentIdx >= cands.length - 1 ? 'disabled' : ''}>${esc(t('scan.nextBtn'))}</button>
         </div>
         ${demo
-          ? `<span class="muted" style="font-size:0.78rem;">${esc(t('demo.readOnlyBadge'))}</span>`
+          ? `<span class="muted detail-ro-tag">${esc(t('demo.readOnlyBadge'))}</span>`
           : `<div class="row-actions">
           <button type="button" class="btn" id="btn-skip-cand">${esc(t('scan.skipBtn'))}</button>
           <button type="submit" class="btn btn-primary">${esc(t('scan.confirmNextBtn'))}</button>
@@ -1327,13 +1346,13 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
       </fieldset>
     </form>
 
-    <div style="margin-top:1rem;border-top:1px solid var(--border);padding-top:0.8rem;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong style="font-size:0.88rem;">${esc(t('scan.lookupTitle'))}</strong>
+    <div class="cand-lookup-section">
+      <div class="cand-lookup-head">
+        <strong class="cand-lookup-title">${esc(t('scan.lookupTitle'))}</strong>
         <button type="button" class="btn btn-sm" id="btn-refresh-lookup">${esc(t('scan.reSearchBtn'))}</button>
       </div>
       <div id="cand-matches" class="match-list">
-        <div class="muted" style="font-size:0.82rem;">${esc(t('scan.lookupInit'))}</div>
+        <div class="muted picker-status-note">${esc(t('scan.lookupInit'))}</div>
       </div>
     </div>
   `;
@@ -1356,7 +1375,7 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
   const loadMatches = async (customForm = false) => {
     const box = document.getElementById('cand-matches');
     if (!box) return;
-    box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('scan.lookupSearching'))}</div>`;
+    box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.lookupSearching'))}</div>`;
     try {
       let data;
       if (customForm) {
@@ -1375,7 +1394,7 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
       }
       renderMatchCards(box, data.matches || []);
     } catch {
-      box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('scan.lookupUnavailable'))}</div>`;
+      box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.lookupUnavailable'))}</div>`;
     }
   };
   loadMatches(false);
@@ -1472,17 +1491,17 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
 
 function renderMatchCards(box, matches) {
   if (!matches.length) {
-    box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('scan.noMatches'))}</div>`;
+    box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.noMatches'))}</div>`;
     return;
   }
   box.innerHTML = matches.map((m, idx) => {
     const safeCover = safeHttpUrl(m.cover_url);
     return `
     <button type="button" class="match-card" data-match-idx="${idx}" aria-pressed="false">
-      ${safeCover ? `<img src="${esc(safeCover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : `<div style="width:48px;height:70px;background:var(--surface-alt);border-radius:4px;flex-shrink:0;"></div>`}
+      ${safeCover ? `<img src="${esc(safeCover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : `<div class="match-card-placeholder"></div>`}
       <div class="match-card-info">
         <strong>${esc(m.title)}</strong>
-        <small>${esc(m.authors || '')} ${m.publisher ? '· ' + esc(m.publisher) : ''} ${m.published_year ? '(' + m.published_year + ')' : ''} · <span class="badge">${esc(m.source)}</span></small>
+        <small>${esc(m.authors || '')} ${m.publisher ? '· ' + esc(m.publisher) : ''} ${m.published_year ? '(' + esc(m.published_year) + ')' : ''} · <span class="badge">${esc(m.source)}</span></small>
         ${m.summary ? `<p class="match-card-summary">${esc(m.summary)}</p>` : ''}
       </div>
     </button>

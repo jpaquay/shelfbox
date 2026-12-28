@@ -10,7 +10,7 @@ RUN go mod download
 COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /build/shelfbox ./cmd/shelfbox \
-    && mkdir -p /build/data/covers /build/data/scans /build/tmp \
+    && mkdir -p /build/data/covers /build/data/shared/covers /build/data/scans /build/tmp \
     && chmod 1777 /build/tmp
 
 FROM scratch

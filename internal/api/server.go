@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,11 +10,14 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +39,18 @@ type recentScanEntry struct {
 	ExpiresAt time.Time
 }
 
+type revocationCacheEntry struct {
+	revokedAfter int64
+	expiresAt    time.Time
+}
+
+type staticAssetEntry struct {
+	raw         []byte
+	gzipData    []byte
+	etag        string
+	contentType string
+}
+
 // Server holds dependencies for the HTTP API and embedded static UI.
 type Server struct {
 	Cfg                   config.Config
@@ -51,6 +68,7 @@ type Server struct {
 	KeyTestLimiter        *userRateLimiter
 	SummaryLimiter        *userRateLimiter
 	EnrichLimiter         *userRateLimiter
+	BackupLimiter         *userRateLimiter
 	DailyScanLimiter      *userRateLimiter
 	DailyVoiceLimiter     *userRateLimiter
 	DailyQuickScanLimiter *userRateLimiter
@@ -62,13 +80,18 @@ type Server struct {
 	ProbeBaseURL          string
 	WebFS                 fs.FS
 	assetHashes           map[string]string
+	staticAssets          map[string]staticAssetEntry
 	mux                   *http.ServeMux
 
-	userQuotaMu     sync.Mutex
-	userQuotaLocks  map[string]*sync.Mutex
-	quotaMu         sync.Mutex
-	inFlightStarter map[string]int
-	inFlightDaily   map[string]int
+	userQuotaStripes [256]sync.Mutex
+	quotaMu          sync.Mutex
+	inFlightStarter  map[string]int
+	inFlightDaily    map[string]int
+
+	backupSem chan struct{}
+
+	revocationCacheMu sync.RWMutex
+	revocationCache   map[string]revocationCacheEntry
 
 	recentScanMu sync.Mutex
 	recentScans  map[string]recentScanEntry
@@ -132,20 +155,26 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		}
 	}
 
+	if cfg.ServerDailyEnrichCap == 0 {
+		if _, set := os.LookupEnv("SERVER_DAILY_ENRICH_CAP"); !set {
+			cfg.ServerDailyEnrichCap = config.DefaultServerDailyEnrichCap
+		}
+	}
+	if cfg.ServerDailyGroundingCap == 0 {
+		if _, set := os.LookupEnv("SERVER_DAILY_GROUNDING_CAP"); !set {
+			cfg.ServerDailyGroundingCap = config.DefaultServerDailyGroundingCap
+		}
+	}
 	dailySummaryCap := cfg.ServerDailyEnrichCap
-	if dailySummaryCap <= 0 {
-		dailySummaryCap = config.DefaultServerDailyEnrichCap
-	}
 	dailyGroundingCap := cfg.ServerDailyGroundingCap
-	if dailyGroundingCap <= 0 {
-		dailyGroundingCap = config.DefaultServerDailyGroundingCap
-	}
 	var serverTarget aiclient.Target
 	if cfg.AllowServerGeminiKey || strings.EqualFold(strings.TrimSpace(cfg.AIBackend), "vertex") || strings.EqualFold(strings.TrimSpace(cfg.AIBackend), "vertexai") || strings.TrimSpace(cfg.VertexProjectID) != "" {
 		if resolved, tErr := aiclient.ResolveServer(cfg.AIBackend, cfg.GeminiAPIKey, cfg.VertexProjectID, cfg.VertexLocation); tErr == nil {
 			serverTarget = resolved
 		}
 	}
+
+	hashes, staticCache := buildStaticAssets(webFS)
 
 	s := &Server{
 		Cfg:                   cfg,
@@ -162,6 +191,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		KeyTestLimiter:        newUserRateLimiter(15, time.Hour),
 		SummaryLimiter:        newUserRateLimiter(20, time.Hour),
 		EnrichLimiter:         newUserRateLimiter(6, time.Hour),
+		BackupLimiter:         newUserRateLimiter(6, time.Hour),
 		DailyScanLimiter:      newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
 		DailyVoiceLimiter:     newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
 		DailyQuickScanLimiter: newUserRateLimiter(cfg.ServerDailyQuickScanCap, 24*time.Hour),
@@ -171,24 +201,18 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		QuickIPBurstLimiter:   newUserRateLimiter(120, time.Hour),
 		AuthLimiter:           newUserRateLimiter(30, time.Hour),
 		WebFS:                 webFS,
-		assetHashes:           computeAssetHashes(webFS),
+		assetHashes:           hashes,
+		staticAssets:          staticCache,
 		mux:                   http.NewServeMux(),
-		userQuotaLocks:        make(map[string]*sync.Mutex),
 		inFlightStarter:       make(map[string]int),
 		inFlightDaily:         make(map[string]int),
+		backupSem:             make(chan struct{}, 2),
+		revocationCache:       make(map[string]revocationCacheEntry),
 		recentScans:           make(map[string]recentScanEntry),
 	}
 	if authMgr != nil && store != nil {
 		authMgr.IsSessionRevoked = func(ctx context.Context, uid string, issuedAtNano int64) bool {
-			raw, err := store.GetSetting(db.WithUserID(ctx, uid), settingSessionRevokedAfter)
-			if err != nil || strings.TrimSpace(raw) == "" {
-				return false
-			}
-			revokedAfter, pErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-			if pErr != nil || revokedAfter <= 0 {
-				return false
-			}
-			return issuedAtNano < revokedAfter
+			return s.isSessionRevoked(ctx, uid, issuedAtNano)
 		}
 	}
 	if s.Enrich != nil {
@@ -296,6 +320,15 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			return apiKey, source, commit, release, 0, "", ""
 		},
 		ReserveTarget: func(ctx context.Context, r *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
+			if s.Cfg.AuthMode == "firebase" && s.VoiceLimiter != nil {
+				uid := db.UserIDFromContext(ctx)
+				if uid == "" {
+					uid = db.DefaultUserID
+				}
+				if !s.VoiceLimiter.Allow("voice:" + uid) {
+					return aiclient.Target{}, "", nil, nil, http.StatusTooManyRequests, "RATE_LIMITED", "Too many voice session attempts. Please wait before trying again."
+				}
+			}
 			apiKey, source, commit, release, block := s.checkAndReserveAICall(ctx, r, "voice")
 			if block != nil {
 				return aiclient.Target{}, "", nil, nil, block.HTTPStatus, block.Code, block.Message
@@ -317,8 +350,25 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		OnUpstreamError: func(ctx context.Context, keySource string, err error) {
 			s.markUserKeyInvalidIfAuthError(ctx, keySource, err)
 		},
+		CheckRevoked: func(ctx context.Context) bool {
+			if s.Cfg.AuthMode != "firebase" {
+				return false
+			}
+			uid := db.UserIDFromContext(ctx)
+			if uid == "" || uid == db.DefaultUserID {
+				return false
+			}
+			iatNano, ok := auth.SessionIssuedAtFromContext(ctx)
+			if !ok {
+				return false
+			}
+			return s.isSessionRevoked(ctx, uid, iatNano)
+		},
 	}, store)
 	s.registerRoutes()
+	if vaultErr == nil && cfg.AuthMode == "firebase" && strings.EqualFold(strings.TrimSpace(cfg.StorageBackend), "sqlite") {
+		return s, errors.New("AUTH_MODE=firebase requires STORAGE_BACKEND=firestore")
+	}
 	return s, vaultErr
 }
 
@@ -327,7 +377,7 @@ func (s *Server) Handler() http.Handler {
 	if s.Auth != nil {
 		h = s.Auth.Middleware(h)
 	}
-	return securityHeaders(h)
+	return securityHeaders(s.contentSecurityPolicy(), h)
 }
 
 func (s *Server) registerRoutes() {
@@ -335,6 +385,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /livez", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
 	s.mux.HandleFunc("GET /.well-known/security.txt", s.handleSecurityTxt)
 
 	// Auth
@@ -428,6 +479,8 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
+const shelfboxRobotsTxt = "User-agent: *\nDisallow: /api/\nDisallow: /ws/\n"
+
 const shelfboxSecurityTxt = "Contact: mailto:security@netdev.be\n" +
 	"Contact: https://github.com/jpaquay/shelfbox/security/advisories/new\n" +
 	"Expires: 2027-12-25T00:00:00Z\n" +
@@ -435,26 +488,66 @@ const shelfboxSecurityTxt = "Contact: mailto:security@netdev.be\n" +
 	"Canonical: https://shelfbox.netdev.be/.well-known/security.txt\n" +
 	"Policy: https://github.com/jpaquay/shelfbox/blob/main/SECURITY.md\n"
 
-var localAssetAttrRe = regexp.MustCompile(`((?:src|href)="\./)([^"?#]+)(")`)
+var (
+	localAssetAttrRe = regexp.MustCompile(`((?:src|href)="\./)([^"?#]+)(")`)
+	jsModuleImportRe = regexp.MustCompile(`((?:from\s+|import\s*\(\s*)(['"]))(\.\.?/[^'"?#]+\.(?:js|mjs))(['"])`)
+)
 
-func computeAssetHashes(webFS fs.FS) map[string]string {
-	hashes := make(map[string]string)
-	if webFS == nil {
-		return hashes
+func isJSAsset(name string) bool {
+	ext := strings.ToLower(path.Ext(name))
+	return ext == ".js" || ext == ".mjs"
+}
+
+func isCompressibleAsset(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".html", ".htm", ".js", ".mjs", ".css", ".svg", ".webmanifest", ".json", ".txt", ".xml":
+		return true
+	default:
+		return false
 	}
-	_ = fs.WalkDir(webFS, ".", func(name string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || name == "index.html" || name == "sw.js" || name == "manifest.webmanifest" {
-			return nil
-		}
-		data, rErr := fs.ReadFile(webFS, name)
-		if rErr != nil {
-			return nil
-		}
-		sum := sha256.Sum256(data)
-		hashes[name] = hex.EncodeToString(sum[:6])
+}
+
+func contentTypeForAsset(name string, raw []byte) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".webmanifest":
+		return "application/manifest+json"
+	case ".json":
+		return "application/json; charset=utf-8"
+	}
+	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+		return ct
+	}
+	return http.DetectContentType(raw)
+}
+
+func gzipBytes(raw []byte) []byte {
+	if len(raw) < 256 {
 		return nil
-	})
-	return hashes
+	}
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := gz.Write(raw); err != nil {
+		_ = gz.Close()
+		return nil
+	}
+	if err := gz.Close(); err != nil {
+		return nil
+	}
+	if buf.Len() >= len(raw) {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 func rewriteAssetURLs(html string, hashes map[string]string) string {
@@ -468,6 +561,139 @@ func rewriteAssetURLs(html string, hashes map[string]string) string {
 		}
 		return match
 	})
+}
+
+func rewriteJSImports(assetPath, src string, hashes map[string]string) string {
+	dir := path.Dir(assetPath)
+	return jsModuleImportRe.ReplaceAllStringFunc(src, func(match string) string {
+		parts := jsModuleImportRe.FindStringSubmatch(match)
+		if len(parts) != 5 {
+			return match
+		}
+		target := path.Clean(path.Join(dir, parts[3]))
+		if h, ok := hashes[target]; ok && h != "" {
+			return parts[1] + parts[3] + "?v=" + h + parts[4]
+		}
+		return match
+	})
+}
+
+func buildStaticAssets(webFS fs.FS) (map[string]string, map[string]staticAssetEntry) {
+	hashes := make(map[string]string)
+	entries := make(map[string]staticAssetEntry)
+	if webFS == nil {
+		return hashes, entries
+	}
+	rawFiles := make(map[string][]byte)
+	var jsPaths []string
+	_ = fs.WalkDir(webFS, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		data, rErr := fs.ReadFile(webFS, name)
+		if rErr != nil {
+			return nil
+		}
+		rawFiles[name] = data
+		if isJSAsset(name) && name != "sw.js" {
+			jsPaths = append(jsPaths, name)
+		}
+		return nil
+	})
+	sort.Strings(jsPaths)
+
+	// Compute a single atomic graph hash across all ES modules so cyclic imports
+	// (e.g. app.js <-> views/*.js) always resolve to one canonical module URL.
+	var jsGraphHash string
+	if len(jsPaths) > 0 {
+		h := sha256.New()
+		for _, p := range jsPaths {
+			_, _ = io.WriteString(h, p)
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write(rawFiles[p])
+			_, _ = h.Write([]byte{0})
+		}
+		jsGraphHash = hex.EncodeToString(h.Sum(nil)[:6])
+	}
+
+	for name, data := range rawFiles {
+		if name == "index.html" || name == "sw.js" || name == "manifest.webmanifest" {
+			continue
+		}
+		if isJSAsset(name) && jsGraphHash != "" {
+			hashes[name] = jsGraphHash
+			continue
+		}
+		sum := sha256.Sum256(data)
+		hashes[name] = hex.EncodeToString(sum[:6])
+	}
+
+	for name, data := range rawFiles {
+		served := data
+		if name == "index.html" {
+			served = []byte(rewriteAssetURLs(string(data), hashes))
+		} else if isJSAsset(name) && name != "sw.js" {
+			served = []byte(rewriteJSImports(name, string(data), hashes))
+		}
+		sum := sha256.Sum256(served)
+		var gz []byte
+		if isCompressibleAsset(name) {
+			gz = gzipBytes(served)
+		}
+		entries[name] = staticAssetEntry{
+			raw:         served,
+			gzipData:    gz,
+			etag:        `"` + hex.EncodeToString(sum[:16]) + `"`,
+			contentType: contentTypeForAsset(name, served),
+		}
+	}
+	return hashes, entries
+}
+
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(strings.ToLower(header), ",") {
+		tok := strings.TrimSpace(part)
+		if idx := strings.IndexByte(tok, ';'); idx >= 0 {
+			params := strings.TrimSpace(tok[idx+1:])
+			tok = strings.TrimSpace(tok[:idx])
+			if strings.Contains(params, "q=0") && !strings.Contains(params, "q=0.") {
+				continue
+			}
+		}
+		if tok == "gzip" {
+			return true
+		}
+	}
+	return false
+}
+
+func serveStaticEntry(w http.ResponseWriter, r *http.Request, ent staticAssetEntry, cacheControl string) {
+	h := w.Header()
+	h.Set("Content-Type", ent.contentType)
+	h.Set("ETag", ent.etag)
+	h.Set("Cache-Control", cacheControl)
+	if len(ent.gzipData) > 0 {
+		h.Add("Vary", "Accept-Encoding")
+	}
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), ent.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if len(ent.gzipData) > 0 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		h.Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(ent.gzipData)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(ent.raw)
+}
+
+func (s *Server) handleRobotsTxt(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, shelfboxRobotsTxt)
 }
 
 func (s *Server) handleSecurityTxt(w http.ResponseWriter, _ *http.Request) {
@@ -488,6 +714,10 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	serveIndex := func() {
+		if ent, ok := s.staticAssets["index.html"]; ok {
+			serveStaticEntry(w, r, ent, "no-cache")
+			return
+		}
 		indexBytes, err := fs.ReadFile(s.WebFS, "index.html")
 		if err != nil {
 			writeError(w, http.StatusNotFound, "ui not found")
@@ -506,6 +736,16 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Serve exact embedded file if present; never fall back to index.html for missing static assets.
+	if ent, ok := s.staticAssets[cleanPath]; ok {
+		cacheControl := "public, max-age=300, stale-while-revalidate=600"
+		if cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
+			cacheControl = "no-cache"
+		} else if expected, hasHash := s.assetHashes[cleanPath]; hasHash && expected != "" && r.URL.Query().Get("v") == expected {
+			cacheControl = "public, max-age=31536000, immutable"
+		}
+		serveStaticEntry(w, r, ent, cacheControl)
+		return
+	}
 	if f, err := s.WebFS.Open(cleanPath); err == nil {
 		_ = f.Close()
 		if cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
@@ -519,7 +759,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch strings.ToLower(path.Ext(cleanPath)) {
-	case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".map", ".json":
+	case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".map", ".json", ".txt", ".xml", ".html", ".htm", ".yml", ".yaml", ".toml", ".env":
 		http.NotFound(w, r)
 		return
 	}
@@ -594,12 +834,110 @@ func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visio
 	return
 }
 
+const revocationCacheTTL = 5 * time.Second
+
+func (s *Server) invalidateRevocationCache(uid string) {
+	if uid == "" {
+		return
+	}
+	s.revocationCacheMu.Lock()
+	delete(s.revocationCache, uid)
+	s.revocationCacheMu.Unlock()
+}
+
+func (s *Server) getSessionRevokedAfter(ctx context.Context, uid string) (int64, error) {
+	if s.Store == nil || uid == "" {
+		return 0, nil
+	}
+	now := time.Now()
+	s.revocationCacheMu.RLock()
+	if ent, ok := s.revocationCache[uid]; ok && now.Before(ent.expiresAt) {
+		s.revocationCacheMu.RUnlock()
+		return ent.revokedAfter, nil
+	}
+	s.revocationCacheMu.RUnlock()
+
+	raw, err := s.Store.GetSetting(db.WithUserID(ctx, uid), settingSessionRevokedAfter)
+	if err != nil {
+		return 0, err
+	}
+	var revokedAfter int64
+	if strings.TrimSpace(raw) != "" {
+		parsed, pErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if pErr != nil {
+			return 0, pErr
+		}
+		if parsed > 0 {
+			revokedAfter = parsed
+		}
+	}
+
+	s.revocationCacheMu.Lock()
+	if s.revocationCache == nil {
+		s.revocationCache = make(map[string]revocationCacheEntry)
+	}
+	if len(s.revocationCache) >= 1024 {
+		for k, v := range s.revocationCache {
+			if now.After(v.expiresAt) {
+				delete(s.revocationCache, k)
+			}
+		}
+		if len(s.revocationCache) >= 1024 {
+			s.revocationCache = make(map[string]revocationCacheEntry)
+		}
+	}
+	s.revocationCache[uid] = revocationCacheEntry{
+		revokedAfter: revokedAfter,
+		expiresAt:    now.Add(revocationCacheTTL),
+	}
+	s.revocationCacheMu.Unlock()
+	return revokedAfter, nil
+}
+
+func (s *Server) isSessionRevoked(ctx context.Context, uid string, issuedAtNano int64) bool {
+	revokedAfter, err := s.getSessionRevokedAfter(ctx, uid)
+	if err != nil {
+		log.Printf("session revocation lookup failed (uid=%s): %v", uid, err)
+		return true
+	}
+	if revokedAfter <= 0 {
+		return false
+	}
+	return issuedAtNano < revokedAfter
+}
+
+func (s *Server) isIDTokenRevoked(ctx context.Context, user *auth.User) bool {
+	if user == nil || user.UID == "" {
+		return true
+	}
+	revokedAfter, err := s.getSessionRevokedAfter(ctx, user.UID)
+	if err != nil {
+		log.Printf("id_token revocation lookup failed (uid=%s): %v", user.UID, err)
+		return true
+	}
+	if revokedAfter <= 0 {
+		return false
+	}
+	if user.IssuedAt <= 0 {
+		return true
+	}
+	return user.IssuedAt*1_000_000_000+999_999_999 < revokedAfter
+}
+
 func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleanPath := path.Clean("/" + r.URL.Path)
-		if s.Cfg.AuthMode == "firebase" && strings.HasPrefix(cleanPath, "/api/") {
-			switch r.Method {
-			case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		if s.Cfg.AuthMode == "firebase" {
+			checkCSRF := false
+			if strings.HasPrefix(cleanPath, "/api/") {
+				switch r.Method {
+				case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+					checkCSRF = true
+				}
+			} else if cleanPath == "/ws/voice" {
+				checkCSRF = true
+			}
+			if checkCSRF {
 				bearerAuthed := false
 				if s.Auth != nil {
 					if _, fromBearer, ok := s.Auth.UserFromRequestWithSource(r); ok && fromBearer {
@@ -650,27 +988,23 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 }
 
 func (s *Server) isTrustedOrigin(r *http.Request) bool {
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin") {
-		return true
-	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
 	if origin == "" {
-		return false
+		return strings.EqualFold(secFetchSite, "same-origin")
 	}
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
 	if strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") && u.Scheme != "https" {
-		hn := strings.ToLower(u.Hostname())
-		if hn != "localhost" && hn != "127.0.0.1" {
-			return false
-		}
+		return false
 	}
-	if strings.EqualFold(u.Host, r.Host) {
-		return true
+	allowedPatterns := sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins)
+	if len(allowedPatterns) == 0 {
+		return strings.EqualFold(u.Host, r.Host)
 	}
-	for _, allowed := range sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins) {
+	for _, allowed := range allowedPatterns {
 		if strings.EqualFold(u.Host, allowed) {
 			return true
 		}
@@ -678,22 +1012,33 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 	return false
 }
 
-const shelfboxCSP = "default-src 'self'; " +
-	"script-src 'self' https://www.gstatic.com https://apis.google.com https://www.googletagmanager.com blob:; " +
-	"style-src-elem 'self' https://fonts.googleapis.com; " +
-	"style-src-attr 'unsafe-inline'; " +
-	"img-src 'self' data: blob: https: https://www.google-analytics.com https://*.google-analytics.com https://*.googletagmanager.com; " +
-	"media-src 'self' blob:; " +
-	"worker-src 'self' blob:; " +
-	"connect-src 'self' wss: https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://www.google-analytics.com https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com; " +
-	"frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; " +
-	"object-src 'none'; " +
-	"base-uri 'self'; " +
-	"form-action 'self'; " +
-	"frame-ancestors 'none'; " +
-	"upgrade-insecure-requests"
+func (s *Server) contentSecurityPolicy() string {
+	var connectWS strings.Builder
+	for _, host := range sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins) {
+		connectWS.WriteString(" wss://")
+		connectWS.WriteString(host)
+		if !strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") {
+			connectWS.WriteString(" ws://")
+			connectWS.WriteString(host)
+		}
+	}
+	return "default-src 'self'; " +
+		"script-src 'self' https://www.gstatic.com https://apis.google.com https://www.googletagmanager.com; " +
+		"style-src-elem 'self'; " +
+		"style-src-attr 'none'; " +
+		"img-src 'self' data: blob: https://books.google.com https://books.googleusercontent.com https://*.googleusercontent.com https://*.ggpht.com https://covers.openlibrary.org https://*.mzstatic.com https://upload.wikimedia.org https://www.google-analytics.com https://*.google-analytics.com https://*.googletagmanager.com; " +
+		"media-src 'self' blob:; " +
+		"worker-src 'self'; " +
+		"connect-src 'self'" + connectWS.String() + " https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://www.google-analytics.com https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://*.googletagmanager.com; " +
+		"frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; " +
+		"object-src 'none'; " +
+		"base-uri 'self'; " +
+		"form-action 'self'; " +
+		"frame-ancestors 'none'; " +
+		"upgrade-insecure-requests"
+}
 
-func securityHeaders(next http.Handler) http.Handler {
+func securityHeaders(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -702,7 +1047,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), payment=(), usb=(), interest-cohort=()")
-		h.Set("Content-Security-Policy", shelfboxCSP)
+		h.Set("Content-Security-Policy", csp)
 		if auth.IsRequestHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 		}
@@ -741,6 +1086,14 @@ func writeStoreError(w http.ResponseWriter, err error) {
 }
 
 func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
-	return dec.Decode(dst)
+	body := http.MaxBytesReader(nil, r.Body, 512<<10)
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
 }

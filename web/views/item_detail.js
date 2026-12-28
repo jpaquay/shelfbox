@@ -1,4 +1,4 @@
-import { api, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, getScanConfig, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, getScanConfig, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tReadingStatus } from '../i18n.js';
 
@@ -52,7 +52,7 @@ export async function openItemModal(itemId, onChanged) {
 
     body.innerHTML = `
       <div class="modal-header">
-        <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <div class="modal-title-row">
           <h2 id="item-modal-title">${esc(it.title)}</h2>
           ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}
         </div>
@@ -69,16 +69,16 @@ export async function openItemModal(itemId, onChanged) {
           <div>
             ${coverSrc
               ? `<img src="${esc(coverSrc)}" alt="${esc(it.title)}" class="detail-cover" decoding="async">`
-              : `<div class="detail-cover cover-placeholder" style="display:flex;align-items:center;justify-content:center;"><strong>${esc(it.title)}</strong></div>`
+              : `<div class="detail-cover cover-placeholder cover-placeholder-center"><strong>${esc(it.title)}</strong></div>`
             }
-            ${demo ? '' : `<div style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.65rem;">
+            ${demo ? '' : `<div class="detail-cover-actions">
               <button type="button" class="btn btn-sm btn-blue" id="btn-reenrich-item">${esc(t('item.autoFetch'))}</button>
               <button type="button" class="btn btn-sm" id="btn-pick-cover-online">${esc(t('item.chooseCoverOnline'))}</button>
-              <label class="btn btn-sm" style="cursor:pointer;">
+              <label class="btn btn-sm file-btn-label">
                 ${esc(t('item.takeCoverPhoto'))}
                 <input type="file" id="input-camera-cover" class="sr-only" accept="image/*" capture="environment">
               </label>
-              <label class="btn btn-sm" style="cursor:pointer;">
+              <label class="btn btn-sm file-btn-label">
                 ${esc(t('item.uploadCustomCover'))}
                 <input type="file" id="input-custom-cover" class="sr-only" accept="image/*">
               </label>
@@ -87,7 +87,7 @@ export async function openItemModal(itemId, onChanged) {
           </div>
 
           <div>
-            <div style="display:flex;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.6rem;align-items:center;">
+            <div class="detail-badges-row">
               <span class="badge">${esc(tItemType(it.item_type))}</span>
               ${it.series_name ? (it.series_id
                 ? `<a href="#/series/${esc(it.series_id)}" class="badge badge-series-link" id="link-item-series">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''} ↗</a>`
@@ -100,32 +100,32 @@ export async function openItemModal(itemId, onChanged) {
             </div>
 
             <div class="star-picker" role="group" aria-label="${esc(t('item.ratingAria'))}">
-              <span class="muted" style="font-size:0.78rem;margin-right:0.25rem;">${esc(t('item.ratingLabel'))}</span>
+              <span class="muted star-picker-label">${esc(t('item.ratingLabel'))}</span>
               ${[1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn ${it.rating >= n ? 'on' : ''}" data-star="${n}" aria-pressed="${it.rating === n ? 'true' : 'false'}" aria-label="${esc(t('item.rateTitle', { n }))}" title="${esc(t('item.rateTitle', { n }))}" ${demo ? 'disabled' : ''}>★</button>`).join('')}
-              ${it.rating > 0 && !demo ? `<button type="button" class="btn btn-sm" data-star="0" style="padding:0.1rem 0.45rem;font-size:0.72rem;margin-left:0.25rem;">${esc(t('item.clearRating'))}</button>` : ''}
+              ${it.rating > 0 && !demo ? `<button type="button" class="btn btn-sm star-clear-btn" data-star="0">${esc(t('item.clearRating'))}</button>` : ''}
             </div>
 
-            <div id="online-cover-picker" style="display:none;margin-bottom:0.85rem;"></div>
+            <div id="online-cover-picker" class="online-cover-picker" hidden></div>
 
-            ${it.summary ? `<p style="margin-top:0;white-space:pre-line;">${esc(it.summary)}</p>` : `<p class="muted">${esc(t('item.noSummary'))}</p>`}
+            ${it.summary ? `<p class="detail-summary">${esc(it.summary)}</p>` : `<p class="muted">${esc(t('item.noSummary'))}</p>`}
 
-            <div style="padding:0.65rem;background:var(--surface-alt);border-radius:8px;margin-bottom:0.9rem;">
+            <div class="loan-box">
               ${it.loaned_to ? `
-                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">
+                <div class="loan-status-row">
                   <span>${tHtml('item.loanedToHtml', { name: it.loaned_to })}${it.loan_due_at ? esc(t('item.loanDue', { date: it.loan_due_at })) : ''}</span>
                   ${demo ? '' : `<button type="button" class="btn btn-sm btn-primary" id="btn-return-item">${esc(t('item.markReturned'))}</button>`}
                 </div>
-              ` : (demo ? `<div class="muted" style="font-size:0.82rem;">${esc(t('demo.readOnlyError'))}</div>` : `
-                <form id="loan-form" style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
-                  <input type="text" name="loaned_to" aria-label="${esc(t('item.loanPlaceholder'))}" placeholder="${esc(t('item.loanPlaceholder'))}" style="flex:1 1 150px;" required>
-                  <input type="date" name="loan_due_at" aria-label="${esc(t('item.loanDueAria'))}" style="width:auto;">
+              ` : (demo ? `<div class="muted demo-ro-sub">${esc(t('demo.readOnlyError'))}</div>` : `
+                <form id="loan-form" class="loan-form">
+                  <input type="text" name="loaned_to" aria-label="${esc(t('item.loanPlaceholder'))}" placeholder="${esc(t('item.loanPlaceholder'))}" class="loan-input-name" required>
+                  <input type="date" name="loan_due_at" aria-label="${esc(t('item.loanDueAria'))}" class="loan-input-date">
                   <button type="submit" class="btn btn-sm">${esc(t('item.loanOut'))}</button>
                 </form>
               `)}
             </div>
 
             <form id="edit-item-form" class="form-grid">
-              <fieldset ${demo ? 'disabled' : ''} style="border:0;margin:0;padding:0;display:contents;">
+              <fieldset ${demo ? 'disabled' : ''} class="fieldset-contents">
               <label class="field full">${esc(t('item.fieldTitle'))}
                 <input type="text" name="title" value="${esc(it.title)}" required>
               </label>
@@ -145,7 +145,7 @@ export async function openItemModal(itemId, onChanged) {
                 <input type="text" name="publisher" value="${esc(it.publisher)}">
               </label>
               <label class="field">${esc(t('item.fieldYear'))}
-                <input type="number" name="published_year" value="${it.published_year || ''}">
+                <input type="number" name="published_year" value="${esc(it.published_year || '')}">
               </label>
               <label class="field">${esc(t('item.fieldIsbn13'))}
                 <input type="text" name="isbn13" value="${esc(it.isbn13)}">
@@ -164,7 +164,7 @@ export async function openItemModal(itemId, onChanged) {
                 </select>
               </label>
               <label class="field">${esc(t('item.fieldRating'))}
-                <input type="number" name="rating" min="0" max="5" value="${it.rating || 0}">
+                <input type="number" name="rating" min="0" max="5" value="${esc(it.rating || 0)}">
               </label>
               <label class="field">${esc(t('item.fieldLocation'))}
                 <select name="location_id">
@@ -174,12 +174,12 @@ export async function openItemModal(itemId, onChanged) {
               </label>
               ${state.labels.length ? `
                 <div class="full">
-                  <span style="font-size:0.8rem;font-weight:600;color:var(--text-muted);display:block;margin-bottom:0.3rem;">${esc(t('item.labelsHeading'))}</span>
-                  <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+                  <span class="labels-group-heading">${esc(t('item.labelsHeading'))}</span>
+                  <div class="labels-pill-list">
                     ${state.labels.map((lb) => `
-                      <label style="display:inline-flex;align-items:center;gap:0.3rem;padding:0.2rem 0.5rem;border:1px solid var(--border);border-radius:999px;font-size:0.8rem;cursor:pointer;">
+                      <label class="label-check-pill">
                         <input type="checkbox" name="label_ids" value="${esc(lb.id)}" ${labelSet.has(lb.id) ? 'checked' : ''}>
-                        <span class="label-dot" style="background:${esc(safeColor(lb.color))};margin:0;"></span>${esc(lb.name)}
+                        <span class="label-dot label-dot-pill" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
                       </label>
                     `).join('')}
                   </div>
@@ -191,9 +191,9 @@ export async function openItemModal(itemId, onChanged) {
               <label class="field full">${esc(t('item.fieldPersonalNotes'))}
                 <textarea name="notes">${esc(it.notes)}</textarea>
               </label>
-              <div class="full" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-top:0.35rem;">
+              <div class="full detail-form-actions">
                 ${demo
-                  ? `<span class="muted" style="font-size:0.8rem;">${esc(t('demo.readOnlyBadge'))}</span>`
+                  ? `<span class="muted detail-ro-tag">${esc(t('demo.readOnlyBadge'))}</span>`
                   : `<button type="button" class="btn btn-danger" id="btn-delete-item">${esc(t('item.deleteItem'))}</button>
                 <button type="submit" class="btn btn-primary">${esc(t('item.saveChanges'))}</button>`}
               </div>
@@ -203,12 +203,12 @@ export async function openItemModal(itemId, onChanged) {
         </div>
       </div>
     `;
+    applyDynamicVisuals(body);
 
     const detailImg = body.querySelector('img.detail-cover');
     detailImg?.addEventListener('error', () => {
       const ph = document.createElement('div');
-      ph.className = 'detail-cover cover-placeholder';
-      ph.style.cssText = 'display:flex;align-items:center;justify-content:center;';
+      ph.className = 'detail-cover cover-placeholder cover-placeholder-center';
       const strong = document.createElement('strong');
       strong.textContent = it.title || '';
       ph.appendChild(strong);
@@ -301,8 +301,8 @@ export async function openItemModal(itemId, onChanged) {
       const btn = e.currentTarget;
       const box = document.getElementById('online-cover-picker');
       btn.disabled = true;
-      box.style.display = 'block';
-      box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('item.searchingCovers'))}</div>`;
+      box.hidden = false;
+      box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.searchingCovers'))}</div>`;
       try {
         const qs = new URLSearchParams({
           isbn: it.isbn13 || it.isbn10 || '',
@@ -315,12 +315,12 @@ export async function openItemModal(itemId, onChanged) {
         const res = await api('/api/lookup?' + qs.toString());
         const withCovers = (res.matches || []).filter((m) => safeHttpUrl(m.cover_url));
         if (!withCovers.length) {
-          box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('item.noCoversOnline'))}</div>`;
+          box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.noCoversOnline'))}</div>`;
           btn.disabled = false;
           return;
         }
         box.innerHTML = `
-          <div style="font-size:0.78rem;font-weight:600;margin-bottom:0.4rem;">${esc(t('item.clickCoverApply'))}</div>
+          <div class="picker-heading">${esc(t('item.clickCoverApply'))}</div>
           <div class="cover-picker-grid">
             ${withCovers.map((m, idx) => `
               <button type="button" class="cover-pick-opt" data-pick-idx="${idx}" title="${esc(m.title)} (${esc(m.source)})">
@@ -354,7 +354,7 @@ export async function openItemModal(itemId, onChanged) {
           });
         });
       } catch (err) {
-        box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('item.lookupFailed', { error: err.message }))}</div>`;
+        box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.lookupFailed', { error: err.message }))}</div>`;
       }
       btn.disabled = false;
     });
@@ -536,22 +536,22 @@ export function openAddItemModal(defaults = {}, onCreated) {
       <button type="button" class="btn btn-sm" id="btn-close-add-modal">${esc(t('item.close'))}</button>
     </div>
     <div class="modal-content">
-      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.85rem;padding:0.7rem;background:var(--surface-alt);border-radius:8px;">
-        <input type="text" id="quick-isbn-input" placeholder="${esc(t('item.quickSearchPlaceholder'))}" style="flex:1 1 200px;">
+      <div class="quick-search-bar">
+        <input type="text" id="quick-isbn-input" aria-label="${esc(t('item.quickSearchPlaceholder'))}" placeholder="${esc(t('item.quickSearchPlaceholder'))}" class="quick-search-input">
         <button type="button" class="btn btn-blue" id="btn-isbn-lookup">${esc(t('item.searchCatalogBtn'))}</button>
         ${supportsBarcode ? `<button type="button" class="btn" id="btn-live-barcode">${esc(t('item.liveBarcodeBtn'))}</button>` : ''}
-        <label class="btn" style="cursor:pointer;">
+        <label class="btn file-btn-label">
           ${esc(t('item.photoBarcodeBtn'))}
           <input type="file" id="input-quick-photo" class="sr-only" accept="image/*" capture="environment">
         </label>
       </div>
 
-      <div id="barcode-scanner-box" style="display:none;margin-bottom:0.85rem;padding:0.65rem;border:1px solid var(--border);border-radius:8px;background:#0f172a;text-align:center;">
-        <video id="barcode-video" autoplay playsinline muted style="max-width:100%;max-height:220px;border-radius:6px;display:block;margin:0 auto 0.5rem;"></video>
+      <div id="barcode-scanner-box" class="barcode-scanner-box" hidden>
+        <video id="barcode-video" class="barcode-video" autoplay playsinline muted></video>
         <button type="button" class="btn btn-sm" id="btn-stop-barcode">${esc(t('item.stopCameraBtn'))}</button>
       </div>
 
-      <div id="quick-matches" class="match-list" style="margin-bottom:0.85rem;"></div>
+      <div id="quick-matches" class="match-list quick-matches-list"></div>
 
       <form id="add-item-form" class="form-grid">
         <label class="field full">${esc(t('item.fieldTitleReq'))}
@@ -597,22 +597,22 @@ export function openAddItemModal(defaults = {}, onCreated) {
           <div class="custom-cover-row">
             <img id="add-cover-preview" class="add-cover-preview" alt="" hidden>
             <div class="row-actions">
-              <label class="btn btn-sm" style="cursor:pointer;">
+              <label class="btn btn-sm file-btn-label">
                 ${esc(t('item.takeCoverPhoto'))}
                 <input type="file" id="input-add-camera-cover" class="sr-only" accept="image/*" capture="environment">
               </label>
-              <label class="btn btn-sm" style="cursor:pointer;">
+              <label class="btn btn-sm file-btn-label">
                 ${esc(t('item.uploadCustomCover'))}
                 <input type="file" id="input-add-upload-cover" class="sr-only" accept="image/*">
               </label>
               <button type="button" class="btn btn-sm btn-danger" id="btn-clear-add-cover" hidden>${esc(t('item.clearCoverPhoto'))}</button>
             </div>
           </div>
-          <div id="add-cover-status" class="muted" style="font-size:0.76rem;" hidden></div>
+          <div id="add-cover-status" class="muted add-cover-status" hidden></div>
         </div>
         <input type="hidden" name="cover_source_url" value="">
         <input type="hidden" name="published_year" value="">
-        <div class="full" style="display:flex;justify-content:flex-end;gap:0.5rem;">
+        <div class="full row-actions-end">
           <button type="submit" class="btn btn-primary">${esc(t('item.addSubmitBtn'))}</button>
         </div>
       </form>
@@ -688,7 +688,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     const box = document.getElementById('barcode-scanner-box');
     const video = document.getElementById('barcode-video');
     if (video) video.srcObject = null;
-    if (box) box.style.display = 'none';
+    if (box) box.hidden = true;
   };
 
   modal.addEventListener('close', () => {
@@ -720,7 +720,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
       try {
         barcodeStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
         video.srcObject = barcodeStream;
-        box.style.display = 'block';
+        box.hidden = false;
         const detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a'] });
         const scanTick = async () => {
           if (!barcodeStream) return;
@@ -752,7 +752,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
   const applyMatches = (matches) => {
     const box = document.getElementById('quick-matches');
     if (!matches || !matches.length) {
-      box.innerHTML = `<div class="muted" style="font-size:0.82rem;">${esc(t('item.noCatalogMatches'))}</div>`;
+      box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.noCatalogMatches'))}</div>`;
       return;
     }
     box.innerHTML = matches.map((m, idx) => {

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"image"
-	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
@@ -20,6 +19,7 @@ import (
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
+	xdraw "golang.org/x/image/draw"
 )
 
 const (
@@ -145,62 +145,7 @@ func resizeImageFit(src image.Image, maxW, maxH int) image.Image {
 	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	xRatio := float64(srcW) / float64(dstW)
-	yRatio := float64(srcH) / float64(dstH)
-	for dy := 0; dy < dstH; dy++ {
-		sy := (float64(dy)+0.5)*yRatio - 0.5
-		if sy < 0 {
-			sy = 0
-		}
-		y0 := int(math.Floor(sy))
-		y1 := y0 + 1
-		if y0 >= srcH {
-			y0 = srcH - 1
-		}
-		if y1 >= srcH {
-			y1 = srcH - 1
-		}
-		wy := sy - float64(y0)
-		for dx := 0; dx < dstW; dx++ {
-			sx := (float64(dx)+0.5)*xRatio - 0.5
-			if sx < 0 {
-				sx = 0
-			}
-			x0 := int(math.Floor(sx))
-			x1 := x0 + 1
-			if x0 >= srcW {
-				x0 = srcW - 1
-			}
-			if x1 >= srcW {
-				x1 = srcW - 1
-			}
-			wx := sx - float64(x0)
-
-			r00, g00, b00, a00 := src.At(b.Min.X+x0, b.Min.Y+y0).RGBA()
-			r10, g10, b10, a10 := src.At(b.Min.X+x1, b.Min.Y+y0).RGBA()
-			r01, g01, b01, a01 := src.At(b.Min.X+x0, b.Min.Y+y1).RGBA()
-			r11, g11, b11, a11 := src.At(b.Min.X+x1, b.Min.Y+y1).RGBA()
-
-			interp := func(c00, c10, c01, c11 uint32) uint8 {
-				top := float64(c00)*(1-wx) + float64(c10)*wx
-				bot := float64(c01)*(1-wx) + float64(c11)*wx
-				v := (top*(1-wy) + bot*wy) / 257.0
-				if v < 0 {
-					return 0
-				}
-				if v > 255 {
-					return 255
-				}
-				return uint8(math.Round(v))
-			}
-			dst.SetRGBA(dx, dy, color.RGBA{
-				R: interp(r00, r10, r01, r11),
-				G: interp(g00, g10, g01, g11),
-				B: interp(b00, b10, b01, b11),
-				A: interp(a00, a10, a01, a11),
-			})
-		}
-	}
+	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, xdraw.Over, nil)
 	return dst
 }
 

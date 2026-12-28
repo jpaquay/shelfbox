@@ -222,10 +222,17 @@ func VertexModelResource(project, location, model string) string {
 	}
 	raw := strings.TrimSpace(model)
 	if strings.HasPrefix(raw, "projects/") {
-		return raw
+		// Only accept full resource names scoped to the exact target project and publisher path.
+		prefix := fmt.Sprintf("projects/%s/locations/", proj)
+		if !strings.HasPrefix(raw, prefix) || !strings.Contains(raw, "/publishers/google/models/") {
+			return ""
+		}
+		if idx := strings.LastIndex(raw, "/publishers/google/models/"); idx >= 0 {
+			raw = raw[idx+len("/publishers/google/models/"):]
+		}
 	}
 	m := cleanModelID(raw)
-	if proj == "" || m == "" {
+	if proj == "" || m == "" || strings.ContainsAny(m, "/\\?#") {
 		return ""
 	}
 	return fmt.Sprintf("projects/%s/locations/%s/publishers/google/models/%s", proj, loc, m)

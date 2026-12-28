@@ -100,33 +100,6 @@ func pickCandidateISBN(edited ItemInput) string {
 	return isbn10
 }
 
-func sanitizeFTSQuery(q string) string {
-	var cleaned strings.Builder
-	cleaned.Grow(len(q))
-	for _, r := range q {
-		if r == '"' {
-			continue
-		}
-		if r < 0x20 || r == 0x7f {
-			cleaned.WriteByte(' ')
-			continue
-		}
-		cleaned.WriteRune(r)
-	}
-	fields := strings.Fields(cleaned.String())
-	if len(fields) == 0 {
-		return ""
-	}
-	var terms []string
-	for _, f := range fields {
-		f = strings.TrimSpace(f)
-		if f != "" && hasAlnum(f) {
-			terms = append(terms, `"`+f+`"*`)
-		}
-	}
-	return strings.Join(terms, " AND ")
-}
-
 func (s *SQLiteStore) ensureSeriesTx(ctx context.Context, tx *sql.Tx, seriesName, itemType, publisher string) (string, error) {
 	seriesName = strings.TrimSpace(seriesName)
 	if seriesName == "" {
@@ -179,7 +152,7 @@ func (s *SQLiteStore) setItemLabelsTx(ctx context.Context, tx *sql.Tx, itemID st
 
 // CreateItem inserts a new book or comic strip into SQLite, linking series and labels.
 func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, error) {
-	title := strings.TrimSpace(in.Title)
+	title := truncateRunes(in.Title, maxItemTitleRunes)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
 	}
@@ -231,29 +204,29 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 	`,
 		id,
 		title,
-		strings.TrimSpace(in.Subtitle),
+		truncateRunes(in.Subtitle, maxItemTitleRunes),
 		itemType,
 		nullIfEmpty(seriesID),
-		strings.TrimSpace(in.SeriesName),
-		strings.TrimSpace(in.VolumeNumber),
+		truncateRunes(in.SeriesName, maxItemMetaRunes),
+		truncateRunes(in.VolumeNumber, 64),
 		volSortVal,
-		strings.TrimSpace(in.Authors),
-		strings.TrimSpace(in.Illustrators),
-		strings.TrimSpace(in.Publisher),
+		truncateRunes(in.Authors, maxItemMetaRunes),
+		truncateRunes(in.Illustrators, maxItemMetaRunes),
+		truncateRunes(in.Publisher, maxItemMetaRunes),
 		in.PublishedYear,
 		isbn10,
 		isbn13,
-		strings.ToLower(strings.TrimSpace(in.Language)),
+		strings.ToLower(truncateRunes(in.Language, 16)),
 		in.PageCount,
-		strings.TrimSpace(in.Summary),
-		strings.TrimSpace(in.Notes),
+		truncateRunes(in.Summary, maxItemSummaryRunes),
+		truncateRunes(in.Notes, maxItemNotesRunes),
 		nullIfEmpty(in.LocationID),
 		readingStatus,
 		rating,
-		strings.TrimSpace(in.LoanedTo),
+		truncateRunes(in.LoanedTo, maxItemMetaRunes),
 		strings.TrimSpace(in.LoanedAt),
 		strings.TrimSpace(in.LoanDueAt),
-		strings.TrimSpace(in.CoverSourceURL),
+		truncateRunes(in.CoverSourceURL, 2048),
 		enrichStatus,
 		nullIfEmpty(in.ScanCandidateID),
 		now,
@@ -275,7 +248,7 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 
 // UpdateItem updates all mutable fields of an existing item.
 func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (*Item, error) {
-	title := strings.TrimSpace(in.Title)
+	title := truncateRunes(in.Title, maxItemTitleRunes)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
 	}
@@ -325,30 +298,30 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 		WHERE id = ?
 	`,
 		title,
-		strings.TrimSpace(in.Subtitle),
+		truncateRunes(in.Subtitle, maxItemTitleRunes),
 		itemType,
 		nullIfEmpty(seriesID),
-		strings.TrimSpace(in.SeriesName),
-		strings.TrimSpace(in.VolumeNumber),
+		truncateRunes(in.SeriesName, maxItemMetaRunes),
+		truncateRunes(in.VolumeNumber, 64),
 		volSortVal,
-		strings.TrimSpace(in.Authors),
-		strings.TrimSpace(in.Illustrators),
-		strings.TrimSpace(in.Publisher),
+		truncateRunes(in.Authors, maxItemMetaRunes),
+		truncateRunes(in.Illustrators, maxItemMetaRunes),
+		truncateRunes(in.Publisher, maxItemMetaRunes),
 		in.PublishedYear,
 		isbn10,
 		isbn13,
-		strings.ToLower(strings.TrimSpace(in.Language)),
+		strings.ToLower(truncateRunes(in.Language, 16)),
 		in.PageCount,
-		strings.TrimSpace(in.Summary),
-		strings.TrimSpace(in.Notes),
+		truncateRunes(in.Summary, maxItemSummaryRunes),
+		truncateRunes(in.Notes, maxItemNotesRunes),
 		nullIfEmpty(in.LocationID),
 		readingStatus,
 		rating,
-		strings.TrimSpace(in.LoanedTo),
+		truncateRunes(in.LoanedTo, maxItemMetaRunes),
 		strings.TrimSpace(in.LoanedAt),
 		strings.TrimSpace(in.LoanDueAt),
-		strings.TrimSpace(in.CoverSourceURL),
-		strings.TrimSpace(in.CoverSourceURL),
+		truncateRunes(in.CoverSourceURL, 2048),
+		truncateRunes(in.CoverSourceURL, 2048),
 		enrichStatus,
 		nowRFC3339(),
 		id,

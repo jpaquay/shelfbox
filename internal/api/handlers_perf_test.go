@@ -312,3 +312,88 @@ func TestBackupDBStripsGeminiAPIKeyAndEnrichMissingCaps(t *testing.T) {
 		t.Fatalf("expected JSON error response, got %q", e2.Header.Get("Content-Type"))
 	}
 }
+
+func BenchmarkStaticAssetGzipServing(b *testing.B) {
+	tmp := b.TempDir()
+	store, err := db.Open(context.Background(), filepath.Join(tmp, "bench.db"))
+	if err != nil {
+		b.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	srv := NewServer(config.Config{AuthMode: "none", StorageBackend: "sqlite", DataDir: tmp}, store, nil, nil, nil)
+	srv.staticAssets = map[string]staticAssetEntry{
+		"styles.css": {
+			raw:         bytes.Repeat([]byte("body{color:#111;margin:0;}\n"), 2000),
+			gzipData:    gzipBytes(bytes.Repeat([]byte("body{color:#111;margin:0;}\n"), 2000)),
+			etag:        `"benchcss123"`,
+			contentType: "text/css; charset=utf-8",
+		},
+	}
+	srv.assetHashes = map[string]string{"styles.css": "bench123"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/styles.css?v=bench123", nil)
+		req.Header.Set("Accept-Encoding", "gzip, br")
+		rec := httptest.NewRecorder()
+		srv.handleStatic(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("unexpected status %d", rec.Code)
+		}
+	}
+}
+
+func BenchmarkResizeImageFit(b *testing.B) {
+	src := image.NewRGBA(image.Rect(0, 0, 1600, 2400))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out := resizeImageFit(src, maxCoverWidth, maxCoverHeight)
+		if out.Bounds().Dx() > maxCoverWidth {
+			b.Fatalf("unexpected width %d", out.Bounds().Dx())
+		}
+	}
+}
+
+func BenchmarkListItemsSQLite(b *testing.B) {
+	tmp := b.TempDir()
+	store, err := db.Open(context.Background(), filepath.Join(tmp, "bench_items.db"))
+	if err != nil {
+		b.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	for i := 0; i < 200; i++ {
+		_, err := store.CreateItem(ctx, db.ItemInput{
+			Title:         "Spirou et Fantasio",
+			SeriesName:    "Spirou",
+			VolumeNumber:  "1",
+			ItemType:      "comic",
+			ReadingStatus: "read",
+		})
+		if err != nil {
+			b.Fatalf("CreateItem: %v", err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		items, _, err := store.ListItems(ctx, db.ItemFilter{Query: "Spirou", Limit: 50})
+		if err != nil || len(items) == 0 {
+			b.Fatalf("ListItems failed: len=%d err=%v", len(items), err)
+		}
+	}
+}
+
+func BenchmarkSanitizeCSVCell(b *testing.B) {
+	inputs := []string{"Normal Title", "=cmd|' /C calc'!A0", " \t+1234", "\ufeff=HYPERLINK(\"x\")"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = sanitizeCSVCell(inputs[i%len(inputs)])
+	}
+}

@@ -32,10 +32,14 @@ const (
 )
 
 var (
-	geminiKeyFormatRe  = regexp.MustCompile(`^AIza[A-Za-z0-9_-]{26,60}$`)
-	geminiKeyRedactRe  = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
-	oauthTokenRedactRe = regexp.MustCompile(`ya29\.[A-Za-z0-9_.-]{16,}`)
-	bearerRedactRe     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*`)
+	geminiKeyFormatRe     = regexp.MustCompile(`^AIza[A-Za-z0-9_-]{26,60}$`)
+	geminiKeyRedactRe     = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
+	oauthTokenRedactRe    = regexp.MustCompile(`ya29\.[A-Za-z0-9_.-]{16,}`)
+	refreshTokenRedactRe  = regexp.MustCompile(`1//[A-Za-z0-9_-]{20,}`)
+	bearerRedactRe        = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*`)
+	jwtRedactRe           = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	sessionCookieRedactRe = regexp.MustCompile(`(?i)\bshelfbox_session=[^;\s,"']+`)
+	pemKeyRedactRe        = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
 // KeyVault encrypts and decrypts per-user secrets (e.g. Gemini API keys) using
@@ -214,13 +218,17 @@ func Fingerprint(apiKey string) string {
 	return apiKey[:4] + "…" + apiKey[len(apiKey)-4:]
 }
 
-// RedactSecrets strips Google API keys and OAuth bearer/access tokens from error messages and logs.
+// RedactSecrets strips Google API keys, OAuth/JWT tokens, session cookies, and PEM private keys from error messages and logs.
 func RedactSecrets(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = pemKeyRedactRe.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = geminiKeyRedactRe.ReplaceAllString(s, "[REDACTED_API_KEY]")
 	s = oauthTokenRedactRe.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	s = refreshTokenRedactRe.ReplaceAllString(s, "[REDACTED_TOKEN]")
 	s = bearerRedactRe.ReplaceAllString(s, "Bearer [REDACTED_TOKEN]")
+	s = jwtRedactRe.ReplaceAllString(s, "[REDACTED_JWT]")
+	s = sessionCookieRedactRe.ReplaceAllString(s, "shelfbox_session=[REDACTED_SESSION]")
 	return s
 }

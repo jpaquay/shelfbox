@@ -88,6 +88,12 @@ func TestGCSObjectKeyScoping(t *testing.T) {
 	if keyShared != "shared/covers/abc123.jpg" {
 		t.Fatalf("expected shared/covers/abc123.jpg, got %q", keyShared)
 	}
+
+	for _, badUID := range []string{"../other", "a/b", "uid\\x"} {
+		if _, err := g.objectKey(db.WithUserID(context.Background(), badUID), KindCovers, "c.jpg"); err == nil {
+			t.Fatalf("expected error for invalid uid %q", badUID)
+		}
+	}
 }
 
 func TestLocalStoreStreamAndConcurrentPut(t *testing.T) {

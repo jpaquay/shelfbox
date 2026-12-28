@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -115,6 +117,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			tier := ""
 			if body.VerifyKey == nil || *body.VerifyKey {
+				if s.KeyTestLimiter != nil {
+					keyID := db.UserIDFromContext(r.Context())
+					if keyID == "" || keyID == db.DefaultUserID {
+						keyID = "ip:" + clientIPFromRequest(r)
+					}
+					if !s.KeyTestLimiter.Allow("testkey:" + keyID) {
+						writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many API key verification attempts. Please wait before trying again.")
+						return
+					}
+				}
 				probe := vision.ProbeGeminiAPIKey(r.Context(), rawKey, s.ProbeBaseURL)
 				if !probe.Valid {
 					writeCodeError(w, http.StatusBadRequest, probe.Code, probe.Message)
@@ -262,15 +274,21 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	}
 	_, keySource, _, _, _ := s.resolveGeminiConfig(r.Context())
 	capped := len(ids) >= limit
-	if keySource != "settings" && s.Cfg.ServerDailyEnrichCap > 0 && len(ids) > 0 {
-		allowed := s.Enrich.ReserveDailyBulk(s.Cfg.ServerDailyEnrichCap, len(ids))
-		if allowed == 0 {
+	if keySource != "settings" && len(ids) > 0 {
+		if s.Cfg.ServerDailyEnrichCap == 0 {
 			writeCodeError(w, http.StatusTooManyRequests, "SERVER_DAILY_CAP_REACHED", "Daily server bulk enrichment cap reached. Connect your own Gemini API key in Settings or try again tomorrow.")
 			return
 		}
-		if allowed < len(ids) {
-			ids = ids[:allowed]
-			capped = true
+		if s.Cfg.ServerDailyEnrichCap > 0 {
+			allowed := s.Enrich.ReserveDailyBulk(s.Cfg.ServerDailyEnrichCap, len(ids))
+			if allowed == 0 {
+				writeCodeError(w, http.StatusTooManyRequests, "SERVER_DAILY_CAP_REACHED", "Daily server bulk enrichment cap reached. Connect your own Gemini API key in Settings or try again tomorrow.")
+				return
+			}
+			if allowed < len(ids) {
+				ids = ids[:allowed]
+				capped = true
+			}
 		}
 	}
 	for _, id := range ids {
@@ -474,6 +492,10 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 			writeCodeError(w, http.StatusUnprocessableEntity, "NO_BOOKS_DETECTED", "No book, comic cover, or ISBN barcode detected in this photo. Please take a clearer shot.")
 			return
 		}
+		// If the client aborted mid-flight after upstream AI dispatch, still charge quota.
+		if r.Context().Err() != nil {
+			commitUsage()
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -552,9 +574,11 @@ func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return s
 	}
-	trimmed := strings.TrimLeft(s, " \t\r\n")
+	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r < 0x20 || r == '\ufeff'
+	})
 	first := s[0]
-	if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' ||
+	if first == '=' || first == '+' || first == '-' || first == '@' || first < 0x20 ||
 		(len(trimmed) > 0 && (trimmed[0] == '=' || trimmed[0] == '+' || trimmed[0] == '-' || trimmed[0] == '@')) {
 		return "'" + s
 	}
@@ -594,9 +618,28 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
+	if s.BackupLimiter != nil {
+		keyID := db.UserIDFromContext(r.Context())
+		if keyID == "" || keyID == db.DefaultUserID {
+			keyID = "ip:" + clientIPFromRequest(r)
+		}
+		if !s.BackupLimiter.Allow("backup:" + keyID) {
+			writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many database backup requests. Please wait before trying again.")
+			return
+		}
+	}
+	if s.backupSem != nil {
+		select {
+		case s.backupSem <- struct{}{}:
+			defer func() { <-s.backupSem }()
+		default:
+			writeCodeError(w, http.StatusServiceUnavailable, "BACKUP_BUSY", "A database backup is already in progress. Please try again shortly.")
+			return
+		}
+	}
 	tmpDir := strings.TrimSpace(s.Cfg.DataDir)
 	if tmpDir != "" {
-		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -615,10 +658,13 @@ func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	_ = os.Chmod(tmpFile, 0o600)
 	if err := db.StripSettingFromSQLiteFile(r.Context(), tmpFile, settingGeminiKey, settingGeminiFingerprint, settingGeminiTier, settingGeminiKeyStatus); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to sanitize database backup")
 		return
 	}
+	_ = os.Chmod(tmpFile, 0o600)
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 	w.Header().Set("Content-Type", "application/x-sqlite3")
 	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-backup.db"`)
 	http.ServeFile(w, r, tmpFile)

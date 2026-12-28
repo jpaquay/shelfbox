@@ -1,12 +1,11 @@
-import en from './locales/en.js';
-import fr from './locales/fr.js';
-
 export const STORAGE_LOCALE = 'shelfbox-locale';
 export const SUPPORTED_LOCALES = ['en', 'fr'];
 
-const DICTIONARIES = { en, fr };
+const DICTIONARIES = {};
+const LOADING_LOCALES = new Map();
 
 let currentLocale = detectInitialLocale();
+let storageListenerBound = false;
 
 function normalizeLocale(raw) {
   if (!raw || typeof raw !== 'string') return '';
@@ -36,15 +35,33 @@ export function detectInitialLocale() {
   return 'en';
 }
 
+async function ensureLocaleLoaded(loc) {
+  const code = normalizeLocale(loc) || 'en';
+  if (DICTIONARIES[code]) return DICTIONARIES[code];
+  if (LOADING_LOCALES.has(code)) return LOADING_LOCALES.get(code);
+
+  const p = (code === 'fr' ? import('./locales/fr.js') : import('./locales/en.js'))
+    .then((mod) => {
+      DICTIONARIES[code] = mod.default || {};
+      return DICTIONARIES[code];
+    })
+    .finally(() => {
+      LOADING_LOCALES.delete(code);
+    });
+  LOADING_LOCALES.set(code, p);
+  return p;
+}
+
 export function getLocale() {
   return currentLocale;
 }
 
 export function t(key, vars = {}, { escapeHtmlVars = false } = {}) {
-  const dict = DICTIONARIES[currentLocale] || DICTIONARIES.en;
+  const dict = DICTIONARIES[currentLocale] || DICTIONARIES.en || {};
+  const fallbackDict = DICTIONARIES.en || {};
   let str = Object.prototype.hasOwnProperty.call(dict, key)
     ? dict[key]
-    : (Object.prototype.hasOwnProperty.call(DICTIONARIES.en, key) ? DICTIONARIES.en[key] : key);
+    : (Object.prototype.hasOwnProperty.call(fallbackDict, key) ? fallbackDict[key] : key);
 
   if (vars && typeof vars === 'object') {
     for (const [k, v] of Object.entries(vars)) {
@@ -107,10 +124,12 @@ export function applyStaticTranslations(root = document) {
   if (popoverLbl) popoverLbl.textContent = t('locale.name');
 }
 
-export function setLocale(localeOrToggle, { persist = true, notify = true } = {}) {
+export async function setLocale(localeOrToggle, { persist = true, notify = true } = {}) {
   const next = localeOrToggle === 'toggle'
     ? (currentLocale === 'fr' ? 'en' : 'fr')
     : (normalizeLocale(localeOrToggle) || 'en');
+
+  await ensureLocaleLoaded(next);
 
   const changed = next !== currentLocale;
   currentLocale = next;
@@ -135,24 +154,32 @@ export function setLocale(localeOrToggle, { persist = true, notify = true } = {}
   return next;
 }
 
-export function initLocale() {
+export async function initLocale() {
   currentLocale = detectInitialLocale();
+  await ensureLocaleLoaded(currentLocale);
   if (typeof document !== 'undefined') {
     document.documentElement.lang = currentLocale;
     document.title = t('app.pageTitle');
     applyStaticTranslations(document);
   }
 
-  document.getElementById('btn-locale-toggle')?.addEventListener('click', () => setLocale('toggle'));
+  const toggleBtn = document.getElementById('btn-locale-toggle');
+  if (toggleBtn && !toggleBtn.dataset.localeBound) {
+    toggleBtn.dataset.localeBound = '1';
+    toggleBtn.addEventListener('click', () => setLocale('toggle'));
+  }
 
-  window.addEventListener('storage', (e) => {
-    if (e.key === STORAGE_LOCALE) {
-      const next = detectInitialLocale();
-      if (next !== currentLocale) {
-        setLocale(next, { persist: false, notify: true });
+  if (!storageListenerBound && typeof window !== 'undefined') {
+    storageListenerBound = true;
+    window.addEventListener('storage', (e) => {
+      if (e.key === STORAGE_LOCALE) {
+        const next = detectInitialLocale();
+        if (next !== currentLocale) {
+          setLocale(next, { persist: false, notify: true });
+        }
       }
-    }
-  });
+    });
+  }
 }
 
 export function tItemType(type) {

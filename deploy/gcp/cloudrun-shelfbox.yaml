@@ -14,8 +14,8 @@ spec:
         run.googleapis.com/sessionAffinity: "true"
         run.googleapis.com/startup-cpu-boost: "true"
     spec:
-      containerConcurrency: 80
-      timeoutSeconds: 3600
+      containerConcurrency: 20
+      timeoutSeconds: 900
       serviceAccountName: shelfbox-run@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
       containers:
         - image: europe-west1-docker.pkg.dev/YOUR_CICD_PROJECT_ID/shelfbox/shelfbox:latest
@@ -25,7 +25,7 @@ spec:
           resources:
             limits:
               cpu: "1"
-              memory: 512Mi
+              memory: 1Gi
           env:
             - name: STORAGE_BACKEND
               value: firestore
@@ -128,7 +128,7 @@ spec:
             - name: VISION_SINGLE_TRIAGE_TIMEOUT_SEC
               value: "8"
             - name: HTTP_WRITE_TIMEOUT_SEC
-              value: "240"
+              value: "60"
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:
@@ -148,6 +148,10 @@ spec:
           startupProbe:
             httpGet:
               path: /healthz
+              port: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
               port: 8080
           livenessProbe:
             httpGet:

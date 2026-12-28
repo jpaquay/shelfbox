@@ -1,15 +1,8 @@
-import { api, coverImgUrl, esc, prefersReducedMotion, safeColor, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs, isAbortError } from '../app.js';
+import { api, applyDynamicVisuals, coverImgUrl, esc, prefersReducedMotion, safeColor, state, toast, navigate, openItemDetail, openQuickAdd, refreshRefs, isAbortError } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
-const COVER_PALETTES = [
-  { bg: 'linear-gradient(145deg, #3b2621 0%, #6d3b2e 100%)', spine: '#c2410c', fg: '#fef3c7' },
-  { bg: 'linear-gradient(145deg, #172554 0%, #1e3a8a 100%)', spine: '#3b82f6', fg: '#eff6ff' },
-  { bg: 'linear-gradient(145deg, #14332a 0%, #1f5141 100%)', spine: '#10b981', fg: '#ecfdf5' },
-  { bg: 'linear-gradient(145deg, #3b2f1e 0%, #6b4f28 100%)', spine: '#f59e0b', fg: '#fffbeb' },
-  { bg: 'linear-gradient(145deg, #311d3f 0%, #522b5b 100%)', spine: '#c084fc', fg: '#faf5ff' },
-  { bg: 'linear-gradient(145deg, #1f242d 0%, #334155 100%)', spine: '#94a3b8', fg: '#f8fafc' },
-];
+const COVER_PALETTE_COUNT = 6;
 
 const MAX_ENRICH_POLLS = 15;
 
@@ -18,22 +11,22 @@ let collectionFetchController = null;
 let searchDebounceTimer = null;
 let lastTotal = 0;
 
-function hashPalette(seed) {
+function hashPaletteIndex(seed) {
   let h = 0;
   const s = String(seed || 'shelfbox');
   for (let i = 0; i < s.length; i++) {
     h = (h * 31 + s.charCodeAt(i)) >>> 0;
   }
-  return COVER_PALETTES[h % COVER_PALETTES.length];
+  return h % COVER_PALETTE_COUNT;
 }
 
 function renderPlaceholderCover(it) {
-  const pal = hashPalette(it.series_name || it.publisher || it.title);
+  const palIdx = hashPaletteIndex(it.series_name || it.publisher || it.title);
   const typeTag = tItemTypeShort(it.item_type);
   const sub = it.authors || it.illustrators || it.publisher || '';
   return `
-    <div class="cover-spine-art" style="background:${pal.bg};color:${pal.fg};">
-      <div class="cover-spine-binding" style="background:${pal.spine};"></div>
+    <div class="cover-spine-art cover-pal-${palIdx}">
+      <div class="cover-spine-binding"></div>
       <div class="cover-spine-inner">
         <div class="cover-spine-top">
           <span class="cover-spine-type">${esc(typeTag)}</span>
@@ -98,7 +91,7 @@ function renderStatsAndProgressHTML(st, f) {
             ${st.missing_covers && !isDemoMode() ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
           </div>
         </div>
-        <div class="progress-track" role="progressbar" aria-label="${esc(t('collection.statCovers', { pct: coverPct }))}" aria-valuenow="${coverPct}" aria-valuemin="0" aria-valuemax="100" style="margin:0.35rem 0 0;height:6px;"><div class="progress-fill" style="width:${coverPct}%"></div></div>
+        <div class="progress-track cover-progress-track" role="progressbar" aria-label="${esc(t('collection.statCovers', { pct: coverPct }))}" aria-valuenow="${coverPct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" data-progress-pct="${coverPct}"></div></div>
       </div>
     ` : ''}
   `;
@@ -140,7 +133,7 @@ function renderActiveFilterChips(f, items) {
     <div class="active-filters-bar" aria-label="${esc(t('collection.filtersActive'))}">
       ${chips.map((c) => `
         <button type="button" class="filter-chip" data-clear-chip="${esc(c.key)}" aria-label="${esc(t('collection.removeFilterAria', { filter: c.label }))}">
-          ${c.color ? `<span class="label-dot" style="background:${esc(c.color)};margin-right:0;"></span>` : ''}
+          ${c.color ? `<span class="label-dot label-dot-chip" data-bg-color="${esc(c.color)}"></span>` : ''}
           <span>${esc(c.label)}</span>
           <span aria-hidden="true">×</span>
         </button>
@@ -162,7 +155,7 @@ function renderResultsHTML(items, total, f, st) {
       ${total > limit ? `
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-prev-page" ${offset <= 0 ? 'disabled' : ''}>${esc(t('collection.prev'))}</button>
-          <span class="muted" style="font-size:0.8rem;">${esc(t('collection.pageOf', { page: Math.floor(offset / limit) + 1, pages: Math.max(1, Math.ceil(total / limit)) }))}</span>
+          <span class="muted pager-meta">${esc(t('collection.pageOf', { page: Math.floor(offset / limit) + 1, pages: Math.max(1, Math.ceil(total / limit)) }))}</span>
           <button type="button" class="btn btn-sm" id="btn-next-page" ${offset + items.length >= total ? 'disabled' : ''}>${esc(t('collection.next'))}</button>
         </div>
       ` : ''}
@@ -171,7 +164,7 @@ function renderResultsHTML(items, total, f, st) {
     ${items.length === 0 ? renderEmpty(st.total_items || 0) : (f.viewMode === 'table' ? renderTable(items) : renderGrid(items))}
 
     ${total > limit ? `
-      <div class="pager-bar" style="margin-top:1rem;">
+      <div class="pager-bar pager-bar-bottom">
         <span class="muted">${t('collection.showingRangeShort', { start: startNum, end: endNum, total })}</span>
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-prev-page-bot" ${offset <= 0 ? 'disabled' : ''}>${esc(t('collection.prev'))}</button>
@@ -303,21 +296,26 @@ function wireResultsEvents(container, items, total, f, parentSignal) {
         fallback.textContent = '—';
         img.replaceWith(fallback);
       } else {
-        const wrap = document.createElement('div');
-        wrap.innerHTML = renderPlaceholderCover(it);
-        if (wrap.firstElementChild) img.replaceWith(wrap.firstElementChild);
+        const fallback = document.createElement('span');
+        fallback.className = 'muted table-cover-empty';
+        fallback.textContent = '—';
+        img.replaceWith(fallback);
       }
     }, { once: true });
   });
 
-  resultsEl.querySelectorAll('[data-item-id]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('button[data-item-id]') && el !== e.target.closest('button[data-item-id]')) {
-        return;
-      }
-      openItemDetail(el.dataset.itemId);
+  resultsEl.querySelectorAll('button[data-item-id]').forEach((btn) => {
+    btn.addEventListener('click', () => openItemDetail(btn.dataset.itemId));
+  });
+
+  resultsEl.querySelectorAll('tr.clickable-row[data-item-id]').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('button, a, input, select')) return;
+      openItemDetail(row.dataset.itemId);
     });
   });
+
+  applyDynamicVisuals(resultsEl);
 }
 
 async function fetchAndUpdateResults(container, parentSignal) {
@@ -362,7 +360,7 @@ async function fetchAndUpdateResults(container, parentSignal) {
       resultsEl.removeAttribute('aria-busy');
       resultsEl.innerHTML = `
         <div class="panel error-recovery-panel" role="alert">
-          <p style="margin:0 0 0.6rem;">${esc(err.message)}</p>
+          <p class="error-recovery-msg">${esc(err.message)}</p>
           <button type="button" class="btn btn-primary btn-sm" id="btn-col-retry">${esc(t('app.retryBtn'))}</button>
         </div>
       `;
@@ -419,6 +417,7 @@ export async function renderCollection(container, opts = {}) {
   const openFiltersDetails = isDesktop || Boolean(f.location_id || f.label_id || f.loaned || f.reading_status || f.cover_status);
 
   container.innerHTML = `
+    <h1 class="sr-only">${esc(t('nav.collection'))}</h1>
     <div id="col-stats-wrap">${renderStatsAndProgressHTML(st, f)}</div>
 
     <div class="collection-layout">
@@ -430,7 +429,7 @@ export async function renderCollection(container, opts = {}) {
           </summary>
           <div class="filter-details-body">
             <div class="sidebar-section">
-              <h3 class="sidebar-heading">${esc(t('collection.quickFilters'))}</h3>
+              <h2 class="sidebar-heading">${esc(t('collection.quickFilters'))}</h2>
               <ul class="side-list">
                 <li><button type="button" class="side-item ${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'active' : ''}" aria-pressed="${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'true' : 'false'}" data-quick="all"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-layers"/></svg><span>${esc(t('collection.filterAll'))}</span></span><span class="side-count">${st.total_items || 0}</span></button></li>
                 <li><button type="button" class="side-item ${f.cover_status === 'with_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'with_cover' ? 'true' : 'false'}" data-quick="with_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image"/></svg><span>${esc(t('collection.filterWithCovers'))}</span></span><span class="side-count">${coveredCount}</span></button></li>
@@ -442,16 +441,16 @@ export async function renderCollection(container, opts = {}) {
             </div>
 
             <div class="sidebar-section">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
-                <h3 class="sidebar-heading" style="margin:0;">${esc(t('collection.locationsHeading'))}</h3>
-                <a href="#/locations" class="muted" style="font-size:0.75rem;">${esc(t('collection.manageLink'))}</a>
+              <div class="sidebar-section-head">
+                <h2 class="sidebar-heading sidebar-heading-inline">${esc(t('collection.locationsHeading'))}</h2>
+                <a href="#/locations" class="muted sidebar-manage-link">${esc(t('collection.manageLink'))}</a>
               </div>
               <ul class="side-list">
-                ${state.locations.length === 0 ? `<li class="muted" style="font-size:0.8rem;padding:0.25rem 0.5rem;">${esc(t('collection.noLocations'))}</li>` : ''}
+                ${state.locations.length === 0 ? `<li class="muted sidebar-empty-note">${esc(t('collection.noLocations'))}</li>` : ''}
                 ${state.locations.map((loc) => `
                   <li>
                     <button type="button" class="side-item ${f.location_id === loc.id ? 'active' : ''}" aria-pressed="${f.location_id === loc.id ? 'true' : 'false'}" data-loc="${esc(loc.id)}" title="${esc(loc.path)}">
-                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(loc.path)}</span>
+                      <span class="truncate-text">${esc(loc.path)}</span>
                       <span class="side-count">${loc.total_count}</span>
                     </button>
                   </li>
@@ -460,17 +459,17 @@ export async function renderCollection(container, opts = {}) {
             </div>
 
             <div class="sidebar-section">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
-                <h3 class="sidebar-heading" style="margin:0;">${esc(t('collection.labelsHeading'))}</h3>
-                <a href="#/locations" class="muted" style="font-size:0.75rem;">${esc(t('collection.manageLink'))}</a>
+              <div class="sidebar-section-head">
+                <h2 class="sidebar-heading sidebar-heading-inline">${esc(t('collection.labelsHeading'))}</h2>
+                <a href="#/locations" class="muted sidebar-manage-link">${esc(t('collection.manageLink'))}</a>
               </div>
               <ul class="side-list">
-                ${state.labels.length === 0 ? `<li class="muted" style="font-size:0.8rem;padding:0.25rem 0.5rem;">${esc(t('collection.noLabels'))}</li>` : ''}
+                ${state.labels.length === 0 ? `<li class="muted sidebar-empty-note">${esc(t('collection.noLabels'))}</li>` : ''}
                 ${state.labels.map((lb) => `
                   <li>
                     <button type="button" class="side-item ${f.label_id === lb.id ? 'active' : ''}" aria-pressed="${f.label_id === lb.id ? 'true' : 'false'}" data-lbl="${esc(lb.id)}">
-                      <span style="display:flex;align-items:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                        <span class="label-dot" style="background:${esc(safeColor(lb.color))};"></span>${esc(lb.name)}
+                      <span class="side-label-main">
+                        <span class="label-dot" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
                       </span>
                       <span class="side-count">${lb.item_count}</span>
                     </button>
@@ -488,19 +487,19 @@ export async function renderCollection(container, opts = {}) {
             <input type="search" id="col-search" aria-label="${esc(t('collection.searchAria'))}" placeholder="${esc(t('collection.searchPlaceholder'))}" value="${esc(f.q)}">
             <button type="button" class="search-clear-btn" id="btn-col-search-clear" aria-label="${esc(t('collection.clearSearchAria'))}" ${f.q ? '' : 'hidden'}>×</button>
           </div>
-          <select id="col-sort" style="width:auto;" aria-label="${esc(t('collection.sortAria'))}">
+          <select id="col-sort" class="toolbar-select-auto" aria-label="${esc(t('collection.sortAria'))}">
             <option value="updated_desc" ${f.sort === 'updated_desc' ? 'selected' : ''}>${esc(t('collection.sortUpdated'))}</option>
             <option value="series_asc" ${f.sort === 'series_asc' ? 'selected' : ''}>${esc(t('collection.sortSeries'))}</option>
             <option value="title_asc" ${f.sort === 'title_asc' ? 'selected' : ''}>${esc(t('collection.sortTitle'))}</option>
             <option value="year_desc" ${f.sort === 'year_desc' ? 'selected' : ''}>${esc(t('collection.sortYear'))}</option>
           </select>
-          <select id="col-limit" style="width:auto;" aria-label="${esc(t('collection.itemsPerPageAria'))}">
+          <select id="col-limit" class="toolbar-select-auto" aria-label="${esc(t('collection.itemsPerPageAria'))}">
             ${[60, 120, 240, 500, 1000].map((n) => `<option value="${n}" ${limit === n ? 'selected' : ''}>${esc(t('collection.perPage', { n }))}</option>`).join('')}
           </select>
           <button type="button" class="btn btn-sm" id="btn-view-toggle" aria-pressed="${f.viewMode === 'table' ? 'true' : 'false'}">${esc(f.viewMode === 'grid' ? t('collection.tableView') : t('collection.gridView'))}</button>
         </div>
 
-        <div class="pill-bar" style="margin-bottom:0.65rem;">
+        <div class="pill-bar col-type-pills">
           ${['', 'book', 'comic', 'manga', 'graphic_novel', 'magazine'].map((tp) => {
             const label = tp === '' ? t('collection.allTypes') : tItemType(tp);
             return `<button type="button" class="pill ${f.item_type === tp ? 'active' : ''}" aria-pressed="${f.item_type === tp ? 'true' : 'false'}" data-type="${tp}">${esc(label)}</button>`;
@@ -514,6 +513,7 @@ export async function renderCollection(container, opts = {}) {
       </section>
     </div>
   `;
+  applyDynamicVisuals(container);
 
   const searchEl = document.getElementById('col-search');
   const searchClearBtn = document.getElementById('btn-col-search-clear');
@@ -614,6 +614,7 @@ export async function renderCollection(container, opts = {}) {
             const statsWrap = document.getElementById('col-stats-wrap');
             if (statsWrap) {
               statsWrap.innerHTML = renderStatsAndProgressHTML(state.stats || {}, f);
+              applyDynamicVisuals(statsWrap);
               wireProgressButtons();
             }
             await fetchAndUpdateResults(container, parentSignal);
@@ -699,9 +700,9 @@ function renderEmpty(totalCount) {
   if (totalCount === 0) {
     return `
       <div class="panel empty-state">
-        <h3>${esc(t('collection.emptyTitle'))}</h3>
+        <h2>${esc(t('collection.emptyTitle'))}</h2>
         <p>${esc(t('collection.emptyBody'))}</p>
-        <div class="row-actions" style="justify-content:center;margin-top:1rem;">
+        <div class="row-actions empty-actions">
           <button type="button" class="btn btn-primary" id="btn-empty-scan">${esc(t('collection.emptyScanBtn'))}</button>
           <button type="button" class="btn" id="btn-empty-add">${esc(t('collection.emptyAddBtn'))}</button>
         </div>
@@ -714,19 +715,21 @@ function renderEmpty(totalCount) {
 function renderGrid(items) {
   return `
     <div class="items-grid">
-      ${items.map((it) => {
+      ${items.map((it, idx) => {
         const hasWarnLbl = (it.labels || []).length > 0;
-        const stars = it.rating > 0 ? '★'.repeat(it.rating) : '';
+        const rating = Math.max(0, Math.min(5, Number(it.rating) || 0));
+        const stars = rating > 0 ? '★'.repeat(rating) : '';
         const coverSrc = coverImgUrl(it);
+        const isPriority = idx < 6;
         return `
-          <article class="book-card" data-item-id="${esc(it.id)}">
+          <article class="book-card">
             <div class="cover-frame">
               ${coverSrc
-                ? `<img class="col-cover-img" data-cover-item-id="${esc(it.id)}" src="${esc(coverSrc)}" alt="${esc(it.title)}" loading="lazy" decoding="async">`
+                ? `<img class="col-cover-img" data-cover-item-id="${esc(it.id)}" src="${esc(coverSrc)}" alt="${esc(it.title)}" width="200" height="300" ${isPriority ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">`
                 : renderPlaceholderCover(it)
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
-              ${hasWarnLbl ? `<span class="lbl-pip" title="${esc(it.labels.map((l) => l.name).join(', '))}" style="background:${esc(safeColor(it.labels[0].color))};"></span>` : ''}
+              ${hasWarnLbl ? `<span class="lbl-pip" title="${esc(it.labels.map((l) => l.name).join(', '))}" data-bg-color="${esc(safeColor(it.labels[0].color))}"></span>` : ''}
               ${it.loaned_to ? `<span class="loan-badge">${esc(t('collection.lentBadge', { name: it.loaned_to }))}</span>` : ''}
             </div>
             <div class="book-card-body">
@@ -735,8 +738,8 @@ function renderGrid(items) {
               <div class="book-card-meta">${esc(it.authors || it.illustrators || it.publisher || '')}</div>
               <div class="book-card-footer">
                 <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
-                ${stars ? `<span class="card-stars" title="${esc(t('item.rateTitle', { n: it.rating }))}" aria-label="${esc(t('item.rateTitle', { n: it.rating }))}">${stars}</span>` : ''}
-                ${it.location_path ? `<span class="muted" style="font-size:0.7rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(it.location_path)}">${esc(it.location_path)}</span>` : ''}
+                ${stars ? `<span class="card-stars" title="${esc(t('item.rateTitle', { n: rating }))}" aria-label="${esc(t('item.rateTitle', { n: rating }))}">${stars}</span>` : ''}
+                ${it.location_path ? `<span class="muted card-loc-text" title="${esc(it.location_path)}">${esc(it.location_path)}</span>` : ''}
               </div>
             </div>
           </article>
@@ -767,10 +770,10 @@ function renderTable(items) {
             const coverSrc = coverImgUrl(it);
             return `
             <tr class="clickable-row" data-item-id="${esc(it.id)}">
-              <td style="width:44px;">
+              <td class="table-cover-col">
                 ${coverSrc
-                  ? `<img class="col-cover-img" data-table-cover="1" data-cover-item-id="${esc(it.id)}" src="${esc(coverSrc)}" alt="" width="32" height="46" loading="lazy" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;display:block;">`
-                  : `<span class="muted" style="font-size:0.72rem;">—</span>`
+                  ? `<img class="col-cover-img table-cover-thumb" data-table-cover="1" data-cover-item-id="${esc(it.id)}" src="${esc(coverSrc)}" alt="" width="32" height="46" loading="lazy" decoding="async">`
+                  : `<span class="muted table-cover-empty">—</span>`
                 }
               </td>
               <td><button type="button" class="table-item-btn" data-item-id="${esc(it.id)}"><strong>${esc(it.title)}</strong></button></td>
