@@ -135,7 +135,7 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count); err == nil && count > 0 {
-		return nil
+		return s.migrateV3(ctx)
 	}
 
 	hasTriageCol := false
@@ -162,8 +162,47 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 		}
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`,
+		nowRFC3339(),
+	); err != nil {
+		return err
+	}
+	return s.migrateV3(ctx)
+}
+
+func (s *SQLiteStore) migrateV3(ctx context.Context) error {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&count); err == nil && count > 0 {
+		return nil
+	}
+
+	hasProgressCol := false
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr == nil && name == "progress_json" {
+			hasProgressCol = true
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if !hasProgressCol {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN progress_json TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`,
 		nowRFC3339(),
 	)
 	return err

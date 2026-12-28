@@ -87,6 +87,7 @@ func main() {
 
 	analyzer := vision.NewGeminiAnalyzer(cfg.GeminiAPIKey, cfg.VisionModel)
 	analyzer.ServerTarget = serverTarget
+	analyzer.ApplyConfig(cfg)
 	enricher := enrich.NewService(store, cfg.CoversDir, cfg.GeminiAPIKey, cfg.SummaryModel, blobs)
 	enricher.ServerTarget = serverTarget
 	if enricher.GeminiSummary != nil {
@@ -123,7 +124,7 @@ func main() {
 		BaseContext:       func(_ net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      240 * time.Second,
+		WriteTimeout:      time.Duration(cfg.EffectiveHTTPWriteTimeoutSec()) * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

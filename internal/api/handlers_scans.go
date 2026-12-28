@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jpaquay/shelfbox/internal/blob"
@@ -63,12 +64,14 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	locationID := strings.TrimSpace(r.FormValue("location_id"))
 	scanMode := strings.TrimSpace(r.FormValue("scan_mode"))
 	if scanMode == "" {
-		scanMode = vision.ScanModeFullShelf
+		scanMode = s.Cfg.EffectiveDefaultScanMode()
 	}
 	if scanMode != vision.ScanModeFullShelf && scanMode != vision.ScanModeSingleShelf {
 		writeError(w, http.StatusBadRequest, "invalid scan_mode")
 		return
 	}
+	wantsStream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") ||
+		strings.TrimSpace(r.FormValue("stream")) == "1"
 	cfg, _, bErr := vision.ValidateImageBounds(imageBytes, vision.MaxVisionImageDim, vision.MaxVisionImagePixels)
 	if bErr != nil {
 		writeCodeError(w, http.StatusBadRequest, "IMAGE_TOO_LARGE", bErr.Error())
@@ -130,9 +133,132 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var (
+		sseMu      sync.Mutex
+		stopAlive  chan struct{}
+		aliveDone  chan struct{}
+		rc         *http.ResponseController
+	)
+	writeSSE := func(event string, payload any) {
+		if !wantsStream {
+			return
+		}
+		raw, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return
+		}
+		sseMu.Lock()
+		defer sseMu.Unlock()
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+		if rc != nil {
+			_ = rc.Flush()
+		}
+	}
+	stopKeepalive := func() {
+		if stopAlive != nil {
+			close(stopAlive)
+			<-aliveDone
+			stopAlive = nil
+		}
+	}
+	if wantsStream {
+		rc = http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		_ = rc.Flush()
+
+		stopAlive = make(chan struct{})
+		aliveDone = make(chan struct{})
+		keepaliveEvery := time.Duration(s.Cfg.EffectiveScanStreamKeepaliveSec()) * time.Second
+		go func() {
+			defer close(aliveDone)
+			tk := time.NewTicker(keepaliveEvery)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopAlive:
+					return
+				case <-r.Context().Done():
+					return
+				case <-tk.C:
+					sseMu.Lock()
+					_, _ = fmt.Fprint(w, ": keepalive\n\n")
+					if rc != nil {
+						_ = rc.Flush()
+					}
+					sseMu.Unlock()
+				}
+			}
+		}()
+		defer stopKeepalive()
+	}
+
+	type scanProgressEvent struct {
+		SessionID string `json:"session_id"`
+		vision.ScanProgress
+	}
+	emitProgress := func(p vision.ScanProgress) {
+		if strings.TrimSpace(p.ScanMode) == "" {
+			p.ScanMode = scanMode
+		}
+		if strings.TrimSpace(p.Resolution) == "" {
+			p.Resolution = s.Cfg.EffectiveVisionResolution(p.ScanMode)
+		}
+		if strings.TrimSpace(p.UpdatedAt) == "" {
+			p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+		if rawProg, mErr := json.Marshal(p); mErr == nil {
+			_ = s.Store.SetScanProgress(r.Context(), sess.ID, string(rawProg))
+		}
+		writeSSE("progress", scanProgressEvent{
+			SessionID:    sess.ID,
+			ScanProgress: p,
+		})
+	}
+	emitProgress(vision.ScanProgress{
+		Stage:      "preparing",
+		ScanMode:   scanMode,
+		Resolution: s.Cfg.EffectiveVisionResolution(scanMode),
+	})
+
+	respondScanErr := func(httpStatus int, code, msg string) {
+		redacted := crypto.RedactSecrets(msg)
+		if wantsStream {
+			stopKeepalive()
+			writeSSE("error", map[string]any{
+				"error":      redacted,
+				"code":       code,
+				"status":     httpStatus,
+				"session_id": sess.ID,
+			})
+			return
+		}
+		if code != "" {
+			writeCodeError(w, httpStatus, code, msg)
+			return
+		}
+		writeError(w, httpStatus, msg)
+	}
+
 	var detected []vision.DetectedBook
 	var triage *vision.ScanTriage
-	if detailed, ok := s.Vision.(vision.DetailedAnalyzer); ok {
+	if progAnalyzer, ok := s.Vision.(vision.ProgressAnalyzer); ok {
+		scanRes, analyzeErr := progAnalyzer.AnalyzeBookshelfWithProgress(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode, emitProgress)
+		err = analyzeErr
+		if scanRes != nil {
+			detected = scanRes.Books
+			triage = scanRes.Triage
+		}
+	} else if detailed, ok := s.Vision.(vision.DetailedAnalyzer); ok {
+		emitProgress(vision.ScanProgress{
+			Stage:       "reading",
+			ScanMode:    scanMode,
+			Resolution:  s.Cfg.EffectiveVisionResolution(scanMode),
+			ReaderModel: visionModel,
+		})
 		scanRes, analyzeErr := detailed.AnalyzeBookshelfDetailed(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode)
 		err = analyzeErr
 		if scanRes != nil {
@@ -140,6 +266,12 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 			triage = scanRes.Triage
 		}
 	} else {
+		emitProgress(vision.ScanProgress{
+			Stage:       "reading",
+			ScanMode:    scanMode,
+			Resolution:  s.Cfg.EffectiveVisionResolution(scanMode),
+			ReaderModel: visionModel,
+		})
 		detected, err = s.Vision.AnalyzeBookshelf(r.Context(), imageBytes, mimeType, apiKey, visionModel, scanMode)
 	}
 	if triage != nil {
@@ -148,24 +280,38 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		emitProgress(vision.ScanProgress{
+			Stage:       "failed",
+			ScanMode:    scanMode,
+			Resolution:  s.Cfg.EffectiveVisionResolution(scanMode),
+			ReaderModel: visionModel,
+		})
 		_, _ = s.Store.SaveScanResults(r.Context(), sess.ID, "failed", crypto.RedactSecrets(err.Error()), nil)
 		if s.markUserKeyInvalidIfAuthError(r.Context(), keySource, err) {
-			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
+			respondScanErr(http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
 			return
 		}
 		if errors.Is(err, vision.ErrMissingAPIKey) {
-			writeCodeError(w, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", "GEMINI_API_KEY is not configured. Connect your free AI Studio key in Settings to scan bookshelf photos.")
+			respondScanErr(http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", "GEMINI_API_KEY is not configured. Connect your free AI Studio key in Settings to scan bookshelf photos.")
 			return
 		}
 		if errors.Is(err, vision.ErrNoBooksDetected) {
-			writeError(w, http.StatusUnprocessableEntity, "No books or comic spines detected in this photo. Please take a clearer shot of your shelves.")
+			respondScanErr(http.StatusUnprocessableEntity, "NO_BOOKS_DETECTED", "No books or comic spines detected in this photo. Please take a clearer shot of your shelves.")
 			return
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		respondScanErr(http.StatusBadGateway, "", err.Error())
 		return
 	}
 	commitUsage()
 	s.recordRecentScan(scanDedupKey, sess.ID)
+
+	emitProgress(vision.ScanProgress{
+		Stage:         "saving",
+		ScanMode:      scanMode,
+		Resolution:    s.Cfg.EffectiveVisionResolution(scanMode),
+		ReaderModel:   visionModel,
+		DetectedSoFar: len(detected),
+	})
 
 	cands := make([]db.ScanCandidateInput, 0, len(detected))
 	for i, d := range detected {
@@ -193,7 +339,16 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := s.Store.SaveScanResults(r.Context(), sess.ID, "reviewing", "", cands)
 	if err != nil {
+		if wantsStream {
+			respondScanErr(http.StatusInternalServerError, "", err.Error())
+			return
+		}
 		writeStoreError(w, err)
+		return
+	}
+	if wantsStream {
+		stopKeepalive()
+		writeSSE("complete", updated)
 		return
 	}
 	writeJSON(w, http.StatusCreated, updated)

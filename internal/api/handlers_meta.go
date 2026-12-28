@@ -46,6 +46,19 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	apiKey, source, visionModel, summaryModel, prefLang := s.resolveGeminiConfig(r.Context())
 	quota := s.getQuotaStatus(r.Context())
 	hasAI := apiKey != "" || (source == "vertex" && s.ServerTarget.IsVertex())
+	defaultMode := s.Cfg.EffectiveDefaultScanMode()
+	modeOrder := []string{config.ScanModeSingleShelf, config.ScanModeFullShelf}
+	if defaultMode == config.ScanModeFullShelf {
+		modeOrder = []string{config.ScanModeFullShelf, config.ScanModeSingleShelf}
+	}
+	scanModes := make([]map[string]any, 0, len(modeOrder))
+	for _, m := range modeOrder {
+		scanModes = append(scanModes, map[string]any{
+			"id":         m,
+			"max_dim":    s.Cfg.EffectiveScanMaxDim(m),
+			"resolution": s.Cfg.EffectiveVisionResolution(m),
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_api_key":        hasAI,
 		"api_key_source":     source,
@@ -56,6 +69,13 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"storage_backend":    s.Store.Backend(),
 		"blob_backend":       s.blobBackend(),
 		"quota":              quota,
+		"scan_config": map[string]any{
+			"default_mode":           defaultMode,
+			"poll_interval_ms":       s.Cfg.EffectiveScanPollIntervalMs(),
+			"quick_identify_max_dim": s.Cfg.EffectiveScanMaxDimQuickIdentify(),
+			"cover_max_dim":          s.Cfg.EffectiveScanMaxDimCover(),
+			"modes":                  scanModes,
+		},
 	})
 }
 

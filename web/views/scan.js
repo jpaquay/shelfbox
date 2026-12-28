@@ -1,4 +1,4 @@
-import { api, esc, safeColor, safeHttpUrl, url, state, toast, navigate, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, esc, safeColor, safeHttpUrl, url, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { isDemoMode } from '../auth.js';
 import { t, tItemType, tConfidence, tScanStatus } from '../i18n.js';
@@ -9,6 +9,291 @@ let keyHandler = null;
 let reviewMode = ''; // 'guided' | 'batch'
 let lastSessionForMode = '';
 let selectedBatchIds = new Set();
+let activePollTimer = null;
+let activeElapsedTimer = null;
+
+function clearActiveTimers() {
+  if (activePollTimer) {
+    clearTimeout(activePollTimer);
+    activePollTimer = null;
+  }
+  if (activeElapsedTimer) {
+    clearInterval(activeElapsedTimer);
+    activeElapsedTimer = null;
+  }
+}
+
+function isScanInProgress(sess) {
+  return sess?.status === 'analyzing' || sess?.status === 'processing';
+}
+
+function scanStageLabel(stage) {
+  switch (stage) {
+    case 'preparing': return t('scan.stagePreparing');
+    case 'triage': return t('scan.stageTriage');
+    case 'layout': return t('scan.stageLayout');
+    case 'reading': return t('scan.stageReading');
+    case 'merging': return t('scan.stageMerging');
+    case 'saving': return t('scan.stageSaving');
+    default: return t('scan.progressInit');
+  }
+}
+
+function scanResolutionLabel(res) {
+  if (res === 'ultra_high') return t('scan.resUltraHigh');
+  if (res === 'high') return t('scan.resHigh');
+  return res || '';
+}
+
+function scanModeOptionLabel(modeObj) {
+  const id = modeObj?.id || '';
+  if (id === 'single_shelf') return t('scan.modeSingleShelf');
+  if (id === 'full_shelf') return t('scan.modeFullShelf');
+  return id;
+}
+
+function scanModeShortLabel(modeId) {
+  if (modeId === 'full_shelf') return t('scan.modeLabelFull');
+  if (modeId === 'single_shelf') return t('scan.modeLabelSingle');
+  return modeId || '';
+}
+
+function stageStepIndex(stage) {
+  switch (stage) {
+    case 'preparing': return 0;
+    case 'triage': return 1;
+    case 'layout':
+    case 'reading': return 2;
+    case 'merging': return 3;
+    case 'saving': return 4;
+    default: return 0;
+  }
+}
+
+function renderInProgressSummaryLine(progress) {
+  if (!progress || !progress.stage) return '';
+  const parts = [scanStageLabel(progress.stage)];
+  if (progress.total_tiles > 0) {
+    parts.push(t('scan.progressTiles', {
+      done: Math.min(progress.completed_tiles || 0, progress.total_tiles),
+      total: progress.total_tiles,
+    }));
+  }
+  if (progress.detected_so_far > 0) {
+    parts.push(t('scan.progressSpinesSoFar', { count: progress.detected_so_far }));
+  }
+  return `<div class="muted" style="font-size:0.74rem;margin-top:0.18rem;">${esc(parts.join(' · '))}</div>`;
+}
+
+function renderScanProgressCard(progress, opts = {}) {
+  const p = progress || {};
+  const stage = p.stage || 'preparing';
+  const stepIdx = stageStepIndex(stage);
+  const steps = [
+    t('scan.stepPreparing'),
+    t('scan.stepTriage'),
+    t('scan.stepReading'),
+    t('scan.stepMerging'),
+    t('scan.stepSaving'),
+  ];
+
+  const totalTiles = Number(p.total_tiles || 0);
+  const doneTiles = Math.min(Number(p.completed_tiles || 0), totalTiles);
+  let pct = Math.max(8, Math.round(((stepIdx + 0.4) / steps.length) * 100));
+  if (totalTiles > 0 && stage === 'reading') {
+    pct = Math.max(35, Math.min(82, 35 + Math.round((doneTiles / totalTiles) * 47)));
+  } else if (stage === 'merging') {
+    pct = 86;
+  } else if (stage === 'saving') {
+    pct = 95;
+  }
+
+  const metaParts = [];
+  if (opts.batchTotal > 1) {
+    metaParts.push(t('scan.progressBatch', {
+      idx: opts.batchIndex || 1,
+      total: opts.batchTotal,
+      stage: scanStageLabel(stage),
+    }));
+  } else {
+    metaParts.push(scanStageLabel(stage));
+  }
+
+  const tags = [];
+  if (p.scan_mode) tags.push(scanModeShortLabel(p.scan_mode));
+  if (p.resolution) tags.push(scanResolutionLabel(p.resolution));
+  if (p.reader_model) tags.push(formatModelShort(p.reader_model));
+  if (p.route) tags.push(formatRouteLabel(p.route));
+  if (totalTiles > 0) {
+    tags.push(t('scan.progressTiles', { done: doneTiles, total: totalTiles }));
+  }
+  if (p.detected_so_far > 0) {
+    tags.push(t('scan.progressSpinesSoFar', { count: p.detected_so_far }));
+  }
+  if (p.retried_tiles > 0) {
+    tags.push(p.retried_tiles === 1
+      ? t('scan.progressRetries', { count: p.retried_tiles })
+      : t('scan.progressRetriesPlural', { count: p.retried_tiles }));
+  }
+
+  const startedAtMs = opts.startedAtMs || (opts.createdAt ? Date.parse(opts.createdAt) : 0);
+  const elapsedSec = startedAtMs > 0 ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)) : null;
+
+  return `
+    <div class="scan-live-card" data-started-ms="${startedAtMs || ''}">
+      <div class="scan-live-head">
+        <div class="scan-live-title-row">
+          <span class="scan-live-dot" aria-hidden="true"></span>
+          <strong class="scan-live-stage">${esc(metaParts[0])}</strong>
+        </div>
+        ${elapsedSec !== null ? `<span class="scan-live-elapsed" data-elapsed-label>${esc(t('scan.progressElapsed', { sec: elapsedSec }))}</span>` : ''}
+      </div>
+      <div class="progress-track scan-live-bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="progress-fill" style="width:${pct}%"></div>
+      </div>
+      <div class="scan-stage-steps" aria-label="${esc(t('scan.stageAlt'))}">
+        ${steps.map((label, idx) => {
+          const cls = idx < stepIdx ? 'is-done' : (idx === stepIdx ? 'is-active' : '');
+          return `<span class="scan-stage-step ${cls}">${esc(label)}</span>`;
+        }).join('')}
+      </div>
+      ${tags.length ? `
+        <div class="scan-live-meta">
+          ${tags.map((tag) => `<span class="triage-pill">${esc(tag)}</span>`).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function startElapsedTicker(rootEl, startedAtMs) {
+  if (activeElapsedTimer) {
+    clearInterval(activeElapsedTimer);
+    activeElapsedTimer = null;
+  }
+  if (!startedAtMs) return;
+  activeElapsedTimer = setInterval(() => {
+    const label = rootEl?.querySelector('[data-elapsed-label]');
+    if (!label) return;
+    const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+    label.textContent = t('scan.progressElapsed', { sec });
+  }, 1000);
+}
+
+async function postScanWithProgress(formData, onProgress, signal) {
+  if (isDemoMode()) {
+    const sess = await api('/api/scans', { method: 'POST', body: formData, signal });
+    return { session: sess };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const offlineErr = new Error(t('app.offlineWriteError'));
+    offlineErr.status = 503;
+    offlineErr.code = 'OFFLINE';
+    throw offlineErr;
+  }
+
+  const res = await fetch(url('/api/scans'), {
+    method: 'POST',
+    headers: { Accept: 'text/event-stream' },
+    body: formData,
+    signal,
+  });
+
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    let code = '';
+    try {
+      const data = await res.json();
+      if (data?.error) msg = data.error;
+      if (data?.code) code = String(data.code);
+    } catch {
+      // ignore non-json error
+    }
+    if (res.status === 401) {
+      window.dispatchEvent(new CustomEvent('shelfbox:signedout'));
+    }
+    const err = new Error(msg);
+    err.status = res.status;
+    err.code = code;
+    throw err;
+  }
+
+  const ct = (res.headers.get('Content-Type') || '').toLowerCase();
+  if (!ct.includes('text/event-stream') || !res.body) {
+    const sess = await res.json();
+    return { session: sess };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let lastSessionId = '';
+  let completedSession = null;
+
+  const processFrame = (frameText) => {
+    const lines = frameText.split(/\r?\n/);
+    let evName = 'message';
+    const dataLines = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        evName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return;
+    let payload = null;
+    try {
+      payload = JSON.parse(dataLines.join('\n'));
+    } catch {
+      return;
+    }
+    if (payload?.session_id) {
+      lastSessionId = payload.session_id;
+    }
+    if (evName === 'progress' && onProgress) {
+      onProgress(payload);
+    } else if (evName === 'complete') {
+      completedSession = payload;
+    } else if (evName === 'error') {
+      const err = new Error(payload?.error || t('app.requestFailed'));
+      err.status = Number(payload?.status || 502);
+      err.code = String(payload?.code || '');
+      err.fromStream = true;
+      throw err;
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split(/\r?\n\r?\n/);
+      buf = parts.pop() || '';
+      for (const part of parts) {
+        if (part.trim()) processFrame(part);
+      }
+    }
+    if (buf.trim()) {
+      processFrame(buf);
+    }
+  } catch (err) {
+    if (!err?.fromStream && !isAbortError(err) && lastSessionId) {
+      return { resumeSessionId: lastSessionId };
+    }
+    throw err;
+  }
+
+  if (completedSession) {
+    return { session: completedSession };
+  }
+  if (lastSessionId) {
+    return { resumeSessionId: lastSessionId };
+  }
+  throw new Error(t('app.requestFailed'));
+}
 
 function formatRouteLabel(route) {
   switch (route) {
@@ -126,6 +411,7 @@ function renderCaptureCoaching(sess) {
 }
 
 export async function renderScan(container, sessionId, signal) {
+  clearActiveTimers();
   if (keyHandler) {
     document.removeEventListener('keydown', keyHandler);
     keyHandler = null;
@@ -133,6 +419,7 @@ export async function renderScan(container, sessionId, signal) {
   if (signal) {
     if (signal.aborted) return;
     signal.addEventListener('abort', () => {
+      clearActiveTimers();
       if (keyHandler) {
         document.removeEventListener('keydown', keyHandler);
         keyHandler = null;
@@ -164,10 +451,11 @@ export async function renderScan(container, sessionId, signal) {
     selectedBatchIds = new Set(cands.filter((c) => c.status === 'pending').map((c) => c.id));
   }
 
-  renderReviewWorkspace(container, sess);
+  await renderReviewWorkspace(container, sess, signal);
 }
 
 async function renderUploadView(container, signal) {
+  clearActiveTimers();
   const reqOpts = signal ? { signal } : {};
   let scansResp;
   let settings;
@@ -184,6 +472,10 @@ async function renderUploadView(container, signal) {
   const scans = scansResp.scans || [];
   const quota = settings.quota || {};
   state.quota = quota;
+  state.scanConfig = settings.scan_config || state.scanConfig;
+  const scanCfg = state.scanConfig || {};
+  const modes = Array.isArray(scanCfg.modes) ? scanCfg.modes : [];
+  const defaultMode = scanCfg.default_mode || modes[0]?.id || '';
 
   const hasAI = Boolean(settings.has_api_key || quota.server_key_available || quota.has_user_key);
   const demo = isDemoMode();
@@ -242,8 +534,7 @@ async function renderUploadView(container, signal) {
         ` : `<div class="form-grid" style="margin-bottom:0.9rem;">
           <label class="field">${esc(t('scan.fieldMode'))}
             <select id="scan-mode-select">
-              <option value="full_shelf" selected>${esc(t('scan.modeFullShelf'))}</option>
-              <option value="single_shelf">${esc(t('scan.modeSingleShelf'))}</option>
+              ${modes.map((m) => `<option value="${esc(m.id)}" ${m.id === defaultMode ? 'selected' : ''}>${esc(scanModeOptionLabel(m))}</option>`).join('')}
             </select>
           </label>
           <label class="field">${esc(t('scan.fieldDefaultLoc'))}
@@ -269,9 +560,7 @@ async function renderUploadView(container, signal) {
           </div>
         </div>`}
 
-        <div id="scan-progress" role="status" aria-live="polite" style="display:none;margin-top:0.9rem;padding:0.85rem;border-radius:10px;background:var(--primary-soft);color:var(--primary);font-weight:600;">
-          ${esc(t('scan.progressInit'))}
-        </div>
+        <div id="scan-progress" role="status" aria-live="polite" hidden style="margin-top:0.9rem;"></div>
         <div id="scan-error-box" class="byok-banner danger" role="alert" hidden style="margin-top:0.9rem;margin-bottom:0;"></div>
       </section>
 
@@ -279,25 +568,30 @@ async function renderUploadView(container, signal) {
         <h3 style="margin-top:0;">${esc(t('scan.recentTitle'))}</h3>
         ${scans.length === 0 ? `<p class="muted">${esc(t('scan.noScans'))}</p>` : `
           <div style="display:flex;flex-direction:column;gap:0.6rem;">
-            ${scans.map((sc) => `
+            ${scans.map((sc) => {
+              const active = isScanInProgress(sc);
+              return `
               <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;padding:0.6rem;border:1px solid var(--border);border-radius:10px;">
                 <div style="min-width:0;">
                   <div style="font-weight:700;font-size:0.88rem;">
-                    ${esc(t('scan.recentDetected', { count: sc.total_candidates }))} · <span class="badge">${esc(tScanStatus(sc.status))}</span>
+                    ${active ? esc(t('scan.analyzingTitle')) : esc(t('scan.recentDetected', { count: sc.total_candidates }))} · <span class="badge">${esc(tScanStatus(sc.status))}</span>
                   </div>
-                  <div class="muted" style="font-size:0.76rem;">
-                    ${esc(t('scan.recentStats', { confirmed: sc.confirmed_count, skipped: sc.skipped_count, pending: sc.pending_count }))}
-                  </div>
-                  ${renderTriageSummaryLine(sc.triage)}
+                  ${active
+                    ? renderInProgressSummaryLine(sc.progress)
+                    : `<div class="muted" style="font-size:0.76rem;">
+                        ${esc(t('scan.recentStats', { confirmed: sc.confirmed_count, skipped: sc.skipped_count, pending: sc.pending_count }))}
+                      </div>
+                      ${renderTriageSummaryLine(sc.triage)}`}
                 </div>
                 <div class="row-actions">
                   <button type="button" class="btn btn-sm btn-primary" data-resume-scan="${esc(sc.id)}">
-                    ${esc(sc.pending_count > 0 ? t('scan.resumeBtn') : t('scan.openBtn'))}
+                    ${esc(active ? t('scan.viewProgressBtn') : (sc.pending_count > 0 ? t('scan.resumeBtn') : t('scan.openBtn')))}
                   </button>
                   ${demo ? '' : `<button type="button" class="btn btn-sm btn-danger" data-del-scan="${esc(sc.id)}">${esc(t('scan.deleteBtn'))}</button>`}
                 </div>
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
         `}
       </section>
@@ -311,8 +605,10 @@ async function renderUploadView(container, signal) {
   const submitFiles = async (fileList) => {
     const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
     if (!files.length) return;
-    const scanMode = document.getElementById('scan-mode-select').value || 'full_shelf';
-    const maxDim = scanMode === 'full_shelf' ? 3400 : 2560;
+    clearActiveTimers();
+    const scanMode = document.getElementById('scan-mode-select')?.value || defaultMode;
+    const selectedModeObj = modes.find((m) => m.id === scanMode) || modes[0] || {};
+    const maxDim = Number(selectedModeObj.max_dim || 0);
     const locationID = document.getElementById('scan-loc-select').value;
     const prog = document.getElementById('scan-progress');
     const errBox = document.getElementById('scan-error-box');
@@ -320,15 +616,26 @@ async function renderUploadView(container, signal) {
       errBox.hidden = true;
       errBox.textContent = '';
     }
-    prog.style.display = 'block';
+    prog.hidden = false;
 
     const createdSessions = [];
     let warnedPortrait = false;
     try {
       for (let i = 0; i < files.length; i++) {
-        prog.textContent = files.length > 1
-          ? t('scan.progressBatch', { idx: i + 1, total: files.length })
-          : t('scan.progressSingle', { mode: scanMode === 'full_shelf' ? t('scan.modeLabelFull') : t('scan.modeLabelSingle') });
+        const startedAtMs = Date.now();
+        const renderBatchProgress = (p) => {
+          prog.innerHTML = renderScanProgressCard(p, {
+            batchIndex: i + 1,
+            batchTotal: files.length,
+            startedAtMs,
+          });
+        };
+        renderBatchProgress({
+          stage: 'preparing',
+          scan_mode: scanMode,
+          resolution: selectedModeObj.resolution || '',
+        });
+        startElapsedTicker(prog, startedAtMs);
 
         const { blob, width, height } = await resizeImageForUpload(files[i], maxDim);
         if (!warnedPortrait && (width < 900 || height > width * 1.15)) {
@@ -340,12 +647,23 @@ async function renderUploadView(container, signal) {
         fd.append('width', String(width));
         fd.append('height', String(height));
         fd.append('location_id', locationID);
-        fd.append('scan_mode', scanMode);
+        if (scanMode) fd.append('scan_mode', scanMode);
 
-        const sess = await api('/api/scans', { method: 'POST', body: fd });
-        createdSessions.push(sess);
+        const outcome = await postScanWithProgress(fd, renderBatchProgress, signal);
+        if (outcome.resumeSessionId) {
+          clearActiveTimers();
+          state.activeScanId = outcome.resumeSessionId;
+          activeCandidateId = '';
+          lastSessionForMode = '';
+          navigate('#/scan/' + outcome.resumeSessionId);
+          return;
+        }
+        if (outcome.session) {
+          createdSessions.push(outcome.session);
+        }
       }
 
+      clearActiveTimers();
       const totalFound = createdSessions.reduce((acc, s) => acc + (s.total_candidates || 0), 0);
       toast(
         createdSessions.length > 1
@@ -358,12 +676,15 @@ async function renderUploadView(container, signal) {
       lastSessionForMode = '';
       navigate('#/scan/' + first.id);
     } catch (err) {
-      prog.style.display = 'none';
+      clearActiveTimers();
+      if (isAbortError(err) || signal?.aborted) return;
+      prog.hidden = true;
+      prog.innerHTML = '';
       if (errBox) {
         errBox.hidden = false;
         errBox.textContent = err?.message || t('app.requestFailed');
       }
-      handleAIError(err, () => renderUploadView(container));
+      handleAIError(err, () => renderUploadView(container, signal));
     }
   };
 
@@ -376,20 +697,20 @@ async function renderUploadView(container, signal) {
   document.getElementById('scan-btn-byok')?.addEventListener('click', openWizardForScan);
   document.getElementById('scan-banner-byok')?.addEventListener('click', openWizardForScan);
 
-  cameraInput.addEventListener('change', (e) => submitFiles(e.target.files));
-  batchInput.addEventListener('change', (e) => submitFiles(e.target.files));
-  dz.addEventListener('keydown', (e) => {
+  cameraInput?.addEventListener('change', (e) => submitFiles(e.target.files));
+  batchInput?.addEventListener('change', (e) => submitFiles(e.target.files));
+  dz?.addEventListener('keydown', (e) => {
     if (e.target === dz && (e.key === 'Enter' || e.key === ' ')) {
       e.preventDefault();
-      batchInput.click();
+      batchInput?.click();
     }
   });
-  dz.addEventListener('dragover', (e) => {
+  dz?.addEventListener('dragover', (e) => {
     e.preventDefault();
     dz.classList.add('dragover');
   });
-  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
-  dz.addEventListener('drop', (e) => {
+  dz?.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz?.addEventListener('drop', (e) => {
     e.preventDefault();
     dz.classList.remove('dragover');
     if (e.dataTransfer.files && e.dataTransfer.files.length) {
@@ -424,12 +745,105 @@ async function renderUploadView(container, signal) {
       });
     });
   });
+
+  const pollMs = Number(scanCfg.poll_interval_ms || 0);
+  if (pollMs > 0 && scans.some(isScanInProgress) && !signal?.aborted) {
+    activePollTimer = setTimeout(() => {
+      if (!signal?.aborted) {
+        renderUploadView(container, signal);
+      }
+    }, pollMs);
+  }
 }
 
-function renderReviewWorkspace(container, sess) {
+async function renderReviewWorkspace(container, sess, signal) {
+  clearActiveTimers();
   if (keyHandler) {
     document.removeEventListener('keydown', keyHandler);
     keyHandler = null;
+  }
+
+  if (isScanInProgress(sess)) {
+    const scanCfg = state.scanConfig || await getScanConfig({ signal }).catch(() => null);
+    if (signal?.aborted) return;
+
+    const createdMs = sess.created_at ? Date.parse(sess.created_at) : Date.now();
+    const prog = sess.progress || {
+      stage: 'preparing',
+      reader_model: sess.model_used || '',
+    };
+
+    container.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.7rem;margin-bottom:0.85rem;">
+        <div>
+          <h2 style="margin:0;">${esc(t('scan.analyzingTitle'))}</h2>
+          <p class="muted" style="margin:0.25rem 0 0;font-size:0.84rem;">${esc(t('scan.analyzingHint'))}</p>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-sm" id="btn-refresh-scan">${esc(t('scan.refreshNowBtn'))}</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-back-scans">${esc(t('scan.backToScansBtn'))}</button>
+        </div>
+      </div>
+
+      <div id="review-live-progress" role="status" aria-live="polite" style="margin-bottom:0.9rem;">
+        ${renderScanProgressCard(prog, { startedAtMs: createdMs })}
+      </div>
+
+      ${sess.image_url ? `
+        <div class="panel" style="padding:0.75rem;">
+          <div class="shelf-stage">
+            <img src="${esc(url(sess.image_url))}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" style="aspect-ratio:${Number(sess.image_width)}/${Number(sess.image_height)};"` : ''} decoding="async">
+          </div>
+        </div>
+      ` : ''}
+    `;
+
+    startElapsedTicker(container, createdMs);
+
+    const goBack = () => {
+      clearActiveTimers();
+      state.activeScanId = '';
+      lastSessionForMode = '';
+      navigate('#/scan');
+    };
+    document.getElementById('btn-back-scans')?.addEventListener('click', goBack);
+
+    const pollOnce = async () => {
+      if (signal?.aborted) return;
+      try {
+        const latest = await api('/api/scans/' + encodeURIComponent(sess.id), signal ? { signal } : {});
+        if (signal?.aborted) return;
+        if (!isScanInProgress(latest)) {
+          const cands = latest.candidates || [];
+          reviewMode = cands.length >= 8 ? 'batch' : 'guided';
+          selectedBatchIds = new Set(cands.filter((c) => c.status === 'pending').map((c) => c.id));
+          await renderReviewWorkspace(container, latest, signal);
+          return;
+        }
+        const liveHost = document.getElementById('review-live-progress');
+        if (liveHost) {
+          liveHost.innerHTML = renderScanProgressCard(latest.progress || prog, { startedAtMs: createdMs });
+        }
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) return;
+      }
+      const intervalMs = Number(scanCfg?.poll_interval_ms || 0);
+      if (intervalMs > 0 && !signal?.aborted) {
+        activePollTimer = setTimeout(pollOnce, intervalMs);
+      }
+    };
+
+    document.getElementById('btn-refresh-scan')?.addEventListener('click', () => {
+      clearActiveTimers();
+      startElapsedTicker(container, createdMs);
+      pollOnce();
+    });
+
+    const intervalMs = Number(scanCfg?.poll_interval_ms || 0);
+    if (intervalMs > 0 && !signal?.aborted) {
+      activePollTimer = setTimeout(pollOnce, intervalMs);
+    }
+    return;
   }
 
   const cands = sess.candidates || [];

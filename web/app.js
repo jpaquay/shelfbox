@@ -63,6 +63,7 @@ export function safeHttpUrl(raw) {
 export const state = {
   stats: null,
   quota: null,
+  scanConfig: null,
   locations: [],
   labels: [],
   lastItems: [],
@@ -270,14 +271,23 @@ export function navigate(hash) {
   }
 }
 
-export async function resizeImageForUpload(file, maxDim = 2048) {
+export async function getScanConfig(opts = {}) {
+  if (state.scanConfig) return state.scanConfig;
+  const reqOpts = opts.signal ? { signal: opts.signal } : {};
+  const settings = await api('/api/settings', reqOpts);
+  if (settings?.quota) state.quota = settings.quota;
+  if (settings?.scan_config) state.scanConfig = settings.scan_config;
+  return state.scanConfig;
+}
+
+export async function resizeImageForUpload(file, maxDim = 0) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     const objectUrl = URL.createObjectURL(file);
     img.onload = () => {
       URL.revokeObjectURL(objectUrl);
       let { naturalWidth: w, naturalHeight: h } = img;
-      if (w > maxDim || h > maxDim) {
+      if (maxDim > 0 && (w > maxDim || h > maxDim)) {
         if (w >= h) {
           h = Math.round((h * maxDim) / w);
           w = maxDim;

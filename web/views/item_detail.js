@@ -1,4 +1,4 @@
-import { api, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, getScanConfig, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tReadingStatus } from '../i18n.js';
 
@@ -395,7 +395,8 @@ export async function openItemModal(itemId, onChanged) {
     const uploadCoverFile = async (file) => {
       if (!file) return;
       try {
-        const { blob } = await resizeImageForUpload(file, 1200);
+        const scanCfg = await getScanConfig().catch(() => null);
+        const { blob } = await resizeImageForUpload(file, Number(scanCfg?.cover_max_dim || 0));
         const fd = new FormData();
         fd.append('cover', blob, 'cover.jpg');
         const updated = await api(`/api/items/${encodeURIComponent(it.id)}/cover`, { method: 'POST', body: fd });
@@ -663,7 +664,8 @@ export function openAddItemModal(defaults = {}, onCreated) {
   const setPendingCover = async (fileOrBlob, showToast = false) => {
     if (!fileOrBlob) return;
     try {
-      const { blob } = await resizeImageForUpload(fileOrBlob, 1200);
+      const scanCfg = await getScanConfig().catch(() => null);
+      const { blob } = await resizeImageForUpload(fileOrBlob, Number(scanCfg?.cover_max_dim || 0));
       if (pendingCoverPreviewUrl) URL.revokeObjectURL(pendingCoverPreviewUrl);
       pendingCoverBlob = blob;
       pendingCoverPreviewUrl = URL.createObjectURL(blob);
@@ -803,7 +805,8 @@ export function openAddItemModal(defaults = {}, onCreated) {
   const identifyQuickPhoto = async (file) => {
     if (!file) return;
     try {
-      const { blob } = await resizeImageForUpload(file, 1600);
+      const scanCfg = await getScanConfig().catch(() => null);
+      const { blob } = await resizeImageForUpload(file, Number(scanCfg?.quick_identify_max_dim || 0));
       const fd = new FormData();
       fd.append('image', blob, 'item.jpg');
       const res = await api('/api/quick-identify', { method: 'POST', body: fd });

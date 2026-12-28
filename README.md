@@ -54,23 +54,23 @@
 
 ```mermaid
 flowchart TD
-    Upload["Photo Upload (Client Resize: 3400px full_shelf / 2048px single_shelf)"] --> ApiScan["POST /api/scans"]
+    Upload["Photo Upload (Client Resize via scan_config: 2560px single_shelf default / 3400px full_shelf)"] --> ApiScan["POST /api/scans (optional SSE event: progress)"]
     ApiScan --> SaveOrig["Save scans/ blob + create scan session"]
     SaveOrig --> Pass0["Pass 0: gemini-decision-2 (~1s, 0 output tokens, 14 questions)"]
 
     Pass0 -->|"contains_books < 0.20"| Reject422["HTTP 422: No books detected"]
     Pass0 -->|"single_item"| SingleFast["IdentifySingleItem (1 call)"]
     Pass0 -->|"decision_fast_shelf"| FastRoute["Direct Shelf Bands -> gemini-4-hydrogen"]
-    Pass0 -->|"decision_single_shelf / multi_tier"| DirectBands["Direct Shelf Bands (Pass 1 Skipped) -> gemini-4-neon"]
-    Pass0 -->|"layout_fallback"| Pass1["Pass 1: Hydrogen detectShelfBands"]
+    Pass0 -->|"decision_single_shelf / multi_tier"| DirectBands["Direct Shelf Bands (Pass 1 Skipped) -> gemini-4-helium (Vertex -> gemini-4-hydrogen)"]
+    Pass0 -->|"layout_fallback"| Pass1["Pass 1: Layout Band Detection"]
 
     FastRoute --> TilePlan
     DirectBands --> TilePlan
     Pass1 --> TilePlan
 
-    TilePlan["Plan 24%-Overlap Horizontal Tiles (px-width cap <= 2 on <700px)"] --> Workers["6 Parallel Pass 2 Workers (ultra_high, ThinkingLevelLow, Adaptive Prompt)"]
+    TilePlan["Plan 24%-Overlap Horizontal Tiles (px-width cap <= 2 on <700px)"] --> Workers["Concurrent Pass 2 Workers (VISION_TILE_WORKERS, high single_shelf / ultra_high full_shelf)"]
     Workers --> Post["Cut-Edge Prune + Spatial/Metadata Merge + JSON Salvage + ISBN-10/13 Checksum"]
-    Post --> Persist["Persist scan_candidates + triage_json (SQLite WAL or Firestore)"]
+    Post --> Persist["Persist scan_candidates + triage_json + progress_json (SQLite WAL or Firestore)"]
     SingleFast --> Persist
 ```
 
@@ -146,7 +146,7 @@ docker compose up -d
 - **Google Cloud Run + Firestore + GCS + Firebase Auth**: Serverless multi-user setup & deploy guide — see [`deploy/gcp/SETUP_CLOUD_RUN.md`](./deploy/gcp/SETUP_CLOUD_RUN.md).
 
 <details>
-<summary><strong>⚙️ Full Environment Variables Reference (27 options)</strong></summary>
+<summary><strong>⚙️ Full Environment Variables Reference (45 options)</strong></summary>
 
 | Variable | Default | Description |
 |---|---|---|
@@ -176,7 +176,7 @@ docker compose up -d
 | `UNLIMITED_EMAILS` | _(empty)_ | Comma-separated verified Google account emails granted unlimited server-key scans & voice (bypasses starter, IP burst, and global daily caps) |
 | `USER_QUOTA_OVERRIDES` | _(empty)_ | Per-email starter overrides (`email:scans:voice` or `email:scans:voice:quick_scans`) for verified accounts while keeping `STARTER_*` defaults for others |
 | `GEMINI_API_KEY` | _(empty)_ | Server Google AI Studio API key for starter pack or single-user mode |
-| `GEMINI_VISION_MODEL` | `gemini-4-helium` | Default Pass 2 shelf reader (`gemini-4-helium`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) |
+| `GEMINI_VISION_MODEL` | `gemini-4-helium` | Default Pass 2 shelf reader (`gemini-4-helium` [mapped to `gemini-4-hydrogen` on Vertex], `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) |
 | `GEMINI_SUMMARY_MODEL` | `gemini-3.5-flash-lite` | Fallback summary model when public APIs lack a synopsis |
 | `GEMINI_LIVE_MODEL` | `gemini-live-1` | Bidirectional voice navigation model (`gemini-live-1`) |
 | `GEMINI_SERVER_BACKEND` | `auto` | Execution backend: `auto`, `aistudio`, or `vertex` (alias `AI_BACKEND`; BYOK user keys always pin to AI Studio) |
@@ -190,6 +190,24 @@ docker compose up -d
 | `ENRICH_MISSING_BATCH_LIMIT` | `200` | Max items queued by bulk missing-metadata enrichment |
 | `GEMINI_LIVE_VOICE` | `Puck` | Default prebuilt Gemini Live voice (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`) |
 | `MAX_UPLOAD_MB` | `20` | Max uploaded photo size in MB |
+| `SCAN_DEFAULT_MODE` | `single_shelf` | Default bookshelf scan mode (`single_shelf` or `full_shelf`), exposed via `/api/settings` `scan_config` |
+| `SCAN_MAX_DIM_SINGLE_SHELF` | `2560` | Client-side max photo edge (px) for `single_shelf` uploads |
+| `SCAN_MAX_DIM_FULL_SHELF` | `3400` | Client-side max photo edge (px) for `full_shelf` uploads |
+| `SCAN_MAX_DIM_QUICK_IDENTIFY` | `1600` | Client-side max photo edge (px) for quick single-cover ID |
+| `SCAN_MAX_DIM_COVER` | `1200` | Client-side max photo edge (px) for manual item cover uploads |
+| `SCAN_POLL_INTERVAL_MS` | `2000` | UI polling interval (ms) for active `analyzing`/`processing` scan sessions |
+| `SCAN_STREAM_KEEPALIVE_SEC` | `10` | SSE heartbeat interval (seconds) while streaming `POST /api/scans` progress |
+| `VISION_SINGLE_SHELF_RESOLUTION` | `high` | Media resolution assigned to `single_shelf` Pass 2 tile workers |
+| `VISION_FULL_SHELF_RESOLUTION` | `ultra_high` | Media resolution assigned to `full_shelf` Pass 2 tile workers |
+| `VISION_TILE_TIMEOUT_SEC` | `75` | Per-tile Pass 2 Gemini call timeout (seconds) |
+| `VISION_TILE_MAX_RETRIES` | `2` | Max retry attempts per Pass 2 tile on timeout or transient error |
+| `VISION_TILE_RETRY_BASE_MS` | `500` | Base exponential backoff delay (ms) between Pass 2 tile retries |
+| `VISION_TILE_WORKERS` | `4` | Max concurrent Pass 2 tile workers |
+| `VISION_BOOKS_PER_TILE` | `20` | Target spines per horizontal tile before splitting |
+| `VISION_MAX_TILES` | `14` | Hard cap on horizontal tiles generated per scan |
+| `VISION_TRIAGE_TIMEOUT_SEC` | `12` | Pass 0 bookshelf `gemini-decision-2` triage timeout (seconds) |
+| `VISION_SINGLE_TRIAGE_TIMEOUT_SEC` | `8` | Pass 0 single-cover `gemini-decision-2` triage timeout (seconds) |
+| `HTTP_WRITE_TIMEOUT_SEC` | `240` | HTTP server `WriteTimeout` (seconds; SSE scans extend per-request write deadline) |
 
 </details>
 

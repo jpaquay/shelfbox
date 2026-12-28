@@ -717,10 +717,20 @@ export async function handleDemoApi(path, opts = {}) {
     return {
       storage_backend: 'sample-demo',
       blob_backend: 'local',
-      vision_model: 'gemini-4-neon',
+      vision_model: 'gemini-4-helium',
       summary_model: 'gemini-3.5-flash-lite',
       preferred_language: '',
       has_api_key: false,
+      scan_config: {
+        default_mode: 'single_shelf',
+        poll_interval_ms: 2000,
+        quick_identify_max_dim: 1600,
+        cover_max_dim: 1200,
+        modes: [
+          { id: 'single_shelf', max_dim: 2560, resolution: 'high' },
+          { id: 'full_shelf', max_dim: 3400, resolution: 'ultra_high' },
+        ],
+      },
       quota: {
         auth_required: true,
         has_user_key: false,

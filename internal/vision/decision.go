@@ -65,10 +65,34 @@ type ScanResult struct {
 	PartialFailure bool           `json:"partial_failure,omitempty"`
 }
 
+// ScanProgress reports factual, real-time stage and tile progress during an active bookshelf scan.
+type ScanProgress struct {
+	Stage          string `json:"stage"`
+	ScanMode       string `json:"scan_mode,omitempty"`
+	Resolution     string `json:"resolution,omitempty"`
+	Route          string `json:"route,omitempty"`
+	ReaderModel    string `json:"reader_model,omitempty"`
+	TotalTiles     int    `json:"total_tiles,omitempty"`
+	CompletedTiles int    `json:"completed_tiles,omitempty"`
+	FailedTiles    int    `json:"failed_tiles,omitempty"`
+	RetriedTiles   int    `json:"retried_tiles,omitempty"`
+	DetectedSoFar  int    `json:"detected_so_far,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+}
+
+// ProgressFunc receives live ScanProgress snapshots during bookshelf analysis.
+type ProgressFunc func(ScanProgress)
+
 // DetailedAnalyzer is an optional extension of Analyzer that also returns Pass 0 triage telemetry.
 type DetailedAnalyzer interface {
 	Analyzer
 	AnalyzeBookshelfDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) (*ScanResult, error)
+}
+
+// ProgressAnalyzer is an optional extension of DetailedAnalyzer that emits real-time ScanProgress updates.
+type ProgressAnalyzer interface {
+	DetailedAnalyzer
+	AnalyzeBookshelfWithProgress(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string, onProgress ProgressFunc) (*ScanResult, error)
 }
 
 // SingleItemTriage holds zero-token Pass 0 calibrated classification and routing telemetry
@@ -121,7 +145,7 @@ func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte
 		return nil, err
 	}
 
-	triageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	triageCtx, cancel := context.WithTimeout(ctx, g.singleTriageTimeout())
 	defer cancel()
 
 	client, err := g.getClient(target, decisionAPIVersion(target))
@@ -307,7 +331,7 @@ func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mim
 		return nil, err
 	}
 
-	triageCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	triageCtx, cancel := context.WithTimeout(ctx, g.triageTimeout())
 	defer cancel()
 
 	client, err := g.getClient(target, decisionAPIVersion(target))

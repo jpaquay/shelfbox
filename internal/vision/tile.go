@@ -29,14 +29,14 @@ import (
 )
 
 const (
-	defaultBooksPerTile   = 20
-	maxPlannedTiles       = 14
+	defaultBooksPerTile   = config.DefaultVisionBooksPerTile
+	maxPlannedTiles       = config.DefaultVisionMaxTiles
 	tileOverlapFrac       = 0.24
-	maxTileWorkers        = 4
+	maxTileWorkers        = config.DefaultVisionTileWorkers
 	minUpscaleWidthPx     = 900
-	defaultTileTimeout    = 45 * time.Second
-	defaultTileMaxRetries = 2
-	defaultTileRetryBase  = 500 * time.Millisecond
+	defaultTileTimeout    = time.Duration(config.DefaultVisionTileTimeoutSec) * time.Second
+	defaultTileMaxRetries = config.DefaultVisionTileMaxRetries
+	defaultTileRetryBase  = time.Duration(config.DefaultVisionTileRetryBaseMs) * time.Millisecond
 	maxTileRetryDelay     = 10 * time.Second
 
 	MaxVisionImageDim    = 10000
@@ -175,22 +175,31 @@ func (g *GeminiAnalyzer) detectShelfBands(ctx context.Context, imageBytes []byte
 // planTiles decides whether tiling is warranted and partitions dense or multi-row shelves
 // into overlapping crop tiles (up to maxPlannedTiles). Returns nil when single-pass full image suffices.
 func planTiles(bands []shelfBand, imgWidth int) []tilePlan {
+	return planTilesWithLimits(bands, imgWidth, defaultBooksPerTile, maxPlannedTiles)
+}
+
+func planTilesWithLimits(bands []shelfBand, imgWidth, booksPerTile, maxTiles int) []tilePlan {
 	if len(bands) == 0 {
 		return nil
+	}
+	if booksPerTile <= 0 {
+		booksPerTile = defaultBooksPerTile
+	}
+	if maxTiles <= 0 {
+		maxTiles = maxPlannedTiles
 	}
 	totalEst := 0
 	for _, b := range bands {
 		totalEst += b.EstimatedBooks
 	}
 	// Single sparse shelf occupying nearly the whole frame needs no tiling.
-	if len(bands) == 1 && totalEst <= defaultBooksPerTile {
+	if len(bands) == 1 && totalEst <= booksPerTile {
 		b := bands[0].Box2D
 		if (b[2]-b[0]) > 750 && (b[3]-b[1]) > 820 {
 			return nil
 		}
 	}
 
-	booksPerTile := defaultBooksPerTile
 	build := func(perTile int) []tilePlan {
 		var tiles []tilePlan
 		idx := 0
@@ -278,7 +287,7 @@ func planTiles(bands []shelfBand, imgWidth int) []tilePlan {
 	}
 
 	tiles := build(booksPerTile)
-	for len(tiles) > maxPlannedTiles && booksPerTile < 45 {
+	for len(tiles) > maxTiles && booksPerTile < 45 {
 		booksPerTile += 6
 		tiles = build(booksPerTile)
 	}
@@ -286,30 +295,71 @@ func planTiles(bands []shelfBand, imgWidth int) []tilePlan {
 }
 
 func (g *GeminiAnalyzer) tileTimeout() time.Duration {
-	if g.TileTimeout > 0 {
+	if g != nil && g.TileTimeout > 0 {
 		return g.TileTimeout
 	}
 	return defaultTileTimeout
 }
 
 func (g *GeminiAnalyzer) tileMaxRetries() int {
-	if g.TileMaxRetries > 0 {
+	if g != nil && g.TileMaxRetries > 0 {
 		return g.TileMaxRetries
 	}
-	if g.TileMaxRetries < 0 {
+	if g != nil && g.TileMaxRetries < 0 {
 		return 0
 	}
 	return defaultTileMaxRetries
 }
 
 func (g *GeminiAnalyzer) tileRetryBaseDelay() time.Duration {
-	if g.TileRetryBaseDelay > 0 {
+	if g != nil && g.TileRetryBaseDelay > 0 {
 		return g.TileRetryBaseDelay
 	}
 	return defaultTileRetryBase
 }
 
-func (g *GeminiAnalyzer) executeTile(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error) {
+func (g *GeminiAnalyzer) tileWorkers() int {
+	if g != nil && g.TileWorkers > 0 {
+		return g.TileWorkers
+	}
+	return maxTileWorkers
+}
+
+func (g *GeminiAnalyzer) booksPerTile() int {
+	if g != nil && g.BooksPerTile > 0 {
+		return g.BooksPerTile
+	}
+	return defaultBooksPerTile
+}
+
+func (g *GeminiAnalyzer) maxPlannedTiles() int {
+	if g != nil && g.MaxPlannedTiles > 0 {
+		return g.MaxPlannedTiles
+	}
+	return maxPlannedTiles
+}
+
+func (g *GeminiAnalyzer) triageTimeout() time.Duration {
+	if g != nil && g.TriageTimeout > 0 {
+		return g.TriageTimeout
+	}
+	return time.Duration(config.DefaultVisionTriageTimeoutSec) * time.Second
+}
+
+func (g *GeminiAnalyzer) singleTriageTimeout() time.Duration {
+	if g != nil && g.SingleTriageTimeout > 0 {
+		return g.SingleTriageTimeout
+	}
+	return time.Duration(config.DefaultVisionSingleTriageTimeoutSec) * time.Second
+}
+
+func (g *GeminiAnalyzer) executeTile(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string, res interactions.MediaResolution) (string, error) {
+	if res == "" {
+		res = g.resolutionForMode(ScanModeSingleShelf)
+	}
+	if g.runTileWithResFunc != nil {
+		return g.runTileWithResFunc(ctx, prompt, cropBytes, apiKey, model, res)
+	}
 	if g.runTileFunc != nil {
 		return g.runTileFunc(ctx, prompt, cropBytes, apiKey, model)
 	}
@@ -321,13 +371,13 @@ func (g *GeminiAnalyzer) executeTile(ctx context.Context, prompt string, cropByt
 		"image/jpeg",
 		apiKey,
 		model,
-		interactions.MediaResolutionUltraHigh,
+		res,
 		interactions.ThinkingLevelLow,
 		16384,
 	)
 }
 
-func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt string, cropBytes []byte, apiKey, model string) (outText string, retries int, err error) {
+func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt string, cropBytes []byte, apiKey, model string, res interactions.MediaResolution, onRetry func()) (outText string, retries int, err error) {
 	timeout := g.tileTimeout()
 	maxRetries := g.tileMaxRetries()
 	baseDelay := g.tileRetryBaseDelay()
@@ -337,7 +387,7 @@ func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt 
 			return "", retries, parentCtx.Err()
 		}
 		tileCtx, cancel := context.WithTimeout(parentCtx, timeout)
-		outText, err = g.executeTile(tileCtx, prompt, cropBytes, apiKey, model)
+		outText, err = g.executeTile(tileCtx, prompt, cropBytes, apiKey, model, res)
 		cancel()
 		if err == nil {
 			return outText, retries, nil
@@ -346,6 +396,9 @@ func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt 
 			return "", retries, err
 		}
 		retries++
+		if onRetry != nil {
+			onRetry()
+		}
 		delay := computeRetryDelay(err, attempt, baseDelay)
 		timer := time.NewTimer(delay)
 		select {
@@ -470,8 +523,26 @@ func downscaleForPass01(img image.Image, fallbackBytes []byte, fallbackMime stri
 	return buf.Bytes(), "image/jpeg"
 }
 
-func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) (*ScanResult, error) {
+func emitScanProgress(onProgress ProgressFunc, p ScanProgress) {
+	if onProgress == nil {
+		return
+	}
+	if p.UpdatedAt == "" {
+		p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	onProgress(p)
+}
+
+func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string, onProgress ProgressFunc) (*ScanResult, error) {
+	mode := g.normalizeScanMode(scanMode)
+	res := g.resolutionForMode(mode)
 	effectiveModel := g.resolveModel(model)
+
+	emitScanProgress(onProgress, ScanProgress{
+		Stage:      "preparing",
+		ScanMode:   mode,
+		Resolution: string(res),
+	})
 
 	// Decode & auto-orient JPEG EXIF upfront so Pass 0, Pass 1, and tile crops share identical upright coordinates.
 	img, workBytes, workMime, decErr := normalizeImageForVision(imageBytes, mimeType)
@@ -480,6 +551,12 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	passBytes, passMime := downscaleForPass01(img, workBytes, workMime, pass01MaxSidePx)
+
+	emitScanProgress(onProgress, ScanProgress{
+		Stage:      "triage",
+		ScanMode:   mode,
+		Resolution: string(res),
+	})
 
 	// Pass 0: ultra-fast, zero-output-token Gemini Decision 2 triage & boundary planning.
 	triage, triageErr := g.TriageImage(ctx, passBytes, passMime, apiKey)
@@ -490,7 +567,7 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		triage = nil
 	}
 
-	bands, route, readerModel, skipPass1, directSingle := planFromTriage(triage, 0, scanMode, effectiveModel)
+	bands, route, readerModel, skipPass1, directSingle := planFromTriage(triage, 0, mode, effectiveModel)
 	escalationModel := config.ModelGemini4Helium
 	if target, tErr := g.resolveTarget(apiKey); tErr == nil && target.IsVertex() {
 		escalationModel = config.ModelGemini4Hydrogen
@@ -509,6 +586,14 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if directSingle {
+		emitScanProgress(onProgress, ScanProgress{
+			Stage:       "reading",
+			ScanMode:    mode,
+			Resolution:  string(interactions.MediaResolutionHigh),
+			Route:       route,
+			ReaderModel: readerModel,
+			TotalTiles:  1,
+		})
 		fastBytes, fastMime := downscaleForPass01(img, workBytes, workMime, 1024)
 		item, singleErr := g.runSingleItemPass(ctx, singleItemPrompt, fastBytes, fastMime, apiKey, readerModel, interactions.MediaResolutionHigh, 512)
 		if singleErr != nil && isNonRetryableVisionAuthErr(singleErr) {
@@ -544,7 +629,15 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if decErr != nil || img == nil {
-		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
+		emitScanProgress(onProgress, ScanProgress{
+			Stage:       "reading",
+			ScanMode:    mode,
+			Resolution:  string(res),
+			Route:       route,
+			ReaderModel: readerModel,
+			TotalTiles:  1,
+		})
+		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, mode)
 		if err != nil {
 			return &ScanResult{Triage: triage}, err
 		}
@@ -552,9 +645,24 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	}
 
 	if !skipPass1 || len(bands) == 0 {
+		emitScanProgress(onProgress, ScanProgress{
+			Stage:       "layout",
+			ScanMode:    mode,
+			Resolution:  string(res),
+			Route:       route,
+			ReaderModel: readerModel,
+		})
 		detectedBands, layoutErr := g.detectShelfBands(ctx, passBytes, passMime, apiKey, readerModel)
 		if layoutErr != nil || len(detectedBands) == 0 {
-			books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
+			emitScanProgress(onProgress, ScanProgress{
+				Stage:       "reading",
+				ScanMode:    mode,
+				Resolution:  string(res),
+				Route:       route,
+				ReaderModel: readerModel,
+				TotalTiles:  1,
+			})
+			books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, mode)
 			if err != nil {
 				return &ScanResult{Triage: triage}, err
 			}
@@ -563,16 +671,24 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		bands = detectedBands
 	}
 
-	tiles := planTiles(bands, img.Bounds().Dx())
+	tiles := planTilesWithLimits(bands, img.Bounds().Dx(), g.booksPerTile(), g.maxPlannedTiles())
 	if len(tiles) == 0 {
-		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, scanMode)
+		emitScanProgress(onProgress, ScanProgress{
+			Stage:       "reading",
+			ScanMode:    mode,
+			Resolution:  string(res),
+			Route:       route,
+			ReaderModel: readerModel,
+			TotalTiles:  1,
+		})
+		books, err := g.analyzeSinglePass(ctx, workBytes, workMime, apiKey, readerModel, mode)
 		if err != nil {
 			return &ScanResult{Triage: triage}, err
 		}
 		return &ScanResult{Books: books, Triage: triage}, nil
 	}
 
-	return g.runTiledAnalysis(ctx, img, tiles, triage, workBytes, workMime, apiKey, readerModel, scanMode)
+	return g.runTiledAnalysis(ctx, img, tiles, triage, workBytes, workMime, apiKey, readerModel, mode, res, onProgress)
 }
 
 func (g *GeminiAnalyzer) runTiledAnalysis(
@@ -582,9 +698,15 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 	triage *ScanTriage,
 	workBytes []byte,
 	workMime, apiKey, readerModel, scanMode string,
+	res interactions.MediaResolution,
+	onProgress ProgressFunc,
 ) (*ScanResult, error) {
 	if triage != nil {
 		triage.TileCount = len(tiles)
+	}
+	route := ""
+	if triage != nil {
+		route = triage.Route
 	}
 	tilePrompt := buildAdaptiveTilePrompt(triage)
 
@@ -594,8 +716,36 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 		err     error
 	}
 	results := make([]tileRes, len(tiles))
-	sem := make(chan struct{}, maxTileWorkers)
+	workers := g.tileWorkers()
+	if workers > len(tiles) {
+		workers = len(tiles)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
+	var progMu sync.Mutex
+	completedTiles := 0
+	failedTiles := 0
+	retriedTiles := 0
+	detectedSoFar := 0
+
+	emitReading := func() {
+		emitScanProgress(onProgress, ScanProgress{
+			Stage:          "reading",
+			ScanMode:       scanMode,
+			Resolution:     string(res),
+			Route:          route,
+			ReaderModel:    readerModel,
+			TotalTiles:     len(tiles),
+			CompletedTiles: completedTiles,
+			FailedTiles:    failedTiles,
+			RetriedTiles:   retriedTiles,
+			DetectedSoFar:  detectedSoFar,
+		})
+	}
+	emitReading()
 
 	for i, tile := range tiles {
 		wg.Add(1)
@@ -607,15 +757,39 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 			cropBytes, cropErr := encodeJPEGNormalizedCrop(img, tp.Box2D, minUpscaleWidthPx)
 			if cropErr != nil {
 				results[idx] = tileRes{err: cropErr}
+				progMu.Lock()
+				completedTiles++
+				failedTiles++
+				emitReading()
+				progMu.Unlock()
 				return
 			}
-			outText, retries, err := g.executeTileWithRetry(ctx, tilePrompt, cropBytes, apiKey, readerModel)
+			outText, retries, err := g.executeTileWithRetry(ctx, tilePrompt, cropBytes, apiKey, readerModel, res, func() {
+				progMu.Lock()
+				retriedTiles++
+				emitReading()
+				progMu.Unlock()
+			})
 			if err != nil {
 				results[idx] = tileRes{retries: retries, err: err}
+				progMu.Lock()
+				completedTiles++
+				failedTiles++
+				emitReading()
+				progMu.Unlock()
 				return
 			}
 			items, parseErr := ParseAndSortShelfResponse(outText)
 			results[idx] = tileRes{items: items, retries: retries, err: parseErr}
+			progMu.Lock()
+			completedTiles++
+			if parseErr != nil {
+				failedTiles++
+			} else {
+				detectedSoFar += len(items)
+			}
+			emitReading()
+			progMu.Unlock()
 		}(i, tile)
 	}
 	wg.Wait()
@@ -625,18 +799,18 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 	failedCount := 0
 	totalRetries := 0
 	var firstErr error
-	for i, res := range results {
-		totalRetries += res.retries
-		if res.err != nil {
+	for i, r := range results {
+		totalRetries += r.retries
+		if r.err != nil {
 			failedCount++
 			if firstErr == nil {
-				firstErr = res.err
+				firstErr = r.err
 			}
 			continue
 		}
 		successCount++
 		tp := tiles[i]
-		for _, item := range res.items {
+		for _, item := range r.items {
 			globalItem := item
 			globalItem.Box2D = reprojectBox(item.Box2D, tp.Box2D)
 			globalItem.ISBN = SanitizeISBN(globalItem.ISBN)
@@ -678,6 +852,19 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 		}
 		return &ScanResult{Books: books, Triage: triage, TileCount: len(tiles)}, nil
 	}
+
+	emitScanProgress(onProgress, ScanProgress{
+		Stage:          "merging",
+		ScanMode:       scanMode,
+		Resolution:     string(res),
+		Route:          route,
+		ReaderModel:    readerModel,
+		TotalTiles:     len(tiles),
+		CompletedTiles: len(tiles),
+		FailedTiles:    failedCount,
+		RetriedTiles:   totalRetries,
+		DetectedSoFar:  len(allDets),
+	})
 
 	return &ScanResult{
 		Books:          mergeTileDetections(allDets),

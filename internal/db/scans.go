@@ -74,6 +74,21 @@ func (s *SQLiteStore) SetScanTriage(ctx context.Context, sessionID, triageJSON s
 	return nil
 }
 
+// SetScanProgress stores serialized live progress state on an in-flight scan session.
+func (s *SQLiteStore) SetScanProgress(ctx context.Context, sessionID, progressJSON string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE scan_sessions SET progress_json = ?, updated_at = ? WHERE id = ?
+	`, strings.TrimSpace(progressJSON), nowRFC3339(), sessionID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // SaveScanResults persists detected candidates and marks the session as reviewing (or failed).
 func (s *SQLiteStore) SaveScanResults(ctx context.Context, sessionID, status, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -182,7 +197,7 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 		SELECT
 			ss.id, ss.image_path, ss.image_mime, ss.image_width, ss.image_height,
 			COALESCE(ss.default_location_id, ''), ss.status, ss.error_message, ss.model_used,
-			COALESCE(ss.triage_json, ''),
+			COALESCE(ss.triage_json, ''), COALESCE(ss.progress_json, ''),
 			ss.created_at, ss.updated_at,
 			COUNT(sc.id) AS total,
 			COALESCE(SUM(CASE WHEN sc.status = 'pending' THEN 1 ELSE 0 END), 0),
@@ -202,11 +217,11 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 	var out []ScanSession
 	for rows.Next() {
 		var ss ScanSession
-		var triageRaw string
+		var triageRaw, progressRaw string
 		if err := rows.Scan(
 			&ss.ID, &ss.ImagePath, &ss.ImageMime, &ss.ImageWidth, &ss.ImageHeight,
 			&ss.DefaultLocationID, &ss.Status, &ss.ErrorMessage, &ss.ModelUsed,
-			&triageRaw,
+			&triageRaw, &progressRaw,
 			&ss.CreatedAt, &ss.UpdatedAt,
 			&ss.TotalCandidates, &ss.PendingCount, &ss.ConfirmedCount, &ss.SkippedCount,
 		); err != nil {
@@ -214,6 +229,9 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 		}
 		if strings.TrimSpace(triageRaw) != "" {
 			ss.Triage = json.RawMessage(triageRaw)
+		}
+		if strings.TrimSpace(progressRaw) != "" {
+			ss.Progress = json.RawMessage(progressRaw)
 		}
 		ss.ImageURL = "/api/scans/" + ss.ID + "/image"
 		out = append(out, ss)
@@ -224,18 +242,18 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 // GetScanSession fetches a scan session and all its ordered candidates.
 func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSession, error) {
 	var ss ScanSession
-	var triageRaw string
+	var triageRaw, progressRaw string
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT
 			id, image_path, image_mime, image_width, image_height,
 			COALESCE(default_location_id, ''), status, error_message, model_used,
-			COALESCE(triage_json, ''),
+			COALESCE(triage_json, ''), COALESCE(progress_json, ''),
 			created_at, updated_at
 		FROM scan_sessions WHERE id = ?
 	`, id).Scan(
 		&ss.ID, &ss.ImagePath, &ss.ImageMime, &ss.ImageWidth, &ss.ImageHeight,
 		&ss.DefaultLocationID, &ss.Status, &ss.ErrorMessage, &ss.ModelUsed,
-		&triageRaw,
+		&triageRaw, &progressRaw,
 		&ss.CreatedAt, &ss.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -246,6 +264,9 @@ func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSessi
 	}
 	if strings.TrimSpace(triageRaw) != "" {
 		ss.Triage = json.RawMessage(triageRaw)
+	}
+	if strings.TrimSpace(progressRaw) != "" {
+		ss.Progress = json.RawMessage(progressRaw)
 	}
 	ss.ImageURL = "/api/scans/" + ss.ID + "/image"
 

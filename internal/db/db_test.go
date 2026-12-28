@@ -253,10 +253,14 @@ func TestFTSSearchLabelsLoansAndScans(t *testing.T) {
 		t.Fatalf("expected empty loaned_to after return, got %q", returned.LoanedTo)
 	}
 
-	// Persist Pass 0 triage telemetry and verify migration v2 idempotency on reopen
+	// Persist Pass 0 triage telemetry and live scan progress, and verify migration v2/v3 idempotency.
 	triageJSON := `{"model":"gemini-decision-2","latency_ms":640,"output_tokens":0,"route":"decision_single_shelf","skipped_pass1":true}`
 	if err := st.SetScanTriage(ctx, sess.ID, triageJSON); err != nil {
 		t.Fatalf("SetScanTriage: %v", err)
+	}
+	progressJSON := `{"stage":"reading","scan_mode":"single_shelf","resolution":"high","total_tiles":3,"completed_tiles":1,"detected_so_far":18}`
+	if err := st.SetScanProgress(ctx, sess.ID, progressJSON); err != nil {
+		t.Fatalf("SetScanProgress: %v", err)
 	}
 	reloaded, err := st.GetScanSession(ctx, sess.ID)
 	if err != nil {
@@ -265,8 +269,15 @@ func TestFTSSearchLabelsLoansAndScans(t *testing.T) {
 	if string(reloaded.Triage) != triageJSON {
 		t.Fatalf("expected triage %s, got %s", triageJSON, string(reloaded.Triage))
 	}
+	if string(reloaded.Progress) != progressJSON {
+		t.Fatalf("expected progress %s, got %s", progressJSON, string(reloaded.Progress))
+	}
+	listed, err := st.ListScanSessions(ctx, 10)
+	if err != nil || len(listed) == 0 || string(listed[0].Progress) != progressJSON {
+		t.Fatalf("expected progress on ListScanSessions, got err=%v list=%+v", err, listed)
+	}
 	if err := st.migrateV2(ctx); err != nil {
-		t.Fatalf("expected idempotent migrateV2, got %v", err)
+		t.Fatalf("expected idempotent migrateV2/migrateV3, got %v", err)
 	}
 }
 

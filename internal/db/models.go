@@ -143,6 +143,7 @@ type ScanSession struct {
 	ErrorMessage      string          `json:"error_message,omitempty"`
 	ModelUsed         string          `json:"model_used"`
 	Triage            json.RawMessage `json:"triage,omitempty"`
+	Progress          json.RawMessage `json:"progress,omitempty"`
 	TotalCandidates   int             `json:"total_candidates"`
 	PendingCount      int             `json:"pending_count"`
 	ConfirmedCount    int             `json:"confirmed_count"`

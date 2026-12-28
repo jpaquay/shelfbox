@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,11 +88,24 @@ func TestResolutionForMode(t *testing.T) {
 	if got := resolutionForMode(ScanModeFullShelf); got != interactions.MediaResolutionUltraHigh {
 		t.Fatalf("expected ultra_high for full_shelf, got %v", got)
 	}
-	if got := resolutionForMode(""); got != interactions.MediaResolutionUltraHigh {
-		t.Fatalf("expected ultra_high for default mode, got %v", got)
+	if got := resolutionForMode(""); got != interactions.MediaResolutionHigh {
+		t.Fatalf("expected high for default (single_shelf) mode, got %v", got)
 	}
 	if got := resolutionForMode(ScanModeSingleShelf); got != interactions.MediaResolutionHigh {
 		t.Fatalf("expected high for single_shelf, got %v", got)
+	}
+
+	g := NewGeminiAnalyzer("", "")
+	g.ApplyConfig(config.Config{
+		DefaultScanMode:             config.ScanModeFullShelf,
+		VisionSingleShelfResolution: config.MediaResolutionMedium,
+		VisionFullShelfResolution:   config.MediaResolutionHigh,
+	})
+	if got := g.resolutionForMode(""); got != interactions.MediaResolutionHigh {
+		t.Fatalf("expected configured full_shelf resolution high, got %v", got)
+	}
+	if got := g.resolutionForMode(ScanModeSingleShelf); got != interactions.MediaResolutionMedium {
+		t.Fatalf("expected configured single_shelf resolution medium, got %v", got)
 	}
 }
 
@@ -552,7 +566,7 @@ func TestTileRetryBackoffTimeoutAndPartialFailureTelemetry(t *testing.T) {
 	}
 
 	triage := &ScanTriage{Route: "decision_single_shelf"}
-	res, err := analyzer.runTiledAnalysis(context.Background(), img, tiles, triage, nil, "image/jpeg", "", config.DefaultVisionModel, ScanModeFullShelf)
+	res, err := analyzer.runTiledAnalysis(context.Background(), img, tiles, triage, nil, "image/jpeg", "", config.DefaultVisionModel, ScanModeFullShelf, interactions.MediaResolutionUltraHigh, nil)
 	if err != nil {
 		t.Fatalf("expected partial success instead of fatal error, got: %v", err)
 	}
@@ -579,7 +593,7 @@ func TestTileRetryBackoffTimeoutAndPartialFailureTelemetry(t *testing.T) {
 		nonRetryCalls.Add(1)
 		return "", &apierrors.APIError{StatusCode: http.StatusBadRequest, Message: "bad request"}
 	}
-	_, retries, err := analyzer.executeTileWithRetry(context.Background(), "p", []byte("x"), "", config.DefaultVisionModel)
+	_, retries, err := analyzer.executeTileWithRetry(context.Background(), "p", []byte("x"), "", config.DefaultVisionModel, interactions.MediaResolutionHigh, nil)
 	if err == nil || retries != 0 || nonRetryCalls.Load() != 1 {
 		t.Fatalf("expected 400 to fail immediately without retry: calls=%d retries=%d err=%v", nonRetryCalls.Load(), retries, err)
 	}
@@ -961,5 +975,92 @@ func TestVertexDecisionVersionAndModelMapping(t *testing.T) {
 	}
 	if got := normalizeThinkingForModel(config.ModelGemini4Hydrogen, interactions.ThinkingLevelMinimal); got != interactions.ThinkingLevelMinimal {
 		t.Fatalf("expected hydrogen minimal thinking preserved, got %v", got)
+	}
+}
+
+func TestTiledScanRespectsModeResolutionAndEmitsProgress(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 1200, 400))
+	tiles := []tilePlan{
+		{Index: 0, Box2D: [4]int{0, 0, 1000, 600}, CutRight: true},
+		{Index: 1, Box2D: [4]int{0, 400, 1000, 1000}, CutLeft: true},
+	}
+
+	analyzer := NewGeminiAnalyzer("AIzaSyTestKey123456789012345678901234", config.ModelGemini4Helium)
+	analyzer.TileRetryBaseDelay = 2 * time.Millisecond
+	var seenMu sync.Mutex
+	var seenRes []interactions.MediaResolution
+	var callNum atomic.Int32
+	analyzer.runTileWithResFunc = func(_ context.Context, _ string, _ []byte, _, _ string, res interactions.MediaResolution) (string, error) {
+		seenMu.Lock()
+		seenRes = append(seenRes, res)
+		seenMu.Unlock()
+		if callNum.Add(1) == 1 {
+			return "", &apierrors.APIError{StatusCode: http.StatusServiceUnavailable, Message: "transient"}
+		}
+		return `{"items":[{"box_2d":[50,100,950,220],"title":"Thorgal","series_name":"Thorgal","volume_number":"1","item_type":"comic","confidence":"high"}]}`, nil
+	}
+
+	var events []ScanProgress
+	triage := &ScanTriage{Route: "decision_single_shelf"}
+	_, err := analyzer.runTiledAnalysis(
+		context.Background(),
+		img,
+		tiles,
+		triage,
+		nil,
+		"image/jpeg",
+		"",
+		config.ModelGemini4Helium,
+		ScanModeSingleShelf,
+		analyzer.resolutionForMode(ScanModeSingleShelf),
+		func(p ScanProgress) { events = append(events, p) },
+	)
+	if err != nil {
+		t.Fatalf("runTiledAnalysis single_shelf failed: %v", err)
+	}
+	seenMu.Lock()
+	for _, r := range seenRes {
+		if r != interactions.MediaResolutionHigh {
+			seenMu.Unlock()
+			t.Fatalf("expected MediaResolutionHigh for single_shelf tiles, got %v", r)
+		}
+	}
+	seenMu.Unlock()
+	if len(events) < 4 {
+		t.Fatalf("expected >=4 progress events (start, retry, 2 tiles, merging), got %d", len(events))
+	}
+	if events[0].Stage != "reading" || events[0].TotalTiles != 2 || events[0].CompletedTiles != 0 {
+		t.Fatalf("unexpected initial progress event: %+v", events[0])
+	}
+	last := events[len(events)-1]
+	if last.Stage != "merging" || last.CompletedTiles != 2 || last.RetriedTiles != 1 {
+		t.Fatalf("unexpected final merging progress event: %+v", last)
+	}
+
+	// Verify full_shelf uses ultra_high.
+	seenMu.Lock()
+	seenRes = nil
+	seenMu.Unlock()
+	callNum.Store(10)
+	_, err = analyzer.runTiledAnalysis(
+		context.Background(),
+		img,
+		tiles,
+		triage,
+		nil,
+		"image/jpeg",
+		"",
+		config.ModelGemini4Helium,
+		ScanModeFullShelf,
+		analyzer.resolutionForMode(ScanModeFullShelf),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("runTiledAnalysis full_shelf failed: %v", err)
+	}
+	for _, r := range seenRes {
+		if r != interactions.MediaResolutionUltraHigh {
+			t.Fatalf("expected MediaResolutionUltraHigh for full_shelf tiles, got %v", r)
+		}
 	}
 }

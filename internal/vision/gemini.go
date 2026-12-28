@@ -23,8 +23,8 @@ import (
 var ErrMissingAPIKey = errors.New("GEMINI_API_KEY is not configured")
 
 const (
-	ScanModeFullShelf   = "full_shelf"
-	ScanModeSingleShelf = "single_shelf"
+	ScanModeFullShelf   = config.ScanModeFullShelf
+	ScanModeSingleShelf = config.ScanModeSingleShelf
 )
 
 // DetectedBook represents a single book or comic spine/cover detected in a photo.
@@ -66,10 +66,18 @@ type GeminiAnalyzer struct {
 	DefaultModel  string
 	ServerTarget  aiclient.Target
 
-	// Tile retry/timeout tuning (zero values use safe production defaults).
-	TileTimeout        time.Duration
-	TileMaxRetries     int
-	TileRetryBaseDelay time.Duration
+	// Scan mode & pipeline tuning (zero values use config.Default* defaults).
+	DefaultScanMode       string
+	SingleShelfResolution interactions.MediaResolution
+	FullShelfResolution   interactions.MediaResolution
+	TileTimeout           time.Duration
+	TileMaxRetries        int
+	TileRetryBaseDelay    time.Duration
+	TileWorkers           int
+	BooksPerTile          int
+	MaxPlannedTiles       int
+	TriageTimeout         time.Duration
+	SingleTriageTimeout   time.Duration
 
 	clientMu      sync.Mutex
 	clients       map[visionClientCacheKey]*genai.Client
@@ -77,6 +85,7 @@ type GeminiAnalyzer struct {
 
 	// Optional test hooks for deterministic offline unit tests.
 	runTileFunc         func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error)
+	runTileWithResFunc  func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string, res interactions.MediaResolution) (string, error)
 	runSingleTriageFunc func(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*SingleItemTriage, error)
 	runVisionFunc       func(ctx context.Context, prompt string, schema map[string]any, imageBytes []byte, mimeType, apiKey, model string, res interactions.MediaResolution, thinking interactions.ThinkingLevel, maxOutputTokens int) (string, error)
 }
@@ -267,11 +276,71 @@ type shelfResponse struct {
 	Items []DetectedBook `json:"items"`
 }
 
-func resolutionForMode(scanMode string) interactions.MediaResolution {
-	if strings.TrimSpace(scanMode) == ScanModeSingleShelf {
+// ApplyConfig binds runtime configuration values onto the analyzer so no defaults are hardcoded at call sites.
+func (g *GeminiAnalyzer) ApplyConfig(cfg config.Config) {
+	if g == nil {
+		return
+	}
+	g.DefaultScanMode = cfg.EffectiveDefaultScanMode()
+	g.SingleShelfResolution = ParseMediaResolution(cfg.EffectiveVisionResolution(ScanModeSingleShelf), interactions.MediaResolutionHigh)
+	g.FullShelfResolution = ParseMediaResolution(cfg.EffectiveVisionResolution(ScanModeFullShelf), interactions.MediaResolutionUltraHigh)
+	g.TileTimeout = time.Duration(cfg.EffectiveVisionTileTimeoutSec()) * time.Second
+	g.TileMaxRetries = cfg.VisionTileMaxRetries
+	if cfg.VisionTileMaxRetries == 0 {
+		g.TileMaxRetries = -1
+	}
+	g.TileRetryBaseDelay = time.Duration(cfg.EffectiveVisionTileRetryBaseMs()) * time.Millisecond
+	g.TileWorkers = cfg.EffectiveVisionTileWorkers()
+	g.BooksPerTile = cfg.EffectiveVisionBooksPerTile()
+	g.MaxPlannedTiles = cfg.EffectiveVisionMaxTiles()
+	g.TriageTimeout = time.Duration(cfg.EffectiveVisionTriageTimeoutSec()) * time.Second
+	g.SingleTriageTimeout = time.Duration(cfg.EffectiveVisionSingleTriageTimeoutSec()) * time.Second
+}
+
+// ParseMediaResolution converts a string resolution config into interactions.MediaResolution.
+func ParseMediaResolution(raw string, fallback interactions.MediaResolution) interactions.MediaResolution {
+	switch config.NormalizeMediaResolution(raw, string(fallback)) {
+	case config.MediaResolutionLow:
+		return interactions.MediaResolutionLow
+	case config.MediaResolutionMedium:
+		return interactions.MediaResolutionMedium
+	case config.MediaResolutionUltraHigh:
+		return interactions.MediaResolutionUltraHigh
+	default:
 		return interactions.MediaResolutionHigh
 	}
-	return interactions.MediaResolutionUltraHigh
+}
+
+func (g *GeminiAnalyzer) defaultScanMode() string {
+	if g != nil && strings.TrimSpace(g.DefaultScanMode) != "" {
+		return config.NormalizeScanMode(g.DefaultScanMode)
+	}
+	return config.DefaultScanMode
+}
+
+func (g *GeminiAnalyzer) normalizeScanMode(scanMode string) string {
+	if strings.TrimSpace(scanMode) == "" {
+		return g.defaultScanMode()
+	}
+	return config.NormalizeScanMode(scanMode)
+}
+
+func (g *GeminiAnalyzer) resolutionForMode(scanMode string) interactions.MediaResolution {
+	mode := g.normalizeScanMode(scanMode)
+	if mode == ScanModeFullShelf {
+		if g != nil && g.FullShelfResolution != "" {
+			return g.FullShelfResolution
+		}
+		return ParseMediaResolution(config.DefaultVisionFullShelfResolution, interactions.MediaResolutionUltraHigh)
+	}
+	if g != nil && g.SingleShelfResolution != "" {
+		return g.SingleShelfResolution
+	}
+	return ParseMediaResolution(config.DefaultVisionSingleShelfResolution, interactions.MediaResolutionHigh)
+}
+
+func resolutionForMode(scanMode string) interactions.MediaResolution {
+	return (&GeminiAnalyzer{}).resolutionForMode(scanMode)
 }
 
 func (g *GeminiAnalyzer) AnalyzeBookshelf(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) ([]DetectedBook, error) {
@@ -283,15 +352,20 @@ func (g *GeminiAnalyzer) AnalyzeBookshelf(ctx context.Context, imageBytes []byte
 }
 
 func (g *GeminiAnalyzer) AnalyzeBookshelfDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) (*ScanResult, error) {
-	return g.analyzeDetailed(ctx, imageBytes, mimeType, apiKey, model, scanMode)
+	return g.AnalyzeBookshelfWithProgress(ctx, imageBytes, mimeType, apiKey, model, scanMode, nil)
+}
+
+func (g *GeminiAnalyzer) AnalyzeBookshelfWithProgress(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string, onProgress ProgressFunc) (*ScanResult, error) {
+	return g.analyzeDetailed(ctx, imageBytes, mimeType, apiKey, model, scanMode, onProgress)
 }
 
 func (g *GeminiAnalyzer) analyzeSinglePass(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) ([]DetectedBook, error) {
-	prompt := fullBookcasePrompt
-	maxTokens := 32768
-	if strings.TrimSpace(scanMode) == ScanModeSingleShelf {
-		prompt = shelfPrompt
-		maxTokens = 16384
+	mode := g.normalizeScanMode(scanMode)
+	prompt := shelfPrompt
+	maxTokens := 16384
+	if mode == ScanModeFullShelf {
+		prompt = fullBookcasePrompt
+		maxTokens = 32768
 	}
 	outText, err := g.runVisionInteractionWithConfig(
 		ctx,
@@ -301,7 +375,7 @@ func (g *GeminiAnalyzer) analyzeSinglePass(ctx context.Context, imageBytes []byt
 		mimeType,
 		apiKey,
 		model,
-		resolutionForMode(scanMode),
+		g.resolutionForMode(mode),
 		interactions.ThinkingLevelLow,
 		maxTokens,
 	)

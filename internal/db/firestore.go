@@ -184,6 +184,7 @@ type fsScanSessionDoc struct {
 	ErrorMessage      string `firestore:"error_message"`
 	ModelUsed         string `firestore:"model_used"`
 	TriageJSON        string `firestore:"triage_json"`
+	ProgressJSON      string `firestore:"progress_json,omitempty"`
 	TotalCandidates   int    `firestore:"total_candidates"`
 	PendingCount      int    `firestore:"pending_count"`
 	ConfirmedCount    int    `firestore:"confirmed_count"`
@@ -1786,6 +1787,24 @@ func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSO
 	return err
 }
 
+func (s *FirestoreStore) SetScanProgress(ctx context.Context, sessionID, progressJSON string) error {
+	c, err := s.col(ctx, "scan_sessions")
+	if err != nil {
+		return err
+	}
+	_, err = c.Doc(sessionID).Update(ctx, []firestore.Update{
+		{Path: "progress_json", Value: strings.TrimSpace(progressJSON)},
+		{Path: "updated_at", Value: nowRFC3339()},
+	})
+	if status.Code(err) == codes.NotFound {
+		return ErrNotFound
+	}
+	if err == nil {
+		s.invalidateUser(ctx)
+	}
+	return err
+}
+
 func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusStr, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error) {
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
@@ -1939,6 +1958,9 @@ func fsSessionDocToScanSession(d fsScanSessionDoc) ScanSession {
 	if strings.TrimSpace(d.TriageJSON) != "" {
 		ss.Triage = json.RawMessage(d.TriageJSON)
 	}
+	if strings.TrimSpace(d.ProgressJSON) != "" {
+		ss.Progress = json.RawMessage(d.ProgressJSON)
+	}
 	return ss
 }
 
@@ -2001,6 +2023,9 @@ func (s *FirestoreStore) GetScanSession(ctx context.Context, id string) (*ScanSe
 	}
 	if strings.TrimSpace(d.TriageJSON) != "" {
 		ss.Triage = json.RawMessage(d.TriageJSON)
+	}
+	if strings.TrimSpace(d.ProgressJSON) != "" {
+		ss.Progress = json.RawMessage(d.ProgressJSON)
 	}
 
 	candSnaps, err := snap.Ref.Collection("candidates").OrderBy("position", firestore.Asc).Documents(ctx).GetAll()

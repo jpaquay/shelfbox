@@ -45,6 +45,7 @@ type Store interface {
 	CreateScanSession(ctx context.Context, imagePath, imageMime string, width, height int, defaultLocationID, modelUsed string) (*ScanSession, error)
 	SetScanImagePath(ctx context.Context, sessionID, imagePath string) error
 	SetScanTriage(ctx context.Context, sessionID, triageJSON string) error
+	SetScanProgress(ctx context.Context, sessionID, progressJSON string) error
 	SaveScanResults(ctx context.Context, sessionID, status, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error)
 	AddScanCandidate(ctx context.Context, sessionID string, c ScanCandidateInput) (*ScanCandidate, error)
 	ListScanSessions(ctx context.Context, limit int) ([]ScanSession, error)

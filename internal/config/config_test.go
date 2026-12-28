@@ -24,6 +24,12 @@ func clearConfigEnv(t *testing.T) {
 		"ENABLE_GEMINI_SEARCH_GROUNDING", "GEMINI_SUMMARY_THINKING_LEVEL", "GEMINI_SUMMARY_MAX_OUTPUT_TOKENS",
 		"UNLIMITED_EMAILS", "USER_QUOTA_OVERRIDES",
 		"GEMINI_VISION_MODEL", "GEMINI_SUMMARY_MODEL", "GEMINI_LIVE_MODEL", "GEMINI_LIVE_VOICE",
+		"SCAN_DEFAULT_MODE", "SCAN_MAX_DIM_SINGLE_SHELF", "SCAN_MAX_DIM_FULL_SHELF",
+		"SCAN_MAX_DIM_QUICK_IDENTIFY", "SCAN_MAX_DIM_COVER", "SCAN_POLL_INTERVAL_MS",
+		"SCAN_STREAM_KEEPALIVE_SEC", "VISION_SINGLE_SHELF_RESOLUTION", "VISION_FULL_SHELF_RESOLUTION",
+		"VISION_TILE_TIMEOUT_SEC", "VISION_TILE_MAX_RETRIES", "VISION_TILE_RETRY_BASE_MS",
+		"VISION_TILE_WORKERS", "VISION_BOOKS_PER_TILE", "VISION_MAX_TILES",
+		"VISION_TRIAGE_TIMEOUT_SEC", "VISION_SINGLE_TRIAGE_TIMEOUT_SEC", "HTTP_WRITE_TIMEOUT_SEC",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -80,6 +86,30 @@ func TestLoadDefaultsAndCostGuardrails(t *testing.T) {
 	if cfg.VertexLocation != DefaultVertexLocation {
 		t.Fatalf("expected VertexLocation=%q, got %q", DefaultVertexLocation, cfg.VertexLocation)
 	}
+	if cfg.EffectiveDefaultScanMode() != ScanModeSingleShelf {
+		t.Fatalf("expected default scan mode %q, got %q", ScanModeSingleShelf, cfg.EffectiveDefaultScanMode())
+	}
+	if cfg.EffectiveScanMaxDim(ScanModeSingleShelf) != DefaultScanMaxDimSingleShelf ||
+		cfg.EffectiveScanMaxDim(ScanModeFullShelf) != DefaultScanMaxDimFullShelf ||
+		cfg.EffectiveScanMaxDimQuickIdentify() != DefaultScanMaxDimQuickIdentify ||
+		cfg.EffectiveScanMaxDimCover() != DefaultScanMaxDimCover ||
+		cfg.EffectiveScanPollIntervalMs() != DefaultScanPollIntervalMs ||
+		cfg.EffectiveScanStreamKeepaliveSec() != DefaultScanStreamKeepaliveSec {
+		t.Fatalf("unexpected scan dimension/polling defaults: %+v", cfg)
+	}
+	if cfg.EffectiveVisionResolution(ScanModeSingleShelf) != DefaultVisionSingleShelfResolution ||
+		cfg.EffectiveVisionResolution(ScanModeFullShelf) != DefaultVisionFullShelfResolution ||
+		cfg.EffectiveVisionTileTimeoutSec() != DefaultVisionTileTimeoutSec ||
+		cfg.VisionTileMaxRetries != DefaultVisionTileMaxRetries ||
+		cfg.EffectiveVisionTileRetryBaseMs() != DefaultVisionTileRetryBaseMs ||
+		cfg.EffectiveVisionTileWorkers() != DefaultVisionTileWorkers ||
+		cfg.EffectiveVisionBooksPerTile() != DefaultVisionBooksPerTile ||
+		cfg.EffectiveVisionMaxTiles() != DefaultVisionMaxTiles ||
+		cfg.EffectiveVisionTriageTimeoutSec() != DefaultVisionTriageTimeoutSec ||
+		cfg.EffectiveVisionSingleTriageTimeoutSec() != DefaultVisionSingleTriageTimeoutSec ||
+		cfg.EffectiveHTTPWriteTimeoutSec() != DefaultHTTPWriteTimeoutSec {
+		t.Fatalf("unexpected vision/timeout defaults: %+v", cfg)
+	}
 }
 
 func TestLoadCustomEnvOverrides(t *testing.T) {
@@ -111,6 +141,24 @@ func TestLoadCustomEnvOverrides(t *testing.T) {
 	t.Setenv("GEMINI_SUMMARY_MODEL", ModelGemini4Hydrogen)
 	t.Setenv("GEMINI_LIVE_MODEL", ModelGeminiLive1)
 	t.Setenv("GEMINI_LIVE_VOICE", "Aoede")
+	t.Setenv("SCAN_DEFAULT_MODE", "FULL_SHELF")
+	t.Setenv("SCAN_MAX_DIM_SINGLE_SHELF", "2200")
+	t.Setenv("SCAN_MAX_DIM_FULL_SHELF", "3800")
+	t.Setenv("SCAN_MAX_DIM_QUICK_IDENTIFY", "1800")
+	t.Setenv("SCAN_MAX_DIM_COVER", "1024")
+	t.Setenv("SCAN_POLL_INTERVAL_MS", "1500")
+	t.Setenv("SCAN_STREAM_KEEPALIVE_SEC", "15")
+	t.Setenv("VISION_SINGLE_SHELF_RESOLUTION", "medium")
+	t.Setenv("VISION_FULL_SHELF_RESOLUTION", "high")
+	t.Setenv("VISION_TILE_TIMEOUT_SEC", "90")
+	t.Setenv("VISION_TILE_MAX_RETRIES", "3")
+	t.Setenv("VISION_TILE_RETRY_BASE_MS", "800")
+	t.Setenv("VISION_TILE_WORKERS", "6")
+	t.Setenv("VISION_BOOKS_PER_TILE", "24")
+	t.Setenv("VISION_MAX_TILES", "18")
+	t.Setenv("VISION_TRIAGE_TIMEOUT_SEC", "20")
+	t.Setenv("VISION_SINGLE_TRIAGE_TIMEOUT_SEC", "12")
+	t.Setenv("HTTP_WRITE_TIMEOUT_SEC", "360")
 
 	cfg := Load()
 
@@ -147,6 +195,26 @@ func TestLoadCustomEnvOverrides(t *testing.T) {
 	if cfg.VisionModel != ModelGemini4Neon || cfg.SummaryModel != ModelGemini4Hydrogen || cfg.LiveModel != ModelGeminiLive1 || cfg.LiveVoice != "Aoede" {
 		t.Fatalf("unexpected model overrides: vision=%q summary=%q live=%q voice=%q", cfg.VisionModel, cfg.SummaryModel, cfg.LiveModel, cfg.LiveVoice)
 	}
+	if cfg.DefaultScanMode != ScanModeFullShelf ||
+		cfg.ScanMaxDimSingleShelf != 2200 ||
+		cfg.ScanMaxDimFullShelf != 3800 ||
+		cfg.ScanMaxDimQuickIdentify != 1800 ||
+		cfg.ScanMaxDimCover != 1024 ||
+		cfg.ScanPollIntervalMs != 1500 ||
+		cfg.ScanStreamKeepaliveSec != 15 ||
+		cfg.VisionSingleShelfResolution != MediaResolutionMedium ||
+		cfg.VisionFullShelfResolution != MediaResolutionHigh ||
+		cfg.VisionTileTimeoutSec != 90 ||
+		cfg.VisionTileMaxRetries != 3 ||
+		cfg.VisionTileRetryBaseMs != 800 ||
+		cfg.VisionTileWorkers != 6 ||
+		cfg.VisionBooksPerTile != 24 ||
+		cfg.VisionMaxTiles != 18 ||
+		cfg.VisionTriageTimeoutSec != 20 ||
+		cfg.VisionSingleTriageTimeoutSec != 12 ||
+		cfg.HTTPWriteTimeoutSec != 360 {
+		t.Fatalf("unexpected scan/vision overrides: %+v", cfg)
+	}
 }
 
 func TestLoadValidationAndFallbacks(t *testing.T) {
@@ -165,6 +233,10 @@ func TestLoadValidationAndFallbacks(t *testing.T) {
 	t.Setenv("GEMINI_LIVE_MODEL", "unknown-live-model")
 	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
 	t.Setenv("GOOGLE_CLOUD_REGION", "asia-northeast1")
+	t.Setenv("SCAN_DEFAULT_MODE", "invalid_mode")
+	t.Setenv("VISION_SINGLE_SHELF_RESOLUTION", "super_hd")
+	t.Setenv("VISION_TILE_TIMEOUT_SEC", "2")
+	t.Setenv("SCAN_POLL_INTERVAL_MS", "50")
 
 	cfg := Load()
 
@@ -194,6 +266,12 @@ func TestLoadValidationAndFallbacks(t *testing.T) {
 	}
 	if cfg.VertexLocation != "asia-northeast1" {
 		t.Fatalf("expected GOOGLE_CLOUD_REGION fallback, got %q", cfg.VertexLocation)
+	}
+	if cfg.DefaultScanMode != DefaultScanMode ||
+		cfg.VisionSingleShelfResolution != DefaultVisionSingleShelfResolution ||
+		cfg.VisionTileTimeoutSec != DefaultVisionTileTimeoutSec ||
+		cfg.ScanPollIntervalMs != DefaultScanPollIntervalMs {
+		t.Fatalf("expected scan/vision validation fallbacks, got %+v", cfg)
 	}
 
 	// Explicit AI_BACKEND=aistudio overrides GOOGLE_GENAI_USE_VERTEXAI=true.

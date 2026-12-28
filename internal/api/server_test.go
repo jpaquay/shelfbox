@@ -39,12 +39,13 @@ import (
 )
 
 type mockAnalyzer struct {
-	books      []vision.DetectedBook
-	triage     *vision.ScanTriage
-	analyzeErr error
-	lastMode   string
-	lastAPIKey string
-	calls      int
+	books          []vision.DetectedBook
+	triage         *vision.ScanTriage
+	progressEvents []vision.ScanProgress
+	analyzeErr     error
+	lastMode       string
+	lastAPIKey     string
+	calls          int
 }
 
 func (m *mockAnalyzer) AnalyzeBookshelf(_ context.Context, _ []byte, _, apiKey, _, scanMode string) ([]vision.DetectedBook, error) {
@@ -55,9 +56,18 @@ func (m *mockAnalyzer) AnalyzeBookshelf(_ context.Context, _ []byte, _, apiKey, 
 }
 
 func (m *mockAnalyzer) AnalyzeBookshelfDetailed(_ context.Context, _ []byte, _, apiKey, _, scanMode string) (*vision.ScanResult, error) {
+	return m.AnalyzeBookshelfWithProgress(context.Background(), nil, "", apiKey, "", scanMode, nil)
+}
+
+func (m *mockAnalyzer) AnalyzeBookshelfWithProgress(_ context.Context, _ []byte, _, apiKey, _, scanMode string, onProgress vision.ProgressFunc) (*vision.ScanResult, error) {
 	m.calls++
 	m.lastMode = scanMode
 	m.lastAPIKey = apiKey
+	if onProgress != nil {
+		for _, p := range m.progressEvents {
+			onProgress(p)
+		}
+	}
 	if m.analyzeErr != nil {
 		return &vision.ScanResult{Triage: m.triage}, m.analyzeErr
 	}
@@ -2194,5 +2204,131 @@ func TestUserQuotaOverridesAndQuickScanBucket(t *testing.T) {
 	}
 	if !settingsPayload.HasAPIKey || settingsPayload.APIKeySource != "vertex" || settingsPayload.AIBackend != "vertex" || !settingsPayload.Quota.ServerKeyAvailable {
 		t.Fatalf("expected Vertex ADC settings to report has_api_key=true, source=vertex, server_key_available=true; got %+v", settingsPayload)
+	}
+}
+
+func TestScanConfigDefaultsAndSSEProgressStreaming(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:              tmp,
+		CoversDir:            filepath.Join(tmp, "covers"),
+		ScansDir:             filepath.Join(tmp, "scans"),
+		DBPath:               filepath.Join(tmp, "shelfbox.db"),
+		GeminiAPIKey:         fakeTestKey("SyTestServerKey000000000000000000000"),
+		AllowServerGeminiKey: true,
+		VisionModel:          config.ModelGemini4Helium,
+		MaxUploadMB:          20,
+		ScanPollIntervalMs:   1500,
+	}
+	store, err := db.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	analyzer := &mockAnalyzer{
+		books: []vision.DetectedBook{
+			{Box2D: [4]int{50, 50, 400, 110}, Title: "Astérix le Gaulois", SeriesName: "Astérix", VolumeNumber: "1", ItemType: "comic", Confidence: "high"},
+		},
+		progressEvents: []vision.ScanProgress{
+			{Stage: "triage", ScanMode: config.ScanModeSingleShelf, Resolution: config.MediaResolutionHigh},
+			{Stage: "reading", ScanMode: config.ScanModeSingleShelf, Resolution: config.MediaResolutionHigh, Route: "decision_single_shelf", ReaderModel: config.ModelGemini4Helium, TotalTiles: 2, CompletedTiles: 1, DetectedSoFar: 1},
+			{Stage: "merging", ScanMode: config.ScanModeSingleShelf, Resolution: config.MediaResolutionHigh, TotalTiles: 2, CompletedTiles: 2, DetectedSoFar: 1},
+		},
+	}
+
+	srv := NewServer(cfg, store, analyzer, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. GET /api/settings exposes scan_config with single_shelf default and configured poll interval.
+	sResp, err := http.Get(ts.URL + "/api/settings")
+	if err != nil {
+		t.Fatalf("GET /api/settings: %v", err)
+	}
+	defer sResp.Body.Close()
+	var sPayload struct {
+		ScanConfig struct {
+			DefaultMode    string `json:"default_mode"`
+			PollIntervalMs int    `json:"poll_interval_ms"`
+			Modes          []struct {
+				ID         string `json:"id"`
+				MaxDim     int    `json:"max_dim"`
+				Resolution string `json:"resolution"`
+			} `json:"modes"`
+		} `json:"scan_config"`
+	}
+	if err := json.NewDecoder(sResp.Body).Decode(&sPayload); err != nil {
+		t.Fatalf("decode /api/settings: %v", err)
+	}
+	if sPayload.ScanConfig.DefaultMode != config.ScanModeSingleShelf || sPayload.ScanConfig.PollIntervalMs != 1500 {
+		t.Fatalf("unexpected scan_config: %+v", sPayload.ScanConfig)
+	}
+	if len(sPayload.ScanConfig.Modes) != 2 || sPayload.ScanConfig.Modes[0].ID != config.ScanModeSingleShelf || sPayload.ScanConfig.Modes[0].Resolution != config.MediaResolutionHigh {
+		t.Fatalf("expected single_shelf first with high resolution, got %+v", sPayload.ScanConfig.Modes)
+	}
+
+	// 2. POST /api/scans without scan_mode defaults to single_shelf and streams SSE progress + complete.
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	fw, _ := mw.CreateFormFile("image", "shelf.png")
+	_, _ = fw.Write(makeDistinctPNG(t, 4, 4, 7))
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/scans", &bodyBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/scans SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("expected 200 text/event-stream, got %d %q", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
+	}
+	rawSSE, _ := io.ReadAll(sseResp.Body)
+	sseText := string(rawSSE)
+	if analyzer.lastMode != config.ScanModeSingleShelf {
+		t.Fatalf("expected omitted scan_mode to default to %q, got %q", config.ScanModeSingleShelf, analyzer.lastMode)
+	}
+	for _, want := range []string{"event: progress", `"stage":"preparing"`, `"stage":"triage"`, `"stage":"reading"`, `"stage":"saving"`, "event: complete", "Astérix le Gaulois"} {
+		if !strings.Contains(sseText, want) {
+			t.Fatalf("expected SSE stream to contain %q, got:\n%s", want, sseText)
+		}
+	}
+
+	// 3. Persisted progress is present on GET /api/scans/{id}.
+	scansResp, err := http.Get(ts.URL + "/api/scans")
+	if err != nil {
+		t.Fatalf("GET /api/scans: %v", err)
+	}
+	defer scansResp.Body.Close()
+	var listOut struct {
+		Scans []db.ScanSession `json:"scans"`
+	}
+	_ = json.NewDecoder(scansResp.Body).Decode(&listOut)
+	if len(listOut.Scans) != 1 || !strings.Contains(string(listOut.Scans[0].Progress), `"saving"`) {
+		t.Fatalf("expected persisted progress on scan session, got %+v", listOut.Scans)
+	}
+
+	// 4. SSE error event on ErrNoBooksDetected.
+	analyzer.analyzeErr = vision.ErrNoBooksDetected
+	var errBuf bytes.Buffer
+	mwErr := multipart.NewWriter(&errBuf)
+	fwErr, _ := mwErr.CreateFormFile("image", "blank.png")
+	_, _ = fwErr.Write(makeDistinctPNG(t, 4, 4, 99))
+	_ = mwErr.Close()
+	errReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/scans", &errBuf)
+	errReq.Header.Set("Content-Type", mwErr.FormDataContentType())
+	errReq.Header.Set("Accept", "text/event-stream")
+	errResp, err := http.DefaultClient.Do(errReq)
+	if err != nil {
+		t.Fatalf("POST /api/scans SSE error case: %v", err)
+	}
+	defer errResp.Body.Close()
+	errTextBytes, _ := io.ReadAll(errResp.Body)
+	errText := string(errTextBytes)
+	if !strings.Contains(errText, "event: error") || !strings.Contains(errText, `"NO_BOOKS_DETECTED"`) {
+		t.Fatalf("expected SSE error event with NO_BOOKS_DETECTED, got:\n%s", errText)
 	}
 }

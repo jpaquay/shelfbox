@@ -58,7 +58,7 @@ spec:
             - name: ALLOW_SERVER_GEMINI_KEY
               value: "true"
             - name: GEMINI_VISION_MODEL
-              value: gemini-4-neon
+              value: gemini-4-helium
             - name: GEMINI_SUMMARY_MODEL
               value: gemini-3.5-flash-lite
             - name: GEMINI_LIVE_MODEL
@@ -93,6 +93,42 @@ spec:
               value: ""
             - name: USER_QUOTA_OVERRIDES
               value: ""
+            - name: SCAN_DEFAULT_MODE
+              value: single_shelf
+            - name: SCAN_MAX_DIM_SINGLE_SHELF
+              value: "2560"
+            - name: SCAN_MAX_DIM_FULL_SHELF
+              value: "3400"
+            - name: SCAN_MAX_DIM_QUICK_IDENTIFY
+              value: "1600"
+            - name: SCAN_MAX_DIM_COVER
+              value: "1200"
+            - name: SCAN_POLL_INTERVAL_MS
+              value: "2000"
+            - name: SCAN_STREAM_KEEPALIVE_SEC
+              value: "10"
+            - name: VISION_SINGLE_SHELF_RESOLUTION
+              value: high
+            - name: VISION_FULL_SHELF_RESOLUTION
+              value: ultra_high
+            - name: VISION_TILE_TIMEOUT_SEC
+              value: "75"
+            - name: VISION_TILE_MAX_RETRIES
+              value: "2"
+            - name: VISION_TILE_RETRY_BASE_MS
+              value: "500"
+            - name: VISION_TILE_WORKERS
+              value: "4"
+            - name: VISION_BOOKS_PER_TILE
+              value: "20"
+            - name: VISION_MAX_TILES
+              value: "14"
+            - name: VISION_TRIAGE_TIMEOUT_SEC
+              value: "12"
+            - name: VISION_SINGLE_TRIAGE_TIMEOUT_SEC
+              value: "8"
+            - name: HTTP_WRITE_TIMEOUT_SEC
+              value: "240"
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:
