@@ -2987,6 +2987,10 @@ table.data-table tr.clickable-row {
 
 .btn:focus-visible,
 .btn-icon-ghost:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
 .brand:focus-visible,
 .pill:focus-visible,
 .side-item:focus-visible,

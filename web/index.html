@@ -218,7 +218,7 @@
           <span class="voice-orb" id="voice-orb" aria-hidden="true"></span>
           <div>
             <strong data-i18n="voice.title">ShelfBox Voice</strong>
-            <small id="voice-status-text" data-i18n="voice.statusInitial">Ready · Gemini Live 1</small>
+            <small id="voice-status-text" role="status" aria-live="polite" data-i18n="voice.statusInitial">Ready · Gemini Live 1</small>
           </div>
         </div>
         <div class="voice-dock-controls">
@@ -228,7 +228,7 @@
           </button>
         </div>
       </div>
-      <div class="voice-transcripts" id="voice-transcripts">
+      <div class="voice-transcripts" id="voice-transcripts" role="log" aria-live="polite" aria-relevant="additions">
         <div class="voice-hint muted" data-i18n-html="voice.hintHtml">Tap <strong>Start Mic</strong> or type a command — ask for stats, search books, check missing series volumes, or navigate anywhere.</div>
       </div>
       <div class="voice-action-pill-row" id="voice-action-row" hidden></div>
@@ -247,7 +247,7 @@
           <svg width="15" height="15" aria-hidden="true"><use href="#ic-stop"/></svg>
           <span data-i18n="voice.stop">Stop</span>
         </button>
-        <input type="text" id="voice-text-input" placeholder="Or ask ShelfBox…" data-i18n-placeholder="voice.inputPlaceholder" autocomplete="off">
+        <input type="text" id="voice-text-input" placeholder="Or ask ShelfBox…" aria-label="Or ask ShelfBox…" data-i18n-placeholder="voice.inputPlaceholder" data-i18n-aria-label="voice.inputPlaceholder" autocomplete="off">
         <button type="submit" class="btn btn-secondary btn-sm" aria-label="Send message" data-i18n-aria-label="voice.sendAria">
           <svg width="15" height="15" aria-hidden="true"><use href="#ic-send"/></svg>
         </button>
@@ -324,7 +324,7 @@
     </div>
   </dialog>
 
-  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-relevant="additions text"></div>
 
   <script type="module" src="./app.js"></script>
 </body>
