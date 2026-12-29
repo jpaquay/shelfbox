@@ -1,7 +1,7 @@
 import { api, applyDynamicVisuals, esc, safeColor, safeHttpUrl, safeImageUrl, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { isDemoMode } from '../auth.js';
-import { t, tItemType, tConfidence, tScanStatus } from '../i18n.js';
+import { t, tHtml, tItemType, tConfidence, tScanStatus } from '../i18n.js';
 
 let activeCandidateId = '';
 let spineRotationDeg = 90;
@@ -370,7 +370,7 @@ function renderTriageStrip(triage, sess) {
   if (triage.has_glare >= 0.45) pills.push(`<span class="triage-pill warn">${esc(t('scan.flagGlare'))}</span>`);
   if (triage.has_narrow_spines >= 0.65) pills.push(`<span class="triage-pill">${esc(t('scan.flagNarrowSpines'))}</span>`);
   if (triage.has_clutter >= 0.60) pills.push(`<span class="triage-pill">${esc(t('scan.flagClutter'))}</span>`);
-  return `<div class="triage-strip" aria-label="${esc(t('scan.triageStripAria'))}">${pills.join('')}</div>`;
+  return `<div class="triage-strip" role="region" aria-label="${esc(t('scan.triageStripAria'))}">${pills.join('')}</div>`;
 }
 
 function renderCaptureCoaching(sess) {
@@ -584,10 +584,10 @@ async function renderUploadView(container, signal) {
                       ${renderTriageSummaryLine(sc.triage)}`}
                 </div>
                 <div class="row-actions">
-                  <button type="button" class="btn btn-sm btn-primary" data-resume-scan="${esc(sc.id)}">
+                  <button type="button" class="btn btn-sm btn-primary" data-resume-scan="${esc(sc.id)}" aria-label="${esc((active ? t('scan.viewProgressBtn') : (sc.pending_count > 0 ? t('scan.resumeBtn') : t('scan.openBtn'))) + ': ' + t('scan.recentDetected', { count: sc.total_candidates }))}">
                     ${esc(active ? t('scan.viewProgressBtn') : (sc.pending_count > 0 ? t('scan.resumeBtn') : t('scan.openBtn')))}
                   </button>
-                  ${demo ? '' : `<button type="button" class="btn btn-sm btn-danger" data-del-scan="${esc(sc.id)}">${esc(t('scan.deleteBtn'))}</button>`}
+                  ${demo ? '' : `<button type="button" class="btn btn-sm btn-danger" data-del-scan="${esc(sc.id)}" aria-label="${esc(t('scan.deleteBtn') + ': ' + t('scan.recentDetected', { count: sc.total_candidates }))}">${esc(t('scan.deleteBtn'))}</button>`}
                 </div>
               </div>
             `;
@@ -889,8 +889,8 @@ async function renderReviewWorkspace(container, sess, signal) {
         <h1 class="page-heading">${esc(reviewMode === 'batch' ? t('scan.workspaceBatchTitle') : t('scan.workspaceGuidedTitle'))}</h1>
         <div class="muted scan-workspace-counts">
           ${reviewMode === 'batch'
-            ? t('scan.workspaceBatchCount', { total: cands.length })
-            : t('scan.workspaceBookOf', { current: currentIdx + 1, total: cands.length })}
+            ? tHtml('scan.workspaceBatchCount', { total: cands.length })
+            : tHtml('scan.workspaceBookOf', { current: currentIdx + 1, total: cands.length })}
           · <span class="scan-count-confirmed">${esc(t('scan.workspaceConfirmed', { count: sess.confirmed_count }))}</span>
           · <span>${esc(t('scan.workspaceSkipped', { count: sess.skipped_count }))}</span>
           · <span class="scan-count-remaining">${esc(t('scan.workspaceRemaining', { count: sess.pending_count }))}</span>
@@ -909,7 +909,7 @@ async function renderReviewWorkspace(container, sess, signal) {
       </div>
     </div>
 
-    <div class="progress-track scan-workspace-progress" role="progressbar" aria-label="${esc(t('scan.workspaceGuidedTitle'))}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" data-progress-pct="${pct}"></div></div>
+    <div class="progress-track scan-workspace-progress" role="progressbar" aria-label="${esc(reviewMode === 'batch' ? t('scan.workspaceBatchTitle') : t('scan.workspaceGuidedTitle'))}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" data-progress-pct="${pct}"></div></div>
     ${renderTriageStrip(sess.triage, sess)}
     ${renderCaptureCoaching(sess)}
 
@@ -917,7 +917,7 @@ async function renderReviewWorkspace(container, sess, signal) {
       <div class="panel scan-stage-panel">
         <div class="shelf-stage">
           <img id="shelf-photo-img" src="${esc(workspaceImgSrc)}" alt="${esc(t('scan.stageAlt'))}" ${sess.image_width > 0 && sess.image_height > 0 ? `width="${Number(sess.image_width)}" height="${Number(sess.image_height)}" data-aspect-w="${Number(sess.image_width)}" data-aspect-h="${Number(sess.image_height)}"` : ''} decoding="async">
-          <svg class="shelf-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="${esc(t('scan.stageAlt'))}">
+          <svg class="shelf-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" role="group" aria-label="${esc(t('scan.stageAlt'))}">
             ${cands.map((c, idx) => {
               const x = clampCoord(c.box_xmin);
               const y = clampCoord(c.box_ymin);
@@ -1035,9 +1035,7 @@ async function renderReviewWorkspace(container, sess, signal) {
     }
   };
   missedModal?.addEventListener('close', () => {
-    if (missedOpenerEl && missedOpenerEl.isConnected) {
-      missedOpenerEl.focus();
-    }
+    if (missedOpenerEl && missedOpenerEl.isConnected) missedOpenerEl.focus();
     missedOpenerEl = null;
   });
   document.getElementById('btn-close-missed-modal')?.addEventListener('click', closeMissedModal);
@@ -1046,9 +1044,9 @@ async function renderReviewWorkspace(container, sess, signal) {
     if (e.target === missedModal) closeMissedModal();
   });
 
-  document.getElementById('btn-add-missed')?.addEventListener('click', () => {
+  document.getElementById('btn-add-missed')?.addEventListener('click', (e) => {
     if (!missedModal || !missedForm) return;
-    missedOpenerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    missedOpenerEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     missedForm.reset();
     if (!missedModal.open) missedModal.showModal();
     missedForm.querySelector('input[name="title"]')?.focus();
@@ -1146,7 +1144,7 @@ function renderBatchPaneHTML(sess, cands) {
             <div class="batch-actions">
               <span class="badge conf-${esc(c.confidence)}">${esc(tConfidence(c.confidence))}</span>
               ${st !== 'pending' ? `<span class="badge badge-${st === 'confirmed' ? 'read' : ''}">${esc(tScanStatus(st))}</span>` : ''}
-              <button type="button" class="btn btn-sm" data-edit-cand="${esc(c.id)}">${esc(t('scan.batchEditBtn'))}</button>
+              <button type="button" class="btn btn-sm" data-edit-cand="${esc(c.id)}" aria-label="${esc(t('scan.batchEditBtn') + ': ' + c.title)}">${esc(t('scan.batchEditBtn'))}</button>
             </div>
           </div>
         `;
@@ -1351,7 +1349,7 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
         <strong class="cand-lookup-title">${esc(t('scan.lookupTitle'))}</strong>
         <button type="button" class="btn btn-sm" id="btn-refresh-lookup">${esc(t('scan.reSearchBtn'))}</button>
       </div>
-      <div id="cand-matches" class="match-list">
+      <div id="cand-matches" class="match-list" aria-live="polite">
         <div class="muted picker-status-note">${esc(t('scan.lookupInit'))}</div>
       </div>
     </div>
@@ -1475,8 +1473,9 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
   });
 
   keyHandler = (e) => {
+    if (document.querySelector('dialog[open]')) return;
     const tag = (e.target && e.target.tagName) || '';
-    const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(e.target?.isContentEditable);
     if (!inField && (e.key === 's' || e.key === 'S')) {
       e.preventDefault();
       document.getElementById('btn-skip-cand')?.click();

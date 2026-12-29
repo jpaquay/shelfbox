@@ -216,15 +216,15 @@ func TestConfirmBatchAndRecentScansHardCap(t *testing.T) {
 	cfg := config.Config{DataDir: t.TempDir(), AuthMode: "none", MaxUploadMB: 5}
 	srv := NewServer(cfg, store, nil, nil, nil)
 
-	// 1. Verify recordRecentScan never exceeds maxRecentScanEntries.
-	for i := 0; i < maxRecentScanEntries+25; i++ {
+	// 1. Verify recordRecentScan never exceeds maxRecentScans.
+	for i := 0; i < maxRecentScans+25; i++ {
 		srv.recordRecentScan("k-"+string(rune('a'+(i%26)))+"-"+jsonNumber(i), "sess")
 	}
 	srv.recentScanMu.Lock()
 	count := len(srv.recentScans)
 	srv.recentScanMu.Unlock()
-	if count > maxRecentScanEntries {
-		t.Fatalf("expected recentScans capped at %d, got %d", maxRecentScanEntries, count)
+	if count > maxRecentScans {
+		t.Fatalf("expected recentScans capped at %d, got %d", maxRecentScans, count)
 	}
 
 	// 2. Verify handleConfirmBatch uses BatchScanStore cleanly.

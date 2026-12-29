@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/jpaquay/shelfbox/internal/auth"
+	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 )
+
+const maxFirebaseIDTokenLen = 16 << 10
 
 func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
@@ -63,17 +66,28 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many authentication attempts. Please try again shortly.")
 		return
 	}
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "id_token is required")
+		return
+	}
 	var body struct {
 		IDToken string `json:"id_token"`
 	}
 	limited := http.MaxBytesReader(w, r.Body, 64<<10)
-	if err := json.NewDecoder(io.LimitReader(limited, 64<<10)).Decode(&body); err != nil || strings.TrimSpace(body.IDToken) == "" {
+	if err := json.NewDecoder(io.LimitReader(limited, 64<<10)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "id_token is required")
 		return
 	}
-	user, err := s.Auth.Verifier.Verify(r.Context(), body.IDToken)
-	if err != nil {
-		log.Printf("auth session token verification failed: %v", err)
+	idToken := strings.TrimSpace(body.IDToken)
+	if idToken == "" || len(idToken) > maxFirebaseIDTokenLen {
+		writeError(w, http.StatusBadRequest, "id_token is required")
+		return
+	}
+	user, err := s.Auth.Verifier.Verify(r.Context(), idToken)
+	if err != nil || user == nil {
+		if err != nil {
+			log.Printf("auth session token verification failed: %v", crypto.RedactSecrets(err.Error()))
+		}
 		writeError(w, http.StatusUnauthorized, "invalid Firebase ID token")
 		return
 	}
@@ -82,6 +96,7 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Auth.SetSessionCookie(w, r, *user); err != nil {
+		log.Printf("auth session cookie creation failed: %v", crypto.RedactSecrets(err.Error()))
 		writeError(w, http.StatusInternalServerError, "failed to create session")
 		return
 	}
@@ -108,6 +123,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10)); err != nil {
+				log.Printf("auth logout session revocation persist failed: %v", crypto.RedactSecrets(err.Error()))
 				writeError(w, http.StatusServiceUnavailable, "failed to revoke session")
 				return
 			}

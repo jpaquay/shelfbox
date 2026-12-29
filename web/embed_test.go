@@ -390,3 +390,80 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 		t.Errorf("nd-analytics.js must set stripQuery: true")
 	}
 }
+
+func readWebAsset(t *testing.T, p string) string {
+	t.Helper()
+	b, err := fs.ReadFile(Assets, p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	return string(b)
+}
+
+func TestSampleDataReconciliationInvariants(t *testing.T) {
+	demoJS := readWebAsset(t, "demo_data.js")
+	itemsStart := strings.Index(demoJS, "const DEMO_ITEMS = [")
+	itemsEnd := strings.Index(demoJS, "function escapeXml")
+	if itemsStart < 0 || itemsEnd <= itemsStart {
+		t.Fatalf("demo_data.js missing DEMO_ITEMS array definition")
+	}
+	demoSection := demoJS[itemsStart:itemsEnd]
+
+	// 1. Reconcile total items: exactly 14 items
+	demoIDRe := regexp.MustCompile(`(?m)^\s*id:\s*'([^']+)'`)
+	ids := demoIDRe.FindAllStringSubmatch(demoSection, -1)
+	if len(ids) != 14 {
+		t.Fatalf("expected 14 sample items, found %d", len(ids))
+	}
+
+	// Verify all demo item IDs are unique and start with 'demo-'
+	seenIDs := make(map[string]bool)
+	for _, m := range ids {
+		id := m[1]
+		if !strings.HasPrefix(id, "demo-") {
+			t.Errorf("demo item id %q must start with 'demo-'", id)
+		}
+		if seenIDs[id] {
+			t.Errorf("duplicate demo item id %q", id)
+		}
+		seenIDs[id] = true
+	}
+
+	// 2. Reconcile reading statuses: exactly 13 owned + 1 wishlist
+	statusRe := regexp.MustCompile(`(?m)^\s*reading_status:\s*'([^']+)'`)
+	statuses := statusRe.FindAllStringSubmatch(demoSection, -1)
+	wishlistCount := 0
+	ownedCount := 0
+	for _, m := range statuses {
+		st := m[1]
+		if st == "wishlist" {
+			wishlistCount++
+		} else {
+			ownedCount++
+		}
+	}
+	if wishlistCount != 1 {
+		t.Errorf("wishlist items = %d, want 1", wishlistCount)
+	}
+	if ownedCount != 13 {
+		t.Errorf("owned items = %d, want 13", ownedCount)
+	}
+	if ownedCount+wishlistCount != 14 {
+		t.Errorf("total owned (%d) + wishlist (%d) != 14", ownedCount, wishlistCount)
+	}
+
+	// 3. Verify reconciliation string parity across catalogs
+	en := parseLocaleFile(t, "locales/en.js")
+	fr := parseLocaleFile(t, "locales/fr.js")
+	const enExpected = "14 sample items: 13 owned + 1 wishlist"
+	const frExpected = "14 ouvrages d’exemple : 13 possédés + 1 liste d’envies"
+
+	for _, key := range []string{"demo.bannerHtml", "privacy.p1Html"} {
+		if !strings.Contains(en[key], enExpected) {
+			t.Errorf("locales/en.js %s must contain %q", key, enExpected)
+		}
+		if !strings.Contains(fr[key], frExpected) {
+			t.Errorf("locales/fr.js %s must contain %q", key, frExpected)
+		}
+	}
+}

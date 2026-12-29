@@ -45,7 +45,8 @@ export function url(path) {
   if (!path) return '';
   const raw = String(path).trim();
   if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
-  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return '';
+  // Strip ASCII control/whitespace chars before scheme check to block obfuscated schemes (e.g. java\tscript:).
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw.replace(/[\x00-\x20\x7f]/g, ''))) return '';
   return BASE_PATH + raw.replace(/^\/+/, '');
 }
 
@@ -171,11 +172,21 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
   }
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
+  const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   return new Promise((resolve) => {
     let settled = false;
+    const onBackdropClick = (e) => {
+      if (e.target === modal) finish(false);
+    };
+    const onCancel = (e) => {
+      e.preventDefault();
+      finish(false);
+    };
     const finish = (val) => {
       if (settled) return;
       settled = true;
+      modal.removeEventListener('click', onBackdropClick);
+      modal.removeEventListener('cancel', onCancel);
       try {
         if (modal.open) modal.close();
       } catch {
@@ -199,15 +210,8 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
       </div>
     `;
 
-    const onBackdropClick = (e) => {
-      if (e.target === modal) finish(false);
-    };
-    const onCancel = (e) => {
-      e.preventDefault();
-      finish(false);
-    };
-    modal.addEventListener('click', onBackdropClick, { once: true });
-    modal.addEventListener('cancel', onCancel, { once: true });
+    modal.addEventListener('click', onBackdropClick);
+    modal.addEventListener('cancel', onCancel);
     body.querySelector('#btn-confirm-close')?.addEventListener('click', () => finish(false), { once: true });
     body.querySelector('#btn-confirm-cancel')?.addEventListener('click', () => finish(false), { once: true });
     body.querySelector('#btn-confirm-ok')?.addEventListener('click', () => finish(true), { once: true });
@@ -283,6 +287,7 @@ export function toast(msg, isError = false) {
   const el = document.createElement('div');
   el.className = 'toast' + (isError ? ' error' : '');
   el.setAttribute('role', isError ? 'alert' : 'status');
+  el.setAttribute('aria-live', isError ? 'assertive' : 'polite');
   el.setAttribute('aria-atomic', 'true');
   el.textContent = msg;
   region.appendChild(el);

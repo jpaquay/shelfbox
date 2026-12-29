@@ -214,7 +214,7 @@
           <span class="voice-orb" id="voice-orb" aria-hidden="true"></span>
           <div>
             <strong data-i18n="voice.title">ShelfBox Voice</strong>
-            <small id="voice-status-text" data-i18n="voice.statusInitial">Ready · Gemini Live 1</small>
+            <small id="voice-status-text" role="status" aria-live="polite" data-i18n="voice.statusInitial">Ready · Gemini Live 1</small>
           </div>
         </div>
         <div class="voice-dock-controls">
@@ -325,7 +325,7 @@
     </div>
   </dialog>
 
-  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-relevant="additions text"></div>
 
   <script type="module" src="./app.js"></script>
 </body>

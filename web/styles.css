@@ -3206,6 +3206,10 @@ table.data-table tr.clickable-row {
 
 .btn:focus-visible,
 .btn-icon-ghost:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
 .brand:focus-visible,
 .pill:focus-visible,
 .side-item:focus-visible,
@@ -3364,7 +3368,7 @@ label.btn:has(.sr-only:focus-visible) {
 .quick-search-input { flex: 1 1 200px; }
 .barcode-scanner-box { margin-bottom: 0.85rem; padding: 0.65rem; border: 1px solid var(--border); border-radius: 8px; background: #0f172a; text-align: center; }
 .barcode-video { max-width: 100%; max-height: 220px; border-radius: 6px; display: block; margin: 0 auto 0.5rem; }
-.quick-matches-list { margin-bottom: 0.85rem; }
+.quick-matches-list, #quick-matches { margin-bottom: 0.85rem; }
 .add-cover-status { font-size: 0.76rem; }
 
 .scan-summary-line { font-size: 0.74rem; margin-top: 0.18rem; }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,11 +56,21 @@ type quotaBlockError struct {
 
 func (s *Server) getIntSetting(ctx context.Context, key string) int {
 	raw, err := s.Store.GetSetting(ctx, key)
-	if err != nil || strings.TrimSpace(raw) == "" {
+	if err != nil {
 		return 0
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || v < 0 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(trimmed, "-") {
+			return math.MaxInt
+		}
+		return 0
+	}
+	if v < 0 {
 		return 0
 	}
 	return v
@@ -218,13 +229,17 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 
 	scanLimit, voiceLimit, quickLimit := s.effectiveStarterLimits(ctx)
 
-	settingKey := settingStarterScansUsed
-	limit := scanLimit
-	dailyLimiter := s.DailyScanLimiter
-	dailyKey := "global:scan"
-	exceededMsg := "Your free starter scans are used up. Connect your own free Google AI Studio key in 60 seconds to continue."
-	capMsg := "Shared starter scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	var settingKey, dailyKey, exceededMsg, capMsg string
+	var limit int
+	var dailyLimiter *userRateLimiter
 	switch kind {
+	case "scan":
+		settingKey = settingStarterScansUsed
+		limit = scanLimit
+		dailyLimiter = s.DailyScanLimiter
+		dailyKey = "global:scan"
+		exceededMsg = "Your free starter scans are used up. Connect your own free Google AI Studio key in 60 seconds to continue."
+		capMsg = "Shared starter scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
 	case "voice":
 		settingKey = settingStarterVoiceUsed
 		limit = voiceLimit
@@ -239,6 +254,12 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		dailyKey = "global:quick_scan"
 		exceededMsg = "Your free single-cover scan allowance is used up. Connect your own free Google AI Studio key in 60 seconds to continue."
 		capMsg = "Shared single-cover scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	default:
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "INVALID_QUOTA_KIND",
+			Message:    "Invalid AI quota category.",
+		}
 	}
 
 	// Per-UID striped lock serializes store read+write without blocking unrelated users across Firestore RPCs.
@@ -255,7 +276,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		s.inFlightDaily = make(map[string]int)
 	}
 	inFlight := s.inFlightStarter[slotKey]
-	if limit <= 0 || used+inFlight >= limit {
+	if limit <= 0 || used >= limit || inFlight >= limit-used {
 		s.quotaMu.Unlock()
 		uidMu.Unlock()
 		return "", "", noop, noop, &quotaBlockError{
@@ -302,7 +323,10 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 				} else {
 					uidMu.Lock()
 					cur := s.getIntSetting(persistCtx, settingKey)
-					if err := s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur+1)); err != nil {
+					if cur < math.MaxInt {
+						cur++
+					}
+					if err := s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur)); err != nil {
 						log.Printf("quota persist error (uid=%s key=%s): %v", uid, settingKey, err)
 					}
 					uidMu.Unlock()
@@ -334,7 +358,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 }
 
 func (s *Server) markUserKeyInvalidIfAuthError(ctx context.Context, keySource string, err error) (handled bool) {
-	if err == nil || keySource != "settings" {
+	if err == nil || keySource != "settings" || s.Store == nil {
 		return false
 	}
 	lower := strings.ToLower(err.Error())

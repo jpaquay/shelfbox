@@ -98,9 +98,9 @@ export function openByokWizard(opts = {}) {
 
   const renderStepPills = () => `
     <div class="byok-steps" aria-label="${esc(t('byok.stepsAria'))}">
-      <span class="byok-step-pill ${step === 1 ? 'active' : (step > 1 ? 'done' : '')}">${esc(t('byok.step1'))}</span>
-      <span class="byok-step-pill ${step === 2 ? 'active' : (step > 2 ? 'done' : '')}">${esc(t('byok.step2'))}</span>
-      <span class="byok-step-pill ${step === 3 ? 'active' : ''}">${esc(t('byok.step3'))}</span>
+      <span class="byok-step-pill ${step === 1 ? 'active' : (step > 1 ? 'done' : '')}" ${step === 1 ? 'aria-current="step"' : ''}>${esc(t('byok.step1'))}</span>
+      <span class="byok-step-pill ${step === 2 ? 'active' : (step > 2 ? 'done' : '')}" ${step === 2 ? 'aria-current="step"' : ''}>${esc(t('byok.step2'))}</span>
+      <span class="byok-step-pill ${step === 3 ? 'active' : ''}" ${step === 3 ? 'aria-current="step"' : ''}>${esc(t('byok.step3'))}</span>
     </div>
   `;
 
@@ -201,6 +201,8 @@ export function openByokWizard(opts = {}) {
       const showStatus = (msg, kind = 'info') => {
         statusBox.hidden = false;
         statusBox.className = `byok-status-msg ${kind}`;
+        statusBox.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+        statusBox.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
         statusBox.textContent = msg;
       };
 

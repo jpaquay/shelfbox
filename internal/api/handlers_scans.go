@@ -14,7 +14,6 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +29,9 @@ import (
 const (
 	maxConcurrentScansPerUser = 2
 	maxConcurrentScansGlobal  = 2
-	maxRecentScanEntries      = 5000
+	maxRecentScans            = 5000
+	maxBatchCandidateIDs      = 500
+	maxScanMultipartInMem     = 4 << 20
 	defaultSSEMaxDuration     = 300 * time.Second
 )
 
@@ -84,7 +85,6 @@ func acquireScanSlot(s *Server, uid string) (release func(), httpStatus int, cod
 		})
 	}, 0, "", ""
 }
-
 func (s *Server) handleListScans(w http.ResponseWriter, r *http.Request) {
 	sessions, err := s.Store.ListScanSessions(r.Context(), 25)
 	if err != nil {
@@ -97,9 +97,16 @@ func (s *Server) handleListScans(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	maxBytes := s.Cfg.MaxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
-	if err := r.ParseMultipartForm(maxBytes); err != nil {
+	parseMem := maxBytes
+	if parseMem > maxScanMultipartInMem {
+		parseMem = maxScanMultipartInMem
+	}
+	if err := r.ParseMultipartForm(parseMem); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid upload or exceeds %dMB limit", s.Cfg.MaxUploadMB))
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	file, _, err := r.FormFile("image")
@@ -123,6 +130,10 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	locationID := strings.TrimSpace(r.FormValue("location_id"))
+	if locationID != "" && !isValidResourceID(locationID) {
+		writeError(w, http.StatusBadRequest, "invalid location_id")
+		return
+	}
 	scanMode := strings.TrimSpace(r.FormValue("scan_mode"))
 	if scanMode == "" {
 		scanMode = s.Cfg.EffectiveDefaultScanMode()
@@ -135,12 +146,17 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		strings.TrimSpace(r.FormValue("stream")) == "1"
 	cfg, _, bErr := vision.ValidateImageBounds(imageBytes, vision.MaxVisionImageDim, vision.MaxVisionImagePixels)
 	if bErr != nil {
-		writeCodeError(w, http.StatusBadRequest, "IMAGE_TOO_LARGE", bErr.Error())
+		if errors.Is(bErr, vision.ErrImageTooLarge) {
+			writeCodeError(w, http.StatusBadRequest, "IMAGE_TOO_LARGE", "image dimensions exceed allowed limits")
+		} else {
+			log.Printf("scan image validation failed: %v", bErr)
+			writeCodeError(w, http.StatusBadRequest, "INVALID_IMAGE", "invalid image file")
+		}
 		return
 	}
 	width, _ := strconv.Atoi(r.FormValue("width"))
 	height, _ := strconv.Atoi(r.FormValue("height"))
-	if width <= 0 || height <= 0 {
+	if width <= 0 || height <= 0 || width > vision.MaxVisionImageDim || height > vision.MaxVisionImageDim {
 		width = cfg.Width
 		height = cfg.Height
 	}
@@ -162,6 +178,10 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "vision analyzer unavailable")
 		return
 	}
+	if s.Blobs == nil {
+		writeError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
 	if s.ScanLimiter != nil && !s.ScanLimiter.Allow("scan:"+uid) {
 		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many bookshelf scan requests. Please wait before scanning again.")
 		return
@@ -175,7 +195,6 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseScanSlot()
-
 	apiKey, keySource, commitUsage, releaseUsage, block := s.checkAndReserveAICall(r.Context(), r, "scan")
 	if block != nil {
 		writeCodeError(w, block.HTTPStatus, block.Code, block.Message)
@@ -183,11 +202,6 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseUsage()
 	_, _, visionModel, _, _ := s.resolveGeminiConfig(r.Context())
-
-	if s.Blobs == nil {
-		writeError(w, http.StatusServiceUnavailable, "blob store unavailable")
-		return
-	}
 
 	sess, err := s.Store.CreateScanSession(r.Context(), "", mimeType, width, height, locationID, visionModel)
 	if err != nil {
@@ -197,7 +211,7 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	filename := sess.ID + ext
 	if err := s.Blobs.Put(r.Context(), blob.KindScans, filename, imageBytes, mimeType); err != nil {
-		log.Printf("scans: blob put failed for session=%s: %v", sess.ID, err)
+		log.Printf("scan blob put failed for session %s: %v", sess.ID, crypto.RedactSecrets(err.Error()))
 		_, _ = s.Store.DeleteScanSession(r.Context(), sess.ID)
 		writeError(w, http.StatusInternalServerError, "failed to store scan image")
 		return
@@ -205,6 +219,8 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	// Update stored image filename
 	if err := s.Store.SetScanImagePath(r.Context(), sess.ID, filename); err != nil {
+		_ = s.Blobs.Delete(r.Context(), blob.KindScans, filename)
+		_, _ = s.Store.DeleteScanSession(r.Context(), sess.ID)
 		writeStoreError(w, err)
 		return
 	}
@@ -404,7 +420,8 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 			respondScanErr(http.StatusUnprocessableEntity, "NO_BOOKS_DETECTED", "No books or comic spines detected in this photo. Please take a clearer shot of your shelves.")
 			return
 		}
-		respondScanErr(http.StatusBadGateway, "", err.Error())
+		log.Printf("scan analysis failed for session %s: %v", sess.ID, crypto.RedactSecrets(err.Error()))
+		respondScanErr(http.StatusBadGateway, "", "bookshelf scan analysis failed")
 		return
 	}
 	s.recordRecentScan(scanDedupKey, sess.ID)
@@ -460,6 +477,10 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetScan(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid scan id")
+		return
+	}
 	sess, err := s.Store.GetScanSession(r.Context(), id)
 	if err != nil {
 		writeStoreError(w, err)
@@ -470,19 +491,29 @@ func (s *Server) handleGetScan(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteScan(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid scan id")
+		return
+	}
 	imgPath, err := s.Store.DeleteScanSession(r.Context(), id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	if imgPath != "" && s.Blobs != nil {
-		_ = s.Blobs.Delete(r.Context(), blob.KindScans, filepath.Base(imgPath))
+		if base := filepath.Base(imgPath); isSafeBlobFilename(base) {
+			_ = s.Blobs.Delete(r.Context(), blob.KindScans, base)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid scan id")
+		return
+	}
 	sess, err := s.Store.GetScanSession(r.Context(), id)
 	if err != nil {
 		writeStoreError(w, err)
@@ -493,6 +524,10 @@ func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filename := filepath.Base(sess.ImagePath)
+	if !isSafeBlobFilename(filename) {
+		writeError(w, http.StatusNotFound, "scan image missing")
+		return
+	}
 	cacheControl := "private, max-age=86400"
 	if ss, ok := s.Blobs.(blob.StreamStore); ok {
 		meta, err := ss.Stat(r.Context(), blob.KindScans, filename)
@@ -543,6 +578,10 @@ func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLookupCandidate(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	cid := r.PathValue("cid")
+	if !isValidResourceID(sid) || !isValidResourceID(cid) {
+		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
+		return
+	}
 	cand, err := s.Store.GetScanCandidate(r.Context(), sid, cid)
 	if err != nil {
 		writeStoreError(w, err)
@@ -566,6 +605,10 @@ func (s *Server) handleLookupCandidate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	cid := r.PathValue("cid")
+	if !isValidResourceID(sid) || !isValidResourceID(cid) {
+		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
+		return
+	}
 
 	sess, err := s.Store.GetScanSession(r.Context(), sid)
 	if err != nil {
@@ -581,6 +624,10 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 	var in db.ItemInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if err := validateItemInputBounds(&in); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if strings.TrimSpace(in.LocationID) == "" {
@@ -639,6 +686,10 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleSkipCandidate(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	cid := r.PathValue("cid")
+	if !isValidResourceID(sid) || !isValidResourceID(cid) {
+		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
+		return
+	}
 	if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "skipped"); err != nil {
 		writeStoreError(w, err)
 		return
@@ -654,6 +705,10 @@ func (s *Server) handleSkipCandidate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReopenCandidate(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	cid := r.PathValue("cid")
+	if !isValidResourceID(sid) || !isValidResourceID(cid) {
+		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
+		return
+	}
 	if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "pending"); err != nil {
 		writeStoreError(w, err)
 		return
@@ -668,6 +723,10 @@ func (s *Server) handleReopenCandidate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
+	if !isValidResourceID(sid) {
+		writeError(w, http.StatusBadRequest, "invalid scan id")
+		return
+	}
 	sess, err := s.Store.GetScanSession(r.Context(), sid)
 	if err != nil {
 		writeStoreError(w, err)
@@ -683,6 +742,24 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if len(body.CandidateIDs) > maxBatchCandidateIDs {
+		writeError(w, http.StatusBadRequest, "too many candidate_ids")
+		return
+	}
+	if len(body.LabelIDs) > maxItemLabels {
+		writeError(w, http.StatusBadRequest, "too many label_ids")
+		return
+	}
+	for _, lid := range body.LabelIDs {
+		if trimmed := strings.TrimSpace(lid); trimmed != "" && !isValidResourceID(trimmed) {
+			writeError(w, http.StatusBadRequest, "invalid label_id")
+			return
+		}
+	}
+	if loc := strings.TrimSpace(body.LocationID); loc != "" && !isValidResourceID(loc) {
+		writeError(w, http.StatusBadRequest, "invalid location_id")
 		return
 	}
 
@@ -706,14 +783,23 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	wantSet := make(map[string]bool, len(body.CandidateIDs))
 	for _, cid := range body.CandidateIDs {
 		cid = strings.TrimSpace(cid)
-		if cid != "" {
-			wantSet[cid] = true
+		if cid == "" {
+			continue
 		}
+		if !isValidResourceID(cid) {
+			writeError(w, http.StatusBadRequest, "invalid candidate_id")
+			return
+		}
+		wantSet[cid] = true
 	}
 
 	minConf := strings.ToLower(strings.TrimSpace(body.MinConfidence))
 	if minConf == "" {
 		minConf = "all"
+	}
+	if minConf != "all" && minConf != "medium" && minConf != "high" {
+		writeError(w, http.StatusBadRequest, "invalid min_confidence")
+		return
 	}
 	locID := strings.TrimSpace(body.LocationID)
 	if locID == "" {
@@ -836,6 +922,10 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
+	if !isValidResourceID(sid) {
+		writeError(w, http.StatusBadRequest, "invalid scan id")
+		return
+	}
 	sess, err := s.Store.GetScanSession(r.Context(), sid)
 	if err != nil {
 		writeStoreError(w, err)
@@ -848,12 +938,21 @@ func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
+	if len(body.CandidateIDs) > maxBatchCandidateIDs {
+		writeError(w, http.StatusBadRequest, "too many candidate_ids")
+		return
+	}
 	wantSet := make(map[string]bool, len(body.CandidateIDs))
 	for _, cid := range body.CandidateIDs {
 		cid = strings.TrimSpace(cid)
-		if cid != "" {
-			wantSet[cid] = true
+		if cid == "" {
+			continue
 		}
+		if !isValidResourceID(cid) {
+			writeError(w, http.StatusBadRequest, "invalid candidate_id")
+			return
+		}
+		wantSet[cid] = true
 	}
 	for _, cand := range sess.Candidates {
 		if cand.Status != "pending" {
@@ -895,6 +994,10 @@ func meetsConfidence(actual, minRequired string) bool {
 
 func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
+	if !isValidResourceID(sid) {
+		writeError(w, http.StatusBadRequest, "invalid scan id")
+		return
+	}
 	if _, err := s.Store.GetScanSession(r.Context(), sid); err != nil {
 		writeStoreError(w, err)
 		return
@@ -912,6 +1015,17 @@ func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Title) == "" {
 		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if len(body.Title) > maxItemTitleLen ||
+		len(body.SeriesName) > 300 ||
+		len(body.VolumeNumber) > maxItemShortFieldLen ||
+		len(body.Authors) > maxItemTextLen ||
+		len(body.Publisher) > 300 ||
+		len(body.ItemType) > maxItemShortFieldLen ||
+		len(body.Language) > maxItemCodeLen ||
+		len(body.ISBN) > maxItemCodeLen {
+		writeError(w, http.StatusBadRequest, "candidate field exceeds max length")
 		return
 	}
 	if !isValidBox2D(body.Box2D) {
@@ -963,26 +1077,26 @@ func (s *Server) recordRecentScan(key, sessionID string) {
 	if s.recentScans == nil {
 		s.recentScans = make(map[string]recentScanEntry)
 	}
-	if len(s.recentScans) >= maxRecentScanEntries {
+	if _, exists := s.recentScans[key]; !exists && len(s.recentScans) >= maxRecentScans {
 		now := time.Now()
 		for k, v := range s.recentScans {
-			if now.After(v.ExpiresAt) {
+			if !now.Before(v.ExpiresAt) {
 				delete(s.recentScans, k)
 			}
 		}
-		if len(s.recentScans) >= maxRecentScanEntries {
-			type kv struct {
-				k string
-				t time.Time
-			}
-			all := make([]kv, 0, len(s.recentScans))
+		if len(s.recentScans) >= maxRecentScans {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
 			for k, v := range s.recentScans {
-				all = append(all, kv{k: k, t: v.ExpiresAt})
+				if first || v.ExpiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.ExpiresAt
+					first = false
+				}
 			}
-			sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
-			evict := len(s.recentScans) - maxRecentScanEntries + 1
-			for i := 0; i < evict && i < len(all); i++ {
-				delete(s.recentScans, all[i].k)
+			if oldestKey != "" {
+				delete(s.recentScans, oldestKey)
 			}
 		}
 	}

@@ -9,7 +9,11 @@ import (
 	"time"
 )
 
-const maxRateLimiterEntries = 10000
+const (
+	maxRateLimiterEntries = 10000
+	maxXFFHops            = 32
+	maxFallbackIPLen      = 128
+)
 
 var (
 	cgnatCIDR = func() *net.IPNet {
@@ -41,14 +45,18 @@ type rateWindow struct {
 // userRateLimiter enforces fixed-window quotas keyed by user ID, IP, or global circuit breaker key.
 // limit == 0 fails closed (0 capacity); limit < 0 disables the cap (unlimited).
 type userRateLimiter struct {
-	mu       sync.Mutex
-	limit    int
-	window   time.Duration
-	users    map[string]rateWindow
-	peakSize int
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	lastSweep time.Time
+	users     map[string]rateWindow
+	peakSize  int
 }
 
 func newUserRateLimiter(limit int, window time.Duration) *userRateLimiter {
+	if window <= 0 {
+		window = time.Minute
+	}
 	return &userRateLimiter{
 		limit:  limit,
 		window: window,
@@ -73,7 +81,7 @@ func (l *userRateLimiter) Remaining(key string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	w, ok := l.users[key]
-	if !ok || now.After(w.reset) {
+	if !ok || !now.Before(w.reset) {
 		return l.limit
 	}
 	rem := l.limit - w.count
@@ -84,8 +92,9 @@ func (l *userRateLimiter) Remaining(key string) int {
 }
 
 func (l *userRateLimiter) purgeExpiredLocked(now time.Time) {
+	l.lastSweep = now
 	for k, win := range l.users {
-		if now.After(win.reset) {
+		if !now.Before(win.reset) {
 			delete(l.users, k)
 		}
 	}
@@ -110,13 +119,20 @@ func (l *userRateLimiter) Allow(key string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.users == nil {
+		l.users = make(map[string]rateWindow)
+	}
+	window := l.window
+	if window <= 0 {
+		window = time.Minute
+	}
 
-	if len(l.users) > 2000 {
+	if len(l.users) > 2000 && (len(l.users) >= maxRateLimiterEntries || now.Sub(l.lastSweep) >= time.Second) {
 		l.purgeExpiredLocked(now)
 	}
 
 	w, ok := l.users[key]
-	if !ok || now.After(w.reset) {
+	if !ok || !now.Before(w.reset) {
 		if !ok && len(l.users) >= maxRateLimiterEntries {
 			l.purgeExpiredLocked(now)
 			// Fail closed for unseen keys while saturated rather than O(N log N) sorting under lock
@@ -125,7 +141,7 @@ func (l *userRateLimiter) Allow(key string) bool {
 				return false
 			}
 		}
-		l.users[key] = rateWindow{count: 1, reset: now.Add(l.window)}
+		l.users[key] = rateWindow{count: 1, reset: now.Add(window)}
 		if len(l.users) > l.peakSize {
 			l.peakSize = len(l.users)
 		}
@@ -198,13 +214,18 @@ func isTrustedProxyRemoteAddr(remoteAddr string) bool {
 }
 
 func clientIPFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	// Walk X-Forwarded-For right-to-left only when the immediate peer is a trusted proxy
 	// (Cloud Run / GFE / private ingress), preventing direct-client XFF spoofing.
 	if isTrustedProxyRemoteAddr(r.RemoteAddr) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			var fallback string
-			for i := len(parts) - 1; i >= 0; i-- {
+			hops := 0
+			for i := len(parts) - 1; i >= 0 && hops < maxXFFHops; i-- {
+				hops++
 				raw := strings.TrimSpace(parts[i])
 				ip := net.ParseIP(raw)
 				if ip == nil || ip.IsUnspecified() {
@@ -227,7 +248,14 @@ func clientIPFromRequest(r *http.Request) string {
 		if ip := net.ParseIP(host); ip != nil {
 			return normalizeClientIP(ip)
 		}
+		if len(host) > maxFallbackIPLen {
+			return host[:maxFallbackIPLen]
+		}
 		return host
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if len(remote) > maxFallbackIPLen {
+		return remote[:maxFallbackIPLen]
+	}
+	return remote
 }

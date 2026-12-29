@@ -90,7 +90,7 @@ export async function openItemModal(itemId, onChanged) {
             <div class="detail-badges-row">
               <span class="badge">${esc(tItemType(it.item_type))}</span>
               ${it.series_name ? (it.series_id
-                ? `<a href="#/series/${esc(it.series_id)}" class="badge badge-series-link" id="link-item-series">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''} ↗</a>`
+                ? `<a href="#/series/${esc(encodeURIComponent(it.series_id))}" class="badge badge-series-link" id="link-item-series">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''} ↗</a>`
                 : `<span class="badge">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''}</span>`)
                 : ''}
               <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
@@ -105,7 +105,7 @@ export async function openItemModal(itemId, onChanged) {
               ${it.rating > 0 && !demo ? `<button type="button" class="btn btn-sm star-clear-btn" data-star="0">${esc(t('item.clearRating'))}</button>` : ''}
             </div>
 
-            <div id="online-cover-picker" class="online-cover-picker" hidden></div>
+            <div id="online-cover-picker" aria-live="polite" class="online-cover-picker" hidden></div>
 
             ${it.summary ? `<p class="detail-summary">${esc(it.summary)}</p>` : `<p class="muted">${esc(t('item.noSummary'))}</p>`}
 
@@ -551,7 +551,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
         <button type="button" class="btn btn-sm" id="btn-stop-barcode">${esc(t('item.stopCameraBtn'))}</button>
       </div>
 
-      <div id="quick-matches" class="match-list quick-matches-list"></div>
+      <div id="quick-matches" class="match-list" aria-live="polite"></div>
 
       <form id="add-item-form" class="form-grid">
         <label class="field full">${esc(t('item.fieldTitleReq'))}

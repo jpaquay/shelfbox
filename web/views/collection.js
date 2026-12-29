@@ -85,7 +85,7 @@ function renderStatsAndProgressHTML(st, f) {
     ${totalOwned > 0 ? `
       <div class="cover-progress-bar-wrap">
         <div class="cover-progress-meta">
-          <span>${t(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
+          <span>${tHtml(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
           <div class="row-actions">
             ${st.missing_covers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}">${esc(t('collection.viewMissing', { count: st.missing_covers }))}</button>` : ''}
             ${st.missing_covers && !isDemoMode() ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
@@ -130,7 +130,7 @@ function renderActiveFilterChips(f, items) {
   if (!chips.length) return '';
 
   return `
-    <div class="active-filters-bar" aria-label="${esc(t('collection.filtersActive'))}">
+    <div class="active-filters-bar" role="region" aria-label="${esc(t('collection.filtersActive'))}">
       ${chips.map((c) => `
         <button type="button" class="filter-chip" data-clear-chip="${esc(c.key)}" aria-label="${esc(t('collection.removeFilterAria', { filter: c.label }))}">
           ${c.color ? `<span class="label-dot label-dot-chip" data-bg-color="${esc(c.color)}"></span>` : ''}
@@ -151,7 +151,7 @@ function renderResultsHTML(items, total, f, st) {
   return `
     ${renderActiveFilterChips(f, items)}
     <div class="pager-bar">
-      <span class="muted">${t('collection.showingRange', { start: startNum, end: endNum, total })}</span>
+      <span class="muted">${tHtml('collection.showingRange', { start: startNum, end: endNum, total })}</span>
       ${total > limit ? `
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-prev-page" ${offset <= 0 ? 'disabled' : ''}>${esc(t('collection.prev'))}</button>
@@ -165,7 +165,7 @@ function renderResultsHTML(items, total, f, st) {
 
     ${total > limit ? `
       <div class="pager-bar pager-bar-bottom">
-        <span class="muted">${t('collection.showingRangeShort', { start: startNum, end: endNum, total })}</span>
+        <span class="muted">${tHtml('collection.showingRangeShort', { start: startNum, end: endNum, total })}</span>
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-prev-page-bot" ${offset <= 0 ? 'disabled' : ''}>${esc(t('collection.prev'))}</button>
           <button type="button" class="btn btn-sm" id="btn-next-page-bot" ${offset + items.length >= total ? 'disabled' : ''}>${esc(t('collection.next'))}</button>
@@ -729,7 +729,7 @@ function renderGrid(items) {
                 : renderPlaceholderCover(it)
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
-              ${hasWarnLbl ? `<span class="lbl-pip" title="${esc(it.labels.map((l) => l.name).join(', '))}" data-bg-color="${esc(safeColor(it.labels[0].color))}"></span>` : ''}
+              ${hasWarnLbl ? `<span class="lbl-pip" role="img" aria-label="${esc(it.labels.map((l) => l.name).join(', '))}" title="${esc(it.labels.map((l) => l.name).join(', '))}" data-bg-color="${esc(safeColor(it.labels[0].color))}"></span>` : ''}
               ${it.loaned_to ? `<span class="loan-badge">${esc(t('collection.lentBadge', { name: it.loaned_to }))}</span>` : ''}
             </div>
             <div class="book-card-body">
@@ -738,7 +738,7 @@ function renderGrid(items) {
               <div class="book-card-meta">${esc(it.authors || it.illustrators || it.publisher || '')}</div>
               <div class="book-card-footer">
                 <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
-                ${stars ? `<span class="card-stars" title="${esc(t('item.rateTitle', { n: rating }))}" aria-label="${esc(t('item.rateTitle', { n: rating }))}">${stars}</span>` : ''}
+                ${stars ? `<span class="card-stars" role="img" title="${esc(t('item.rateTitle', { n: rating }))}" aria-label="${esc(t('item.rateTitle', { n: rating }))}">${stars}</span>` : ''}
                 ${it.location_path ? `<span class="muted card-loc-text" title="${esc(it.location_path)}">${esc(it.location_path)}</span>` : ''}
               </div>
             </div>
