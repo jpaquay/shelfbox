@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -116,9 +117,16 @@ func (s *SQLiteStore) CreateLocation(ctx context.Context, name, description, par
 		return nil, fmt.Errorf("%w: location name is required", ErrInvalid)
 	}
 	parentID = strings.TrimSpace(parentID)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if parentID != "" {
 		var count int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
 			return nil, err
 		}
 		if count == 0 {
@@ -128,11 +136,14 @@ func (s *SQLiteStore) CreateLocation(ctx context.Context, name, description, par
 
 	id := newID()
 	now := nowRFC3339()
-	_, err := s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO locations(id, name, description, parent_id, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, id, name, strings.TrimSpace(description), nullIfEmpty(parentID), now, now)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetLocation(ctx, id)
@@ -149,8 +160,17 @@ func (s *SQLiteStore) UpdateLocation(ctx context.Context, id, name, description,
 		return nil, fmt.Errorf("%w: location cannot be its own parent", ErrInvalid)
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if parentID != "" {
-		descendants, err := s.locationSubtreeIDs(ctx, id)
+		descendants, err := locationSubtreeIDsTx(ctx, tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -160,7 +180,7 @@ func (s *SQLiteStore) UpdateLocation(ctx context.Context, id, name, description,
 			}
 		}
 		var count int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
 			return nil, err
 		}
 		if count == 0 {
@@ -168,7 +188,7 @@ func (s *SQLiteStore) UpdateLocation(ctx context.Context, id, name, description,
 		}
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE locations
 		SET name = ?, description = ?, parent_id = ?, updated_at = ?
 		WHERE id = ?
@@ -176,9 +196,15 @@ func (s *SQLiteStore) UpdateLocation(ctx context.Context, id, name, description,
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return s.GetLocation(ctx, id)
 }
@@ -189,7 +215,10 @@ func (s *SQLiteStore) DeleteLocation(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -241,8 +270,16 @@ func (s *SQLiteStore) locationPathsMap(ctx context.Context) (map[string]string, 
 	return paths, nil
 }
 
+type queryRower interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func (s *SQLiteStore) locationSubtreeIDs(ctx context.Context, rootID string) ([]string, error) {
-	rows, err := s.readDB.QueryContext(ctx, `SELECT id, COALESCE(parent_id, '') FROM locations`)
+	return locationSubtreeIDsTx(ctx, s.readDB, rootID)
+}
+
+func locationSubtreeIDsTx(ctx context.Context, q queryRower, rootID string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, COALESCE(parent_id, '') FROM locations`)
 	if err != nil {
 		return nil, err
 	}

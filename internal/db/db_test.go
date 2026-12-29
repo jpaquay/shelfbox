@@ -3,6 +3,8 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -578,5 +580,153 @@ func TestAtomicQuotaAndSecureDeleteAndFTSBounds(t *testing.T) {
 	after, err := st.GetScanSession(ctx, sess.ID)
 	if err != nil || after.Status != "completed" || after.ConfirmedCount != 2 {
 		t.Fatalf("unexpected session after ConfirmScanCandidatesBatch: err=%v sess=%+v", err, after)
+	}
+}
+
+func TestHardeningRegressionsDB(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. BackupTo & StripSettingFromSQLiteFile reject empty/NUL paths and handle missing file.
+	for _, badPath := range []string{"", "   ", "bad\x00path.db"} {
+		if err := st.BackupTo(ctx, badPath); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("BackupTo(%q) expected ErrInvalid, got %v", badPath, err)
+		}
+		if err := StripSettingFromSQLiteFile(ctx, badPath, "k"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("StripSettingFromSQLiteFile(%q) expected ErrInvalid, got %v", badPath, err)
+		}
+	}
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.db")
+	if err := StripSettingFromSQLiteFile(ctx, missingPath, "k"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for missing backup file, got %v", err)
+	}
+	if _, err := os.Stat(missingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("StripSettingFromSQLiteFile must not create missing file")
+	}
+	// Parameterized VACUUM INTO handles paths containing single quotes safely.
+	quotedBackup := filepath.Join(t.TempDir(), "it's-a-backup.db")
+	if err := st.BackupTo(ctx, quotedBackup); err != nil {
+		t.Fatalf("BackupTo quoted path failed: %v", err)
+	}
+	if _, err := os.Stat(quotedBackup); err != nil {
+		t.Fatalf("expected quoted backup file to exist: %v", err)
+	}
+
+	// 2. Corrupt/negative quota & daily counter values fail closed instead of resetting to 0.
+	if err := st.SetSetting(ctx, "corrupt_quota", "not-a-number"); err != nil {
+		t.Fatalf("SetSetting corrupt_quota: %v", err)
+	}
+	if _, ok, err := st.IncrementQuotaIfUnderLimit(ctx, "corrupt_quota", 5); err == nil || ok {
+		t.Fatalf("expected corrupt quota to fail closed, ok=%v err=%v", ok, err)
+	}
+	if err := st.SetSetting(ctx, "neg_quota", "-3"); err != nil {
+		t.Fatalf("SetSetting neg_quota: %v", err)
+	}
+	if _, ok, err := st.IncrementQuotaIfUnderLimit(ctx, "neg_quota", 5); err == nil || ok {
+		t.Fatalf("expected negative quota to fail closed, ok=%v err=%v", ok, err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO global_counters(key, day, count) VALUES (?, ?, ?)`, "neg_daily", "2026-12-28", -2); err != nil {
+		t.Fatalf("seed negative global_counters: %v", err)
+	}
+	if ok, err := st.ReserveGlobalDailyCap(ctx, "neg_daily", "2026-12-28", 10); err == nil || ok {
+		t.Fatalf("expected negative daily counter to fail closed, ok=%v err=%v", ok, err)
+	}
+
+	// 3. UpdateLocation with non-existent ID and valid parent returns ErrNotFound (not raw sql.ErrNoRows).
+	parent, err := st.CreateLocation(ctx, "Parent", "", "")
+	if err != nil {
+		t.Fatalf("CreateLocation parent: %v", err)
+	}
+	if _, err := st.UpdateLocation(ctx, "missing-loc-id", "Ghost", "", parent.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing location with parent, got %v", err)
+	}
+
+	// 4. LoanItem truncates excessively long borrower name cleanly.
+	item, err := st.CreateItem(ctx, ItemInput{Title: "Loan Bound"})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	loaned, err := st.LoanItem(ctx, item.ID, strings.Repeat("A", 800), "2027-01-01")
+	if err != nil {
+		t.Fatalf("LoanItem long name: %v", err)
+	}
+	if len(loaned.LoanedTo) != maxItemMetaRunes {
+		t.Fatalf("expected LoanedTo truncated to %d, got %d", maxItemMetaRunes, len(loaned.LoanedTo))
+	}
+
+	// 5. Malformed triage/progress JSON rejected on write and ignored safely on read.
+	sess, err := st.CreateScanSession(ctx, "scan.jpg", "image/jpeg", 100, 100, "", "m")
+	if err != nil {
+		t.Fatalf("CreateScanSession: %v", err)
+	}
+	if err := st.SetScanTriage(ctx, sess.ID, "{broken"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SetScanTriage invalid JSON expected ErrInvalid, got %v", err)
+	}
+	if err := st.SetScanProgress(ctx, sess.ID, "[broken"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SetScanProgress invalid JSON expected ErrInvalid, got %v", err)
+	}
+	// Simulate pre-existing corrupt row directly in SQLite.
+	if _, err := st.db.ExecContext(ctx, `UPDATE scan_sessions SET triage_json = '{corrupt', progress_json = 'not-json' WHERE id = ?`, sess.ID); err != nil {
+		t.Fatalf("inject corrupt JSON: %v", err)
+	}
+	gotSess, err := st.GetScanSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetScanSession corrupt row: %v", err)
+	}
+	if len(gotSess.Triage) != 0 || len(gotSess.Progress) != 0 {
+		t.Fatalf("expected corrupt JSON fields omitted, got triage=%q progress=%q", gotSess.Triage, gotSess.Progress)
+	}
+	listed, err := st.ListScanSessions(ctx, 10)
+	if err != nil || len(listed) == 0 || len(listed[0].Triage) != 0 || len(listed[0].Progress) != 0 {
+		t.Fatalf("ListScanSessions failed on corrupt row: err=%v listed=%+v", err, listed)
+	}
+
+	// 6. ConfirmScanCandidatesBatch rolls back atomically if any candidate is missing.
+	sess, err = st.SaveScanResults(ctx, sess.ID, "reviewing", "", []ScanCandidateInput{
+		{Position: 1, Title: "Real", Confidence: "high"},
+	})
+	if err != nil {
+		t.Fatalf("SaveScanResults: %v", err)
+	}
+	err = st.ConfirmScanCandidatesBatch(ctx, sess.ID, []ScanCandidateConfirm{
+		{CandidateID: sess.Candidates[0].ID, ItemID: item.ID, Edited: ItemInput{Title: "Real"}},
+		{CandidateID: "does-not-exist", ItemID: item.ID, Edited: ItemInput{Title: "Missing"}},
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing candidate in batch, got %v", err)
+	}
+	afterRollback, err := st.GetScanSession(ctx, sess.ID)
+	if err != nil || afterRollback.PendingCount != 1 || afterRollback.ConfirmedCount != 0 {
+		t.Fatalf("expected batch rollback leaving 1 pending, got err=%v sess=%+v", err, afterRollback)
+	}
+
+	// 7. SaveScanResults rejects non-existent session with ErrNotFound.
+	if _, err := st.SaveScanResults(ctx, "missing-sess", "failed", "err", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SaveScanResults missing session expected ErrNotFound, got %v", err)
+	}
+
+	// 8. CoverURLForItem escapes special chars and skips dot segments.
+	if got := CoverURLForItem("a/b?c", "shared:abcdef0123456789.jpg"); got != "/api/items/a%2Fb%3Fc/cover?v=abcdef012345" {
+		t.Fatalf("unexpected escaped CoverURLForItem: %q", got)
+	}
+	if got := CoverURLForItem("id1", "shared:.."); got != "/api/items/id1/cover" {
+		t.Fatalf("expected no version query for dot segment, got %q", got)
+	}
+	if got := CoverURLForItem("id1", "shared:a&b=c.jpg"); got != "/api/items/id1/cover?v=a%26b%3Dc" {
+		t.Fatalf("expected query-escaped version param, got %q", got)
+	}
+
+	// 9. computeSeriesMetrics safely ignores Inf/NaN/huge VolumeNumSort values.
+	infVal := math.Inf(1)
+	nanVal := math.NaN()
+	hugeVal := 9e12
+	sr := Series{ID: "s1"}
+	computeSeriesMetrics(&sr, []Item{
+		{ID: "1", VolumeNumSort: &infVal},
+		{ID: "2", VolumeNumSort: &nanVal},
+		{ID: "3", VolumeNumSort: &hugeVal},
+	}, false)
+	if len(sr.OwnedVolumes) != 0 || len(sr.MissingVolumes) != 0 {
+		t.Fatalf("expected malformed floats ignored, got owned=%v missing=%v", sr.OwnedVolumes, sr.MissingVolumes)
 	}
 }

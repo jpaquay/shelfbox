@@ -329,3 +329,137 @@ func TestFirebaseCertRefreshCoalescing(t *testing.T) {
 		t.Fatalf("expected exactly 1 coalesced cert fetch for %d concurrent verifications, got %d", workers, got)
 	}
 }
+
+func signCustomJWT(t *testing.T, priv *rsa.PrivateKey, hdr map[string]any, claims map[string]any) string {
+	t.Helper()
+	hdrRaw, _ := json.Marshal(hdr)
+	claimsRaw, _ := json.Marshal(claims)
+	unsigned := base64.RawURLEncoding.EncodeToString(hdrRaw) + "." + base64.RawURLEncoding.EncodeToString(claimsRaw)
+	digest := sha256.Sum256([]byte(unsigned))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatalf("SignPKCS1v15: %v", err)
+	}
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestFirebaseAuthHardeningRegressions(t *testing.T) {
+	const projectID = "shelfbox-harden-proj"
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "firebase-harden"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+
+	certsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=99999999")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kid-h": certPEM})
+	}))
+	defer certsSrv.Close()
+
+	verifier := NewFirebaseVerifier(projectID)
+	verifier.CertsURL = certsSrv.URL
+	verifier.HTTPClient = certsSrv.Client()
+
+	now := time.Now().Unix()
+	baseClaims := func() map[string]any {
+		return map[string]any{
+			"iss":       "https://securetoken.google.com/" + projectID,
+			"aud":       projectID,
+			"sub":       "uid-ok",
+			"iat":       now - 10,
+			"exp":       now + 3600,
+			"auth_time": now - 10,
+		}
+	}
+
+	validJWT := signCustomJWT(t, priv, map[string]any{"alg": "RS256", "kid": "kid-h"}, baseClaims())
+	if _, err := verifier.Verify(t.Context(), validJWT); err != nil {
+		t.Fatalf("expected valid JWT to pass, got %v", err)
+	}
+
+	// 1. max-age capped to maxCertCacheAge.
+	if got := parseMaxAge("public, max-age=999999999999"); got != maxCertCacheAge {
+		t.Fatalf("expected capped max-age %v, got %v", maxCertCacheAge, got)
+	}
+
+	// 2. Embedded newline malleability rejected.
+	parts := strings.Split(validJWT, ".")
+	if _, err := verifier.Verify(t.Context(), parts[0]+"."+parts[1][:4]+"\n"+parts[1][4:]+"."+parts[2]); err == nil {
+		t.Fatal("expected JWT with embedded newline to fail")
+	}
+
+	// 3. Conflicting sub and user_id rejected.
+	cConflict := baseClaims()
+	cConflict["user_id"] = "uid-other"
+	if _, err := verifier.Verify(t.Context(), signCustomJWT(t, priv, map[string]any{"alg": "RS256", "kid": "kid-h"}, cConflict)); err == nil {
+		t.Fatal("expected conflicting sub/user_id to fail")
+	}
+
+	// 4. Traversal / special char UIDs rejected.
+	for _, badUID := range []string{"../admin", "a/b", "uid%2f", "uid\x00x", "..", strings.Repeat("x", 129)} {
+		cBad := baseClaims()
+		cBad["sub"] = badUID
+		if _, err := verifier.Verify(t.Context(), signCustomJWT(t, priv, map[string]any{"alg": "RS256", "kid": "kid-h"}, cBad)); err == nil {
+			t.Fatalf("expected bad sub %q to fail", badUID)
+		}
+	}
+
+	// 5. Negative auth_time rejected.
+	cNegAuth := baseClaims()
+	cNegAuth["auth_time"] = -5
+	if _, err := verifier.Verify(t.Context(), signCustomJWT(t, priv, map[string]any{"alg": "RS256", "kid": "kid-h"}, cNegAuth)); err == nil {
+		t.Fatal("expected negative auth_time to fail")
+	}
+
+	// 6. Bearer token revocation is enforced via IsSessionRevoked.
+	mgr := NewSessionManager("firebase", strings.Repeat("k", MinSessionSecretBytes), verifier)
+	mgr.IsSessionRevoked = func(_ context.Context, uid string, iatNano int64) bool {
+		return uid == "uid-ok" && iatNano < (now+10)*1_000_000_000
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	req.Header.Set("Authorization", "Bearer "+validJWT)
+	if _, _, ok := mgr.UserFromRequestWithSource(req); ok {
+		t.Fatal("expected revoked Bearer token to be rejected")
+	}
+
+	// 7. Zero-value SessionManager in firebase mode fails closed with 503.
+	zeroMgr := &SessionManager{AuthMode: "firebase", Verifier: verifier}
+	rec := httptest.NewRecorder()
+	zeroMgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for zero-value firebase SessionManager, got %d", rec.Code)
+	}
+	if _, err := zeroMgr.VerifyToken("a.b"); err == nil {
+		t.Fatal("expected VerifyToken to fail closed with empty secret")
+	}
+
+	// 8. Backslash paths cannot bypass auth check.
+	for _, tricky := range []string{`/api\items`, `/api/auth/..\items`, `/ws\voice`} {
+		if isPublicRoute(tricky) {
+			t.Fatalf("expected isPublicRoute(%q) == false", tricky)
+		}
+	}
+
+	// 9. Session token with embedded newline rejected.
+	validSessTok, err := mgr.SignToken(User{UID: "uid-ok"})
+	if err != nil {
+		t.Fatalf("SignToken: %v", err)
+	}
+	sparts := strings.Split(validSessTok, ".")
+	if _, err := mgr.VerifyToken(sparts[0][:4] + "\n" + sparts[0][4:] + "." + sparts[1]); err == nil {
+		t.Fatal("expected session token with embedded newline to fail")
+	}
+}

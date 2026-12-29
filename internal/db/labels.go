@@ -90,7 +90,10 @@ func (s *SQLiteStore) UpdateLabel(ctx context.Context, id, name, color string) (
 		}
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, ErrNotFound
 	}
@@ -103,7 +106,10 @@ func (s *SQLiteStore) DeleteLabel(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
