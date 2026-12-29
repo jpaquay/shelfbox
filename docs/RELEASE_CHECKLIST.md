@@ -13,7 +13,7 @@ Run all local and CI gates against the release commit before deploying:
 gofmt -l .
 go vet ./...
 
-# Unit, integration, and fuzz seed corpus tests with race detector
+# Unit, integration, hardening regressions (PRs #9-#15), and fuzz seed corpus tests with race detector
 go test -count=1 -race ./...
 
 # Optional time-bounded Go fuzzing pass on parsers & validators
@@ -38,8 +38,9 @@ trivy fs --scanners secret --exit-code 1 .
 - [ ] `AUTH_MODE=firebase` and `STORAGE_BACKEND=firestore` are set for production Cloud Run.
 - [ ] `SESSION_SECRET` and `KEY_ENCRYPTION_SECRET` are provisioned in Google Cloud Secret Manager and mounted into Cloud Run (ShelfBox fails fast at startup if `KEY_ENCRYPTION_SECRET` is missing in production modes).
 - [ ] `PUBLIC_BASE_URL` and `ALLOWED_ORIGINS` match the exact HTTPS production origin(s) — no wildcards (`*`).
-- [ ] `FIREBASE_PROJECT_ID`, `FIREBASE_WEB_API_KEY`, `FIREBASE_AUTH_DOMAIN`, and `FIREBASE_APP_ID` match the target Firebase project.
-- [ ] Vertex AI ADC (`GEMINI_SERVER_BACKEND=vertex`, `VERTEX_PROJECT_ID`, `VERTEX_LOCATION=global`) or `GEMINI_API_KEY` secret is configured for shared starter-pack vision/voice.
+- [ ] `FIREBASE_PROJECT_ID`, `FIREBASE_API_KEY`, `FIREBASE_AUTH_DOMAIN`, and `FIREBASE_APP_ID` match the target Firebase project.
+- [ ] Vertex AI ADC (`GEMINI_SERVER_BACKEND=vertex`, `VERTEX_PROJECT_ID`, `VERTEX_LOCATION=global` in `deploy/gcp/deploy-cloudrun.sh`; Go config default `us-central1`) or `GEMINI_API_KEY` secret is configured for shared starter-pack vision/voice.
+- [ ] Hardening suites from PRs #9–#15 pass under `go test -count=1 -race ./...` (including `internal/api/security_headers_test.go`, `internal/api/harden_test.go`, `internal/auth/firebase_test.go`, `internal/blob/blob_test.go`, `internal/db/db_test.go`, `internal/db/search_test.go`, `internal/crypto/vault_edge_test.go`, `internal/aiclient/edge_test.go`, `internal/enrich/edge_test.go`, `internal/vision/edge_test.go`, `internal/voice/edge_test.go`, and `web/a11y_xss_test.go`).
 - [ ] Any VPC Service Controls perimeter changes remain in **`DRY_RUN`** mode until audit logs confirm zero unintended denials.
 
 ---
@@ -102,9 +103,9 @@ node scripts/audit_live_site.mjs --base-url https://<your-shelfbox-domain> --jso
 | :--- | :--- |
 | `livez` | `GET /livez` returns HTTP `200` JSON `{"status":"ok"}` within bounded timeout |
 | `readyz` | `GET /readyz` returns HTTP `200` JSON `{"status":"ready"}` (Firestore connectivity OK) |
-| `header-hsts` | `Strict-Transport-Security` present with `max-age >= 31536000` on HTTPS |
+| `header-hsts` | `Strict-Transport-Security` present with `max-age >= 31536000` on HTTPS (`includeSubDomains; preload`, omitted on plain HTTP) |
 | `header-nosniff` | `X-Content-Type-Options: nosniff` |
-| `header-csp` | `Content-Security-Policy` present with `default-src`, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, and `form-action 'self'` |
+| `header-csp` | `Content-Security-Policy` present with `default-src`, `style-src-elem` without `'unsafe-inline'`, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, and `form-action 'self'` (`style-src-attr 'none'` additionally asserted in `internal/api/security_headers_test.go`) |
 | `header-frame-protection` | Both `X-Frame-Options: DENY` and CSP `frame-ancestors 'none'` enforced |
 | `header-referrer-policy` | Strict `Referrer-Policy` (`same-origin`, `no-referrer`, or `strict-origin*`) |
 | `header-permissions-policy` | `Permissions-Policy` present with `geolocation=()` and no wildcard `*` allowances |

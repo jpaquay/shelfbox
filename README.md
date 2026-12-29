@@ -18,14 +18,14 @@
 
 - 🧠 **Zero-Token Pass 0 Triage (`gemini-decision-2`) + Gemini 4 Spine Vision**:
   - **Pass 0 (`~0.9–1.3s`, `0` output tokens)**: Evaluates 14 calibrated classification & density questions on a low-resolution frame to reject non-book photos (`HTTP 422`), skip generative Pass 1 layout detection (`5/5` benchmarked photos), detect foliage/glare/clutter hazards, and route clear sparse shelves to fast **Gemini 4 Hydrogen** while sending dense/obscured shelves to **Gemini 4 Neon**.
-  - **Adaptive 24%-Overlap Shelf Tiling**: Splits dense or multi-tier bookcase photos into pixel-width-aware overlapping crops (upscaled to `>= 900px` wide) across 6 parallel workers, re-projects bounding boxes, prunes clipped cut-edge slivers, salvages truncated JSON, and validates ISBN-10/13 check digits mathematically.
+  - **Adaptive 24%-Overlap Shelf Tiling**: Splits dense or multi-tier bookcase photos into pixel-width-aware overlapping crops (upscaled to `>= 900px` wide) across `VISION_TILE_WORKERS` (default `4`, configurable `1`–`12`) parallel workers, re-projects bounding boxes, prunes clipped cut-edge slivers, salvages truncated JSON, and validates ISBN-10/13 check digits mathematically.
   - **24h SHA-256 Scan Deduplication**: Re-uploading an identical photo + `scan_mode` returns the existing session instead of re-spending Gemini tokens.
 - 🔎 **Guided & Batch Scan Confirmation**: Review detected spines card-by-card with a rotated spine crop bar and live internet metadata match picker (`Enter` to confirm & advance, `S` to skip), or confirm batches in bulk with **count-aware cross-photo duplicate skipping** (preserving genuine side-by-side copies in one photo while skipping overlapping bay shots).
 - 📚 **Async Enrichment & Content-Addressed Cover Pool**:
   - 3 background workers query **Google Books**, **Open Library**, **Apple Books**, and **Wikipedia** (`fr`, `en`, `nl`) concurrently, with optional **Gemini 4 Hydrogen + Google Search** summary fallback and shared `catalog_cache` in Firestore.
   - SSRF-safe cover downloading resizes large images (`<= 480×720` JPEG q82) and deduplicates identical artwork globally under `shared/covers/{sha256}.{ext}` with versioned (`?v=<hash12>`) `private` `ETag` / `304` HTTP caching.
 - 🗂️ **Franco-Belgian Comics (BD) & Series Gap Tracking**: Automatically groups series, parses Roman numerals & `Intégrale` runs, flags missing volumes (`#1, #2, #4` → highlights `+ #3`), and adds missing albums to your wishlist in one click.
-- 📱 **Mobile-First Zero-Build UI & Theme Switcher**: Native `<dialog>` swipeable navigation drawer, frosted bottom tab bar, unified SVG icon cues across all menus and sidebar filters, FOUC-free Light/Dark/System icon switcher, progressive `BarcodeDetector` camera scanner, full-text search, hierarchical Locations (`Room › Bay › Shelf`), Labels, and friend Loans.
+- 📱 **Mobile-First Zero-Build UI & Theme Switcher**: Native `<dialog>` swipeable navigation drawer, frosted bottom tab bar, unified SVG icon cues across all menus and sidebar filters, FOUC-free Light/Dark/System icon switcher, progressive `BarcodeDetector` camera scanner, full-text search, hierarchical Locations (`Room › Bay › Shelf`), Labels, friend Loans, and **WCAG 2.1 AA** accessibility hardening (`aria-live` status/alert regions, `:focus-visible` outlines, dialog focus restoration, and HTML/URL escaping verified by `web/a11y_xss_test.go`).
 - 🎙️ **Gemini Live 1 Voice Controls & Navigation**: Real-time bidirectional voice assistant (`GET /ws/voice` → `gemini-live-1`) with 16kHz mic streaming, 24kHz PCM playback, barge-in interruption, and live tool-calling to search your catalog, inspect series gaps, open items, switch themes, and navigate pages hands-free.
 - ☁️ **Single-Container OR Multi-User Serverless GCP**:
   - **Local / K3s (`STORAGE_BACKEND=sqlite`)**: Pure-Go `shelfbox.db` (WAL + triggers) + `/data/{covers,scans}` with JSON, CSV, and `VACUUM INTO` backups.
@@ -146,7 +146,7 @@ docker compose up -d
 - **Google Cloud Run + Firestore + GCS + Firebase Auth**: Serverless multi-user setup & deploy guide — see [`deploy/gcp/SETUP_CLOUD_RUN.md`](./deploy/gcp/SETUP_CLOUD_RUN.md).
 
 <details>
-<summary><strong>⚙️ Full Environment Variables Reference (45 options)</strong></summary>
+<summary><strong>⚙️ Full Environment Variables Reference (58 options)</strong></summary>
 
 | Variable | Default | Description |
 |---|---|---|
@@ -216,8 +216,17 @@ docker compose up -d
 ## 🧪 Testing & Live Evaluation
 
 ```bash
-# Unit & race tests (offline, mocked HTTP/WebSocket dependencies)
+# Unit, regression & race tests (offline, mocked HTTP/WebSocket dependencies)
+# Includes PRs #9-#15 suites: search/FTS5 & item validation (internal/db),
+# vault edge cases (internal/crypto), CSP/HSTS & API/rate-limit/quota hardening
+# (internal/api), aiclient/enrich/vision/voice edge cases, blob os.Root/symlink
+# guards (internal/blob), Firebase auth hardening (internal/auth), and web
+# a11y/XSS/sample reconciliation invariants (web)
 go vet ./... && go test -count=1 -race -v ./...
+
+# Targeted package runs (fast iteration)
+go test -count=1 -race ./internal/db ./internal/crypto ./internal/blob ./internal/auth
+go test -count=1 -race ./internal/api ./internal/aiclient ./internal/enrich ./internal/vision ./internal/voice ./web
 
 # Validate zero-build vanilla ES modules, Firestore rules, and live smoke auditor tests
 for f in web/*.js web/views/*.js web/locales/*.js; do node --check "$f"; done
@@ -243,7 +252,7 @@ GEMINI_API_KEY=... \
 
 ## 🛡️ Security
 
-ShelfBox enforces AES-256-GCM BYOK secret encryption with `uid:purpose` AAD, zero-trust [`firestore.rules`](./firestore.rules) (denying direct client SDK access), CSRF `Origin`/`Sec-Fetch-Site` guards, and SSRF-safe outbound cover fetching. See [`SECURITY.md`](./SECURITY.md) for the security baseline and private vulnerability reporting.
+ShelfBox enforces AES-256-GCM BYOK secret encryption (`enc:v3:`/`enc:v2:` with HKDF-SHA256 and `uid:purpose` AAD), zero-trust [`firestore.rules`](./firestore.rules) (denying direct client SDK access), strict CSP (`style-src-elem 'self'`, `style-src-attr 'none'`, `frame-ancestors 'none'`) with HTTPS-only HSTS preload, CSRF `Origin`/`Sec-Fetch-Site` guards, Firebase JWT/UID/cert-cache validation, `os.Root` symlink-safe blob containment, transactional SQLite/quota bounds, sharded rate limiting, redacted API error responses, SSRF-safe outbound cover fetching, and safe DOM escaping (`web/a11y_xss_test.go`). See [`SECURITY.md`](./SECURITY.md) for the security baseline and private vulnerability reporting.
 
 ---
 
