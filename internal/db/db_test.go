@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -479,3 +481,139 @@ func TestFTSSpecialCharactersNULAndPunctuation(t *testing.T) {
 }
 
 func floatPtr(v float64) *float64 { return &v }
+
+func TestBackupToParameterizedAndErrorHandling(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	if _, err := st.CreateItem(ctx, ItemInput{Title: "Backup Book", ItemType: "book"}); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Reject empty and NUL-containing backup paths.
+	if err := st.BackupTo(ctx, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for empty backup path, got %v", err)
+	}
+	if err := st.BackupTo(ctx, "bad\x00.db"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for NUL backup path, got %v", err)
+	}
+	if err := StripSettingFromSQLiteFile(ctx, "bad\x00.db", "k"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for NUL dbPath, got %v", err)
+	}
+
+	// Destination containing a single quote works safely via parameterized VACUUM INTO.
+	backupPath := filepath.Join(t.TempDir(), "user's backup.db")
+	if err := st.BackupTo(ctx, backupPath); err != nil {
+		t.Fatalf("BackupTo with quote in path failed: %v", err)
+	}
+	restored, err := Open(ctx, backupPath)
+	if err != nil {
+		t.Fatalf("Open backup: %v", err)
+	}
+	defer restored.Close()
+	stats, err := restored.GetStats(ctx)
+	if err != nil || stats.TotalItems != 1 {
+		t.Fatalf("expected 1 item in backup, got stats=%+v err=%v", stats, err)
+	}
+}
+
+func TestScanTriageMalformedAndMissingSessionGuards(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// SaveScanResults on nonexistent session returns ErrNotFound without leaving orphans.
+	if _, err := st.SaveScanResults(ctx, "missing-session", "reviewing", "", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for SaveScanResults on missing session, got %v", err)
+	}
+
+	sess, err := st.CreateScanSession(ctx, "scan.jpg", "image/jpeg", 800, 600, "", "model-x")
+	if err != nil {
+		t.Fatalf("CreateScanSession: %v", err)
+	}
+
+	// SetScanTriage rejects invalid JSON.
+	if err := st.SetScanTriage(ctx, sess.ID, "{not valid json"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for malformed triage JSON, got %v", err)
+	}
+
+	// Simulate pre-existing corrupt triage_json row; GetScanSession/ListScanSessions stay marshalable.
+	if _, err := st.db.ExecContext(ctx, `UPDATE scan_sessions SET triage_json = ? WHERE id = ?`, "{corrupt", sess.ID); err != nil {
+		t.Fatalf("corrupt triage_json: %v", err)
+	}
+	got, err := st.GetScanSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetScanSession with corrupt triage: %v", err)
+	}
+	if len(got.Triage) != 0 {
+		t.Fatalf("expected corrupt triage to be omitted, got %s", string(got.Triage))
+	}
+	if _, err := json.Marshal(got); err != nil {
+		t.Fatalf("expected session to marshal cleanly: %v", err)
+	}
+	list, err := st.ListScanSessions(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListScanSessions with corrupt triage: %v", err)
+	}
+	if _, err := json.Marshal(list); err != nil {
+		t.Fatalf("expected session list to marshal cleanly: %v", err)
+	}
+
+	// AddScanCandidate transitions completed session back to reviewing atomically.
+	sess, err = st.SaveScanResults(ctx, sess.ID, "reviewing", "", []ScanCandidateInput{
+		{Position: 1, Title: "Book 1", Confidence: "high"},
+	})
+	if err != nil {
+		t.Fatalf("SaveScanResults: %v", err)
+	}
+	if err := st.SetScanCandidateStatus(ctx, sess.ID, sess.Candidates[0].ID, "skipped"); err != nil {
+		t.Fatalf("SetScanCandidateStatus: %v", err)
+	}
+	cand2, err := st.AddScanCandidate(ctx, sess.ID, ScanCandidateInput{Title: "Book 2"})
+	if err != nil {
+		t.Fatalf("AddScanCandidate: %v", err)
+	}
+	if cand2.Position != 2 {
+		t.Fatalf("expected position 2, got %d", cand2.Position)
+	}
+	afterAdd, err := st.GetScanSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetScanSession after AddScanCandidate: %v", err)
+	}
+	if afterAdd.Status != "reviewing" {
+		t.Fatalf("expected status reviewing after adding pending candidate, got %q", afterAdd.Status)
+	}
+
+	// DeleteScanSession returns image path once, then ErrNotFound.
+	img, err := st.DeleteScanSession(ctx, sess.ID)
+	if err != nil || img != "scan.jpg" {
+		t.Fatalf("DeleteScanSession = (%q, %v), want (scan.jpg, nil)", img, err)
+	}
+	if _, err := st.DeleteScanSession(ctx, sess.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on second delete, got %v", err)
+	}
+}
+
+func TestUpdateLocationMissingIDWithParentReturnsNotFound(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	parent, err := st.CreateLocation(ctx, "Room", "", "")
+	if err != nil {
+		t.Fatalf("CreateLocation: %v", err)
+	}
+	if _, err := st.UpdateLocation(ctx, "nonexistent-id", "Shelf", "", parent.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing location with valid parent, got %v", err)
+	}
+}
+
+func TestCoverURLForItemEscapingAndTraversal(t *testing.T) {
+	if got := CoverURLForItem("id/1", "shared:../etc/passwd.jpg"); got != "/api/items/id%2F1/cover?v=passwd" {
+		t.Fatalf("unexpected escaped cover URL: %q", got)
+	}
+	if got := CoverURLForItem("abc", "shared:foo&x=1.jpg"); got != "/api/items/abc/cover?v=foo%26x%3D1" {
+		t.Fatalf("unexpected query-escaped cover URL: %q", got)
+	}
+	if got := CoverURLForItem("abc", "shared:.."); got != "/api/items/abc/cover" {
+		t.Fatalf("expected '..' hash to omit ?v=, got %q", got)
+	}
+}

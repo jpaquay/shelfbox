@@ -55,28 +55,98 @@ func NewLocalStore(dataDir string) *LocalStore {
 	return &LocalStore{dataDir: dataDir}
 }
 
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func validateKindAndBase(kind, filename string) (string, string, error) {
 	switch kind {
 	case KindCovers, KindSharedCovers, KindScans:
 	default:
 		return "", "", fmt.Errorf("invalid blob kind %q", kind)
 	}
-	base := filepath.Base(strings.TrimSpace(filename))
+	trimmed := strings.TrimSpace(filename)
+	if trimmed == "" || hasControlChar(trimmed) {
+		return "", "", errors.New("invalid blob filename")
+	}
+	base := filepath.Base(trimmed)
 	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
 		return "", "", errors.New("invalid blob filename")
 	}
 	return kind, base, nil
 }
 
+func isWithinDir(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
 func (l *LocalStore) pathFor(kind, filename string) (string, error) {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" {
+		return "", errors.New("local blob store dataDir is not configured")
+	}
 	k, base, err := validateKindAndBase(kind, filename)
 	if err != nil {
 		return "", err
 	}
+	rootDir := filepath.Clean(l.dataDir)
+	var dir string
 	if k == KindSharedCovers {
-		return filepath.Join(l.dataDir, "shared", "covers", base), nil
+		dir = filepath.Join(rootDir, "shared", "covers")
+	} else {
+		dir = filepath.Join(rootDir, k)
 	}
-	return filepath.Join(l.dataDir, k, base), nil
+	dest := filepath.Join(dir, base)
+	if !isWithinDir(rootDir, dest) {
+		return "", errors.New("blob path escapes storage root")
+	}
+	// If the storage root exists, reject symlinked subdirectories escaping rootDir.
+	if resolvedRoot, err := filepath.EvalSymlinks(rootDir); err == nil {
+		cur := dir
+		for {
+			resolvedCur, rErr := filepath.EvalSymlinks(cur)
+			if rErr == nil {
+				if !isWithinDir(resolvedRoot, resolvedCur) {
+					return "", errors.New("blob path resolves outside storage root")
+				}
+				break
+			}
+			if !errors.Is(rErr, os.ErrNotExist) {
+				return "", rErr
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	return dest, nil
+}
+
+func rejectSymlinkOrNonRegular(p string) (os.FileInfo, error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("refusing to access symlinked blob")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("refusing to access non-regular blob")
+	}
+	return info, nil
 }
 
 // Put writes data atomically to <dataDir>/<kind>/<filename>.
@@ -124,6 +194,9 @@ func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, stri
 	if err != nil {
 		return nil, "", err
 	}
+	if _, err := rejectSymlinkOrNonRegular(p); err != nil {
+		return nil, "", err
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, "", err
@@ -144,6 +217,9 @@ func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, stri
 func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, error) {
 	p, err := l.pathFor(kind, filename)
 	if err != nil {
+		return BlobMeta{}, err
+	}
+	if _, err := rejectSymlinkOrNonRegular(p); err != nil {
 		return BlobMeta{}, err
 	}
 	f, err := os.Open(p)
@@ -177,6 +253,9 @@ func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, e
 func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.ReadCloser, BlobMeta, error) {
 	p, err := l.pathFor(kind, filename)
 	if err != nil {
+		return nil, BlobMeta{}, err
+	}
+	if _, err := rejectSymlinkOrNonRegular(p); err != nil {
 		return nil, BlobMeta{}, err
 	}
 	f, err := os.Open(p)
@@ -214,7 +293,7 @@ func (l *LocalStore) Exists(_ context.Context, kind, filename string) bool {
 	if err != nil {
 		return false
 	}
-	info, err := os.Stat(p)
+	info, err := rejectSymlinkOrNonRegular(p)
 	return err == nil && info.Size() >= 60
 }
 
@@ -223,6 +302,16 @@ func (l *LocalStore) Delete(_ context.Context, kind, filename string) error {
 	p, err := l.pathFor(kind, filename)
 	if err != nil {
 		return err
+	}
+	info, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to delete symlinked blob")
 	}
 	err = os.Remove(p)
 	if errors.Is(err, os.ErrNotExist) {

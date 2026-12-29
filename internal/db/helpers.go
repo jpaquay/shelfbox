@@ -2,6 +2,7 @@ package db
 
 import (
 	"math"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,19 +12,22 @@ import (
 // CoverURLForItem builds the item cover API URL, appending a short content-hash version
 // query parameter for content-addressed shared covers so immutable caching never serves stale artwork.
 func CoverURLForItem(itemID, coverPath string) string {
+	itemID = strings.TrimSpace(itemID)
+	coverPath = strings.TrimSpace(coverPath)
 	if coverPath == "" || itemID == "" {
 		return ""
 	}
-	base := "/api/items/" + itemID + "/cover"
+	base := "/api/items/" + url.PathEscape(itemID) + "/cover"
 	if strings.HasPrefix(coverPath, "shared:") {
 		name := filepath.Base(strings.TrimPrefix(coverPath, "shared:"))
 		hash := strings.TrimSuffix(name, filepath.Ext(name))
+		if hash == "" || hash == "." || hash == ".." {
+			return base
+		}
 		if len(hash) >= 12 {
-			return base + "?v=" + hash[:12]
+			return base + "?v=" + url.QueryEscape(hash[:12])
 		}
-		if hash != "" {
-			return base + "?v=" + hash
-		}
+		return base + "?v=" + url.QueryEscape(hash)
 	}
 	return base
 }
@@ -186,7 +190,8 @@ func computeSeriesMetrics(sr *Series, items []Item, includeItems bool) {
 		}
 		isWhole := false
 		volInt := 0
-		if it.VolumeNumSort != nil && *it.VolumeNumSort >= 1 && *it.VolumeNumSort == math.Floor(*it.VolumeNumSort) {
+		if it.VolumeNumSort != nil && !math.IsNaN(*it.VolumeNumSort) && !math.IsInf(*it.VolumeNumSort, 0) &&
+			*it.VolumeNumSort >= 1 && *it.VolumeNumSort <= 1_000_000 && *it.VolumeNumSort == math.Floor(*it.VolumeNumSort) {
 			isWhole = true
 			volInt = int(*it.VolumeNumSort)
 		}

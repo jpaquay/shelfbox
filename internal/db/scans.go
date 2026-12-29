@@ -52,7 +52,10 @@ func (s *SQLiteStore) SetScanImagePath(ctx context.Context, sessionID, imagePath
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -61,13 +64,20 @@ func (s *SQLiteStore) SetScanImagePath(ctx context.Context, sessionID, imagePath
 
 // SetScanTriage stores serialized Pass 0 triage metadata on a scan session.
 func (s *SQLiteStore) SetScanTriage(ctx context.Context, sessionID, triageJSON string) error {
+	trimmed := strings.TrimSpace(triageJSON)
+	if trimmed != "" && !json.Valid([]byte(trimmed)) {
+		return fmt.Errorf("%w: invalid triage JSON", ErrInvalid)
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE scan_sessions SET triage_json = ?, updated_at = ? WHERE id = ?
-	`, strings.TrimSpace(triageJSON), nowRFC3339(), sessionID)
+	`, trimmed, nowRFC3339(), sessionID)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -120,11 +130,18 @@ func (s *SQLiteStore) SaveScanResults(ctx context.Context, sessionID, status, er
 		}
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE scan_sessions SET status = ?, error_message = ?, updated_at = ? WHERE id = ?
 	`, status, errMsg, now, sessionID)
 	if err != nil {
 		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrNotFound
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -135,8 +152,16 @@ func (s *SQLiteStore) SaveScanResults(ctx context.Context, sessionID, status, er
 
 // AddScanCandidate appends a manually added spine/book candidate to an existing scan session.
 func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c ScanCandidateInput) (*ScanCandidate, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var maxPos int
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), 0) FROM scan_candidates WHERE session_id = ?`, sessionID).Scan(&maxPos)
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), 0) FROM scan_candidates WHERE session_id = ?`, sessionID).Scan(&maxPos); err != nil {
+		return nil, err
+	}
 
 	id := newID()
 	now := nowRFC3339()
@@ -144,7 +169,7 @@ func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c 
 	if pos <= 0 {
 		pos = maxPos + 1
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO scan_candidates(
 			id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
 			raw_spine_text, title, subtitle, series_name, volume_number,
@@ -169,7 +194,12 @@ func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c 
 	if err != nil {
 		return nil, err
 	}
-	_ = s.refreshScanSessionStatus(ctx, sessionID)
+	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return s.GetScanCandidate(ctx, sessionID, id)
 }
 
@@ -212,8 +242,8 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 		); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(triageRaw) != "" {
-			ss.Triage = json.RawMessage(triageRaw)
+		if trimmed := strings.TrimSpace(triageRaw); trimmed != "" && json.Valid([]byte(trimmed)) {
+			ss.Triage = json.RawMessage(trimmed)
 		}
 		ss.ImageURL = "/api/scans/" + ss.ID + "/image"
 		out = append(out, ss)
@@ -244,8 +274,8 @@ func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSessi
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(triageRaw) != "" {
-		ss.Triage = json.RawMessage(triageRaw)
+	if trimmed := strings.TrimSpace(triageRaw); trimmed != "" && json.Valid([]byte(trimmed)) {
+		ss.Triage = json.RawMessage(trimmed)
 	}
 	ss.ImageURL = "/api/scans/" + ss.ID + "/image"
 
@@ -317,7 +347,13 @@ func (s *SQLiteStore) GetScanCandidate(ctx context.Context, sessionID, candidate
 
 // ConfirmScanCandidate marks a candidate as confirmed and links it to the created item.
 func (s *SQLiteStore) ConfirmScanCandidate(ctx context.Context, sessionID, candidateID, itemID string, edited ItemInput) error {
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE scan_candidates SET
 			status = 'confirmed',
 			confirmed_item_id = ?,
@@ -352,11 +388,17 @@ func (s *SQLiteStore) ConfirmScanCandidate(ctx context.Context, sessionID, candi
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
-	return s.refreshScanSessionStatus(ctx, sessionID)
+	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetScanCandidateStatus updates a candidate's status to skipped or pending.
@@ -364,38 +406,67 @@ func (s *SQLiteStore) SetScanCandidateStatus(ctx context.Context, sessionID, can
 	if status != "skipped" && status != "pending" {
 		return fmt.Errorf("%w: invalid candidate status", ErrInvalid)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE scan_candidates SET status = ?, updated_at = ? WHERE session_id = ? AND id = ?
 	`, status, nowRFC3339(), sessionID, candidateID)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
-	return s.refreshScanSessionStatus(ctx, sessionID)
+	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteScanSession removes a scan session and returns its image path so callers can delete the file.
 func (s *SQLiteStore) DeleteScanSession(ctx context.Context, sessionID string) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var imagePath string
-	err := s.db.QueryRowContext(ctx, `SELECT image_path FROM scan_sessions WHERE id = ?`, sessionID).Scan(&imagePath)
+	err = tx.QueryRowContext(ctx, `SELECT image_path FROM scan_sessions WHERE id = ?`, sessionID).Scan(&imagePath)
 	if err == sql.ErrNoRows {
 		return "", ErrNotFound
 	}
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM scan_sessions WHERE id = ?`, sessionID); err != nil {
+	res, err := tx.ExecContext(ctx, `DELETE FROM scan_sessions WHERE id = ?`, sessionID)
+	if err != nil {
+		return "", err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if n == 0 {
+		return "", ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return imagePath, nil
 }
 
-func (s *SQLiteStore) refreshScanSessionStatus(ctx context.Context, sessionID string) error {
+func refreshScanSessionStatusTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
 	var pending, total int
-	err := s.db.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)
 		FROM scan_candidates WHERE session_id = ?
 	`, sessionID).Scan(&total, &pending)
@@ -406,7 +477,7 @@ func (s *SQLiteStore) refreshScanSessionStatus(ctx context.Context, sessionID st
 	if total > 0 && pending == 0 {
 		newStatus = "completed"
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE scan_sessions SET status = ?, updated_at = ? WHERE id = ? AND status != 'failed'
 	`, newStatus, nowRFC3339(), sessionID)
 	return err

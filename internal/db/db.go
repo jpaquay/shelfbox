@@ -64,7 +64,7 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	}
 
 	// Open a separate bounded read-only pool for concurrent WAL readers on file-backed DBs.
-	if dbPath != ":memory:" && !strings.Contains(dbPath, "mode=memory") && !strings.HasPrefix(dbPath, "file:") {
+	if dbPath != ":memory:" && !strings.Contains(dbPath, "mode=memory") && !strings.HasPrefix(dbPath, "file:") && !strings.ContainsAny(dbPath, "?#") {
 		roDSN := dbPath + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 		if roDB, roErr := sql.Open("sqlite", roDSN); roErr == nil {
 			roDB.SetMaxOpenConns(4)
@@ -114,19 +114,31 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 
 	if exists > 0 {
 		var count int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&count); err == nil && count > 0 {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
 			return s.migrateV2(ctx)
 		}
 	}
 
-	if _, err := s.db.ExecContext(ctx, migration001); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, migration001); err != nil {
 		return err
 	}
 
-	if _, err := s.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`,
 		nowRFC3339(),
 	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return s.migrateV2(ctx)
@@ -134,12 +146,21 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 
 func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count); err == nil && count > 0 {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
 		return nil
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	hasTriageCol := false
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
 	if err != nil {
 		return err
 	}
@@ -147,7 +168,11 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 		var cid, notNull, pk int
 		var name, colType string
 		var dflt sql.NullString
-		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr == nil && name == "triage_json" {
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if name == "triage_json" {
 			hasTriageCol = true
 		}
 	}
@@ -157,30 +182,53 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 	}
 
 	if !hasTriageCol {
-		if _, err := s.db.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN triage_json TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN triage_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`,
 		nowRFC3339(),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // BackupTo writes a consistent snapshot of the SQLite database using VACUUM INTO.
 func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
-	_ = os.Remove(destPath)
-	escaped := strings.ReplaceAll(destPath, "'", "''")
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
-	return err
+	destPath = strings.TrimSpace(destPath)
+	if destPath == "" || strings.ContainsRune(destPath, '\x00') {
+		return fmt.Errorf("%w: invalid backup destination path", ErrInvalid)
+	}
+	dir := filepath.Dir(destPath)
+	tmpFile, err := os.CreateTemp(dir, ".shelfbox-backup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	// SQLite VACUUM INTO requires the destination file not to exist yet.
+	_ = os.Remove(tmpPath)
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, tmpPath); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, destPath)
 }
 
 // StripSettingFromSQLiteFile removes sensitive keys from the settings table of an exported SQLite backup file.
 func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
+	}
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath == "" || strings.ContainsRune(dbPath, '\x00') {
+		return fmt.Errorf("%w: invalid database path", ErrInvalid)
 	}
 	tmpDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -240,9 +288,15 @@ func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans)
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount); err != nil {
+		return st, err
+	}
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount); err != nil {
+		return st, err
+	}
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans); err != nil {
+		return st, err
+	}
 
 	return st, nil
 }

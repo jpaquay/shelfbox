@@ -126,7 +126,11 @@ type firebaseClaims struct {
 
 // Verify checks the RS256 signature and standard Firebase claims of idToken.
 func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, error) {
-	if v.ProjectID == "" {
+	if v == nil {
+		return nil, errors.New("firebase verifier not configured")
+	}
+	projectID := strings.TrimSpace(v.ProjectID)
+	if projectID == "" {
 		return nil, errors.New("firebase project ID not configured")
 	}
 	parts := strings.Split(strings.TrimSpace(idToken), ".")
@@ -134,7 +138,8 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		return nil, errors.New("malformed JWT")
 	}
 
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	b64 := base64.RawURLEncoding.Strict()
+	hdrBytes, err := b64.DecodeString(parts[0])
 	if err != nil {
 		return nil, errors.New("invalid JWT header encoding")
 	}
@@ -142,16 +147,17 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return nil, errors.New("invalid JWT header JSON")
 	}
-	if hdr.Alg != "RS256" || strings.TrimSpace(hdr.Kid) == "" {
+	kid := strings.TrimSpace(hdr.Kid)
+	if hdr.Alg != "RS256" || kid == "" {
 		return nil, errors.New("unsupported JWT algorithm or missing kid")
 	}
 
-	pubKey, err := v.getPublicKey(ctx, hdr.Kid)
+	pubKey, err := v.getPublicKey(ctx, kid)
 	if err != nil {
 		return nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	sigBytes, err := b64.DecodeString(parts[2])
 	if err != nil {
 		return nil, errors.New("invalid JWT signature encoding")
 	}
@@ -161,7 +167,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		return nil, errors.New("invalid JWT signature")
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := b64.DecodeString(parts[1])
 	if err != nil {
 		return nil, errors.New("invalid JWT payload encoding")
 	}
@@ -175,16 +181,19 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if claims.Exp <= now-clockSkew {
 		return nil, errors.New("token expired")
 	}
-	if claims.Iat > now+clockSkew {
-		return nil, errors.New("token issued in the future")
+	if claims.Iat <= 0 || claims.Iat > now+clockSkew {
+		return nil, errors.New("invalid token issued-at time")
 	}
-	if claims.AuthTim > 0 && claims.AuthTim > now+clockSkew {
-		return nil, errors.New("token auth_time in the future")
+	if claims.Exp <= claims.Iat {
+		return nil, errors.New("token expiration precedes issued-at time")
 	}
-	if claims.Aud != v.ProjectID {
+	if claims.AuthTim < 0 || claims.AuthTim > now+clockSkew {
+		return nil, errors.New("invalid token auth_time")
+	}
+	if claims.Aud != projectID {
 		return nil, fmt.Errorf("invalid audience %q", claims.Aud)
 	}
-	expectedIss := "https://securetoken.google.com/" + v.ProjectID
+	expectedIss := "https://securetoken.google.com/" + projectID
 	if claims.Iss != expectedIss {
 		return nil, fmt.Errorf("invalid issuer %q", claims.Iss)
 	}
@@ -216,7 +225,8 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 	now := v.now()
 	v.mu.RLock()
 	key := v.keys[kid]
-	expired := now.After(v.expiresAt)
+	expiresAt := v.expiresAt
+	expired := now.After(expiresAt)
 	fetchedAt := v.fetchedAt
 	recentlyFetched := now.Sub(fetchedAt) < 30*time.Second
 	v.mu.RUnlock()
@@ -229,7 +239,7 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 	}
 
 	if err := v.refreshKeysCoalesced(ctx, fetchedAt); err != nil {
-		if key != nil && now.Sub(v.expiresAt) <= time.Hour {
+		if key != nil && now.Sub(expiresAt) <= time.Hour {
 			return key, nil
 		}
 		return nil, err
@@ -326,6 +336,10 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 	now := v.now()
 	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
 	for kid, pemStr := range rawMap {
+		kid = strings.TrimSpace(kid)
+		if kid == "" {
+			continue
+		}
 		block, _ := pem.Decode([]byte(pemStr))
 		if block == nil {
 			continue
@@ -348,6 +362,8 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 	maxAge := parseMaxAge(resp.Header.Get("Cache-Control"))
 	if maxAge < 60*time.Second {
 		maxAge = time.Hour
+	} else if maxAge > 24*time.Hour {
+		maxAge = 24 * time.Hour
 	}
 
 	v.mu.Lock()
@@ -455,6 +471,10 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 	if m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes {
 		return "", ErrInvalidSessionSecret
 	}
+	user.UID = strings.TrimSpace(user.UID)
+	if user.UID == "" {
+		return "", errors.New("session user uid is required")
+	}
 	ttl := m.TTL
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
@@ -498,7 +518,7 @@ func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, erro
 	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
 		return nil, 0, errors.New("invalid session signature")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return nil, 0, errors.New("invalid session encoding")
 	}
@@ -506,7 +526,8 @@ func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, erro
 	if err := json.Unmarshal(raw, &sp); err != nil {
 		return nil, 0, errors.New("invalid session payload")
 	}
-	if sp.UID == "" || time.Now().Unix() >= sp.Exp {
+	sp.UID = strings.TrimSpace(sp.UID)
+	if sp.UID == "" || sp.Exp <= 0 || time.Now().Unix() >= sp.Exp || sp.IatNano < 0 {
 		return nil, 0, errors.New("session expired")
 	}
 	u := sp.User
@@ -586,7 +607,7 @@ func (m *SessionManager) UserFromRequest(r *http.Request) (*User, bool) {
 // UserFromRequestWithSource resolves the authenticated User and reports whether authentication
 // came from a verified Authorization Bearer ID token (vs a session cookie).
 func (m *SessionManager) UserFromRequestWithSource(r *http.Request) (user *User, fromBearer bool, ok bool) {
-	if m == nil || m.configErr != nil {
+	if m == nil || m.configErr != nil || r == nil {
 		return nil, false, false
 	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
@@ -653,11 +674,13 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 }
 
 func isPublicRoute(rawPath string) bool {
-	cleanPath := path.Clean("/" + rawPath)
+	normalized := strings.ReplaceAll(rawPath, `\`, "/")
+	cleanPath := path.Clean("/" + normalized)
+	lower := strings.ToLower(cleanPath)
 	if cleanPath == "/healthz" || cleanPath == "/livez" || cleanPath == "/readyz" || strings.HasPrefix(cleanPath, "/api/auth/") {
 		return true
 	}
-	if strings.HasPrefix(cleanPath, "/api/") || cleanPath == "/api" || strings.HasPrefix(cleanPath, "/ws/") || cleanPath == "/ws" {
+	if strings.HasPrefix(lower, "/api/") || lower == "/api" || strings.HasPrefix(lower, "/ws/") || lower == "/ws" {
 		return false
 	}
 	return true

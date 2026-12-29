@@ -329,3 +329,180 @@ func TestFirebaseCertRefreshCoalescing(t *testing.T) {
 		t.Fatalf("expected exactly 1 coalesced cert fetch for %d concurrent verifications, got %d", workers, got)
 	}
 }
+
+func signTestJWTWithClaims(t *testing.T, priv *rsa.PrivateKey, header, claims map[string]any) string {
+	t.Helper()
+	hdrRaw, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	claimsRaw, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	unsigned := base64.RawURLEncoding.EncodeToString(hdrRaw) + "." + base64.RawURLEncoding.EncodeToString(claimsRaw)
+	digest := sha256.Sum256([]byte(unsigned))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatalf("SignPKCS1v15: %v", err)
+	}
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestFirebaseVerifyFailClosedEdgeCases(t *testing.T) {
+	const projectID = "shelfbox-edge-proj"
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "firebase-edge"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+
+	certsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=9999999")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"   ":     certPEM,
+			" kid-e ": certPEM,
+		})
+	}))
+	defer certsSrv.Close()
+
+	var nilVerifier *FirebaseVerifier
+	if _, err := nilVerifier.Verify(t.Context(), "a.b.c"); err == nil {
+		t.Fatal("expected nil verifier to fail closed")
+	}
+
+	now := time.Now()
+	verifier := NewFirebaseVerifier("  " + projectID + "  ")
+	verifier.CertsURL = certsSrv.URL
+	verifier.HTTPClient = certsSrv.Client()
+	verifier.Now = func() time.Time { return now }
+
+	baseClaims := func() map[string]any {
+		return map[string]any{
+			"iss": "https://securetoken.google.com/" + projectID,
+			"aud": projectID,
+			"sub": "uid-edge",
+			"iat": now.Unix() - 10,
+			"exp": now.Unix() + 600,
+		}
+	}
+
+	// Trimmed kid matches trimmed cert map key; huge max-age is clamped to 24h.
+	validTok := signTestJWTWithClaims(t, priv, map[string]any{"alg": "RS256", "kid": " kid-e "}, baseClaims())
+	u, err := verifier.Verify(t.Context(), validTok)
+	if err != nil || u.UID != "uid-edge" {
+		t.Fatalf("expected trimmed kid token to verify, got u=%+v err=%v", u, err)
+	}
+	verifier.mu.RLock()
+	if verifier.expiresAt.Sub(now) > 24*time.Hour {
+		verifier.mu.RUnlock()
+		t.Fatalf("expected max-age clamped to <= 24h, got %v", verifier.expiresAt.Sub(now))
+	}
+	if _, ok := verifier.keys[""]; ok {
+		verifier.mu.RUnlock()
+		t.Fatal("expected blank kid to be skipped")
+	}
+	verifier.mu.RUnlock()
+
+	// Missing/zero iat
+	cZeroIat := baseClaims()
+	cZeroIat["iat"] = 0
+	if _, err := verifier.Verify(t.Context(), signTestJWTWithClaims(t, priv, map[string]any{"alg": "RS256", "kid": "kid-e"}, cZeroIat)); err == nil {
+		t.Fatal("expected iat=0 to fail")
+	}
+
+	// Inverted exp <= iat
+	cInverted := baseClaims()
+	cInverted["iat"] = now.Unix() + 10
+	cInverted["exp"] = now.Unix() + 10
+	if _, err := verifier.Verify(t.Context(), signTestJWTWithClaims(t, priv, map[string]any{"alg": "RS256", "kid": "kid-e"}, cInverted)); err == nil {
+		t.Fatal("expected exp<=iat to fail")
+	}
+
+	// Negative auth_time
+	cNegAuth := baseClaims()
+	cNegAuth["auth_time"] = -5
+	if _, err := verifier.Verify(t.Context(), signTestJWTWithClaims(t, priv, map[string]any{"alg": "RS256", "kid": "kid-e"}, cNegAuth)); err == nil {
+		t.Fatal("expected negative auth_time to fail")
+	}
+
+	// Empty UID rejected by SignToken; whitespace-only UID rejected by VerifyToken.
+	mgr := NewSessionManager("firebase", strings.Repeat("k", MinSessionSecretBytes), verifier)
+	if _, err := mgr.SignToken(User{UID: "   "}); err == nil {
+		t.Fatal("expected SignToken to reject empty/whitespace UID")
+	}
+	rawSP, _ := json.Marshal(sessionPayload{User: User{UID: "   "}, Exp: time.Now().Add(time.Hour).Unix(), IatNano: time.Now().UnixNano()})
+	encSP := base64.RawURLEncoding.EncodeToString(rawSP)
+	forgedTok := encSP + "." + mgr.signString(encSP)
+	if _, err := mgr.VerifyToken(forgedTok); err == nil {
+		t.Fatal("expected VerifyToken to reject whitespace-only UID")
+	}
+	if _, _, ok := mgr.UserFromRequestWithSource(nil); ok {
+		t.Fatal("expected nil request to fail closed")
+	}
+
+	// Backslash and mixed-case route traversal cannot bypass auth.
+	for _, tricky := range []string{`/\api/items`, `/API/items`, `/x/..\api/items`, `/WS/voice`} {
+		if isPublicRoute(tricky) {
+			t.Fatalf("expected isPublicRoute(%q) == false", tricky)
+		}
+	}
+}
+
+func TestFirebaseGetPublicKeyConcurrentExpiredRefreshRaceFree(t *testing.T) {
+	const projectID = "shelfbox-stale-race"
+	certPEM, validJWT := generateTestCertAndJWT(t, projectID, "kid-r", "uid-r", 2*time.Hour)
+
+	var calls atomic.Int32
+	certsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Cache-Control", "public, max-age=60")
+			_ = json.NewEncoder(w).Encode(map[string]string{"kid-r": certPEM})
+			return
+		}
+		http.Error(w, "temporary outage", http.StatusBadGateway)
+	}))
+	defer certsSrv.Close()
+
+	baseNow := time.Now()
+	verifier := NewFirebaseVerifier(projectID)
+	verifier.CertsURL = certsSrv.URL
+	verifier.HTTPClient = certsSrv.Client()
+	verifier.Now = func() time.Time { return baseNow }
+
+	// Prime cache.
+	if _, err := verifier.Verify(t.Context(), validJWT); err != nil {
+		t.Fatalf("initial Verify failed: %v", err)
+	}
+
+	// Advance clock slightly past expiry (within 1h stale grace window) and hammer concurrently.
+	verifier.Now = func() time.Time { return baseNow.Add(2 * time.Minute) }
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := verifier.Verify(t.Context(), validJWT)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("expected stale key grace fallback under transient outage, got: %v", err)
+		}
+	}
+}
