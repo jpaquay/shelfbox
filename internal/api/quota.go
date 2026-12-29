@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"errors"
+	"hash/fnv"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +14,8 @@ import (
 	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 )
+
+const quotaLockShards = 64
 
 const (
 	settingGeminiKey             = "gemini_api_key"
@@ -52,11 +56,21 @@ type quotaBlockError struct {
 
 func (s *Server) getIntSetting(ctx context.Context, key string) int {
 	raw, err := s.Store.GetSetting(ctx, key)
-	if err != nil || strings.TrimSpace(raw) == "" {
+	if err != nil {
 		return 0
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || v < 0 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(trimmed, "-") {
+			return math.MaxInt
+		}
+		return 0
+	}
+	if v < 0 {
 		return 0
 	}
 	return v
@@ -144,15 +158,18 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 }
 
 func (s *Server) userQuotaLock(uid string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(uid))
+	shardKey := "shard:" + strconv.FormatUint(uint64(h.Sum32()%quotaLockShards), 10)
 	s.userQuotaMu.Lock()
 	defer s.userQuotaMu.Unlock()
 	if s.userQuotaLocks == nil {
-		s.userQuotaLocks = make(map[string]*sync.Mutex)
+		s.userQuotaLocks = make(map[string]*sync.Mutex, quotaLockShards)
 	}
-	mu := s.userQuotaLocks[uid]
+	mu := s.userQuotaLocks[shardKey]
 	if mu == nil {
 		mu = &sync.Mutex{}
-		s.userQuotaLocks[uid] = mu
+		s.userQuotaLocks[shardKey] = mu
 	}
 	return mu
 }
@@ -223,13 +240,17 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 
 	scanLimit, voiceLimit, quickLimit := s.effectiveStarterLimits(ctx)
 
-	settingKey := settingStarterScansUsed
-	limit := scanLimit
-	dailyLimiter := s.DailyScanLimiter
-	dailyKey := "global:scan"
-	exceededMsg := "Your free starter scans are used up. Connect your own free Google AI Studio key in 60 seconds to continue."
-	capMsg := "Shared starter scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	var settingKey, dailyKey, exceededMsg, capMsg string
+	var limit int
+	var dailyLimiter *userRateLimiter
 	switch kind {
+	case "scan":
+		settingKey = settingStarterScansUsed
+		limit = scanLimit
+		dailyLimiter = s.DailyScanLimiter
+		dailyKey = "global:scan"
+		exceededMsg = "Your free starter scans are used up. Connect your own free Google AI Studio key in 60 seconds to continue."
+		capMsg = "Shared starter scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
 	case "voice":
 		settingKey = settingStarterVoiceUsed
 		limit = voiceLimit
@@ -244,9 +265,15 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		dailyKey = "global:quick_scan"
 		exceededMsg = "Your free single-cover scan allowance is used up. Connect your own free Google AI Studio key in 60 seconds to continue."
 		capMsg = "Shared single-cover scan capacity is full for today. Connect your own free Google AI Studio key to continue immediately."
+	default:
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "INVALID_QUOTA_KIND",
+			Message:    "Invalid AI quota category.",
+		}
 	}
 
-	// Per-UID lock serializes store read+write without blocking unrelated users across Firestore RPCs.
+	// Sharded per-UID lock serializes store read+write without blocking unrelated users across Firestore RPCs.
 	uidMu := s.userQuotaLock(uid)
 	uidMu.Lock()
 	used := s.getIntSetting(ctx, settingKey)
@@ -260,7 +287,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 		s.inFlightDaily = make(map[string]int)
 	}
 	inFlight := s.inFlightStarter[slotKey]
-	if limit > 0 && used+inFlight >= limit {
+	if limit > 0 && (used >= limit || inFlight >= limit-used) {
 		s.quotaMu.Unlock()
 		uidMu.Unlock()
 		return "", "", noop, noop, &quotaBlockError{
@@ -285,13 +312,17 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	s.quotaMu.Unlock()
 	uidMu.Unlock()
 
+	persistCtx := context.WithoutCancel(ctx)
 	var finalizeOnce sync.Once
 	releaseSlot := func(persist bool) {
 		finalizeOnce.Do(func() {
 			if persist {
 				uidMu.Lock()
-				cur := s.getIntSetting(ctx, settingKey)
-				_ = s.Store.SetSetting(ctx, settingKey, strconv.Itoa(cur+1))
+				cur := s.getIntSetting(persistCtx, settingKey)
+				if cur < math.MaxInt {
+					cur++
+				}
+				_ = s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur))
 				uidMu.Unlock()
 			}
 			s.quotaMu.Lock()
@@ -319,7 +350,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 }
 
 func (s *Server) markUserKeyInvalidIfAuthError(ctx context.Context, keySource string, err error) (handled bool) {
-	if err == nil || keySource != "settings" {
+	if err == nil || keySource != "settings" || s.Store == nil {
 		return false
 	}
 	lower := strings.ToLower(err.Error())
