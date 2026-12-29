@@ -90,7 +90,7 @@ export async function openItemModal(itemId, onChanged) {
             <div style="display:flex;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.6rem;align-items:center;">
               <span class="badge">${esc(tItemType(it.item_type))}</span>
               ${it.series_name ? (it.series_id
-                ? `<a href="#/series/${esc(it.series_id)}" class="badge badge-series-link" id="link-item-series">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''} ↗</a>`
+                ? `<a href="#/series/${esc(encodeURIComponent(it.series_id))}" class="badge badge-series-link" id="link-item-series">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''} ↗</a>`
                 : `<span class="badge">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''}</span>`)
                 : ''}
               <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
@@ -105,7 +105,7 @@ export async function openItemModal(itemId, onChanged) {
               ${it.rating > 0 && !demo ? `<button type="button" class="btn btn-sm" data-star="0" style="padding:0.1rem 0.45rem;font-size:0.72rem;margin-left:0.25rem;">${esc(t('item.clearRating'))}</button>` : ''}
             </div>
 
-            <div id="online-cover-picker" style="display:none;margin-bottom:0.85rem;"></div>
+            <div id="online-cover-picker" aria-live="polite" style="display:none;margin-bottom:0.85rem;"></div>
 
             ${it.summary ? `<p style="margin-top:0;white-space:pre-line;">${esc(it.summary)}</p>` : `<p class="muted">${esc(t('item.noSummary'))}</p>`}
 
@@ -145,7 +145,7 @@ export async function openItemModal(itemId, onChanged) {
                 <input type="text" name="publisher" value="${esc(it.publisher)}">
               </label>
               <label class="field">${esc(t('item.fieldYear'))}
-                <input type="number" name="published_year" value="${it.published_year || ''}">
+                <input type="number" name="published_year" value="${esc(it.published_year || '')}">
               </label>
               <label class="field">${esc(t('item.fieldIsbn13'))}
                 <input type="text" name="isbn13" value="${esc(it.isbn13)}">
@@ -164,7 +164,7 @@ export async function openItemModal(itemId, onChanged) {
                 </select>
               </label>
               <label class="field">${esc(t('item.fieldRating'))}
-                <input type="number" name="rating" min="0" max="5" value="${it.rating || 0}">
+                <input type="number" name="rating" min="0" max="5" value="${esc(it.rating || 0)}">
               </label>
               <label class="field">${esc(t('item.fieldLocation'))}
                 <select name="location_id">
@@ -536,7 +536,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     </div>
     <div class="modal-content">
       <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.85rem;padding:0.7rem;background:var(--surface-alt);border-radius:8px;">
-        <input type="text" id="quick-isbn-input" placeholder="${esc(t('item.quickSearchPlaceholder'))}" style="flex:1 1 200px;">
+        <input type="text" id="quick-isbn-input" aria-label="${esc(t('item.quickSearchPlaceholder'))}" placeholder="${esc(t('item.quickSearchPlaceholder'))}" style="flex:1 1 200px;">
         <button type="button" class="btn btn-blue" id="btn-isbn-lookup">${esc(t('item.searchCatalogBtn'))}</button>
         ${supportsBarcode ? `<button type="button" class="btn" id="btn-live-barcode">${esc(t('item.liveBarcodeBtn'))}</button>` : ''}
         <label class="btn" style="cursor:pointer;">
@@ -550,7 +550,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
         <button type="button" class="btn btn-sm" id="btn-stop-barcode">${esc(t('item.stopCameraBtn'))}</button>
       </div>
 
-      <div id="quick-matches" class="match-list" style="margin-bottom:0.85rem;"></div>
+      <div id="quick-matches" class="match-list" aria-live="polite" style="margin-bottom:0.85rem;"></div>
 
       <form id="add-item-form" class="form-grid">
         <label class="field full">${esc(t('item.fieldTitleReq'))}

@@ -100,11 +100,11 @@ export async function renderLocations(container, signal) {
                       <strong>${esc(l.path)}</strong>
                       ${l.description ? `<div class="muted" style="font-size:0.76rem;">${esc(l.description)}</div>` : ''}
                     </td>
-                    <td>${l.total_count}</td>
+                    <td>${esc(l.total_count)}</td>
                     <td style="text-align:right;white-space:nowrap;">
                       ${demo ? '' : `<div class="row-actions" style="justify-content:flex-end;">
-                        <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}">${esc(t('locations.editBtn'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}">${esc(t('locations.deleteBtn'))}</button>
+                        <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}" aria-label="${esc(t('locations.editBtn') + ': ' + l.path)}">${esc(t('locations.editBtn'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}" aria-label="${esc(t('locations.deleteBtn') + ': ' + l.path)}">${esc(t('locations.deleteBtn'))}</button>
                       </div>`}
                     </td>
                   </tr>
@@ -149,7 +149,7 @@ export async function renderLocations(container, signal) {
                             <input type="text" name="name" value="${esc(lb.name)}" required>
                           </label>
                           <label class="field">${esc(t('locations.fieldColor'))}
-                            <input type="color" name="color" value="${esc(lb.color || '#b45309')}" style="height:36px;padding:2px;">
+                            <input type="color" name="color" value="${esc(safeColor(lb.color, '#b45309'))}" style="height:36px;padding:2px;">
                           </label>
                           <div class="full row-actions" style="justify-content:flex-end;">
                             <button type="button" class="btn btn-sm" data-cancel-edit-lbl>${esc(t('locations.cancelBtn'))}</button>
@@ -163,11 +163,11 @@ export async function renderLocations(container, signal) {
                 return `
                   <tr>
                     <td><span class="label-dot" style="background:${esc(safeColor(lb.color))};"></span><strong>${esc(lb.name)}</strong></td>
-                    <td>${lb.item_count}</td>
+                    <td>${esc(lb.item_count)}</td>
                     <td style="text-align:right;white-space:nowrap;">
                       ${demo ? '' : `<div class="row-actions" style="justify-content:flex-end;">
-                        <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}">${esc(t('locations.editBtn'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}">${esc(t('locations.deleteBtn'))}</button>
+                        <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}" aria-label="${esc(t('locations.editBtn') + ': ' + lb.name)}">${esc(t('locations.editBtn'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}" aria-label="${esc(t('locations.deleteBtn') + ': ' + lb.name)}">${esc(t('locations.deleteBtn'))}</button>
                       </div>`}
                     </td>
                   </tr>
