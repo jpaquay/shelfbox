@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -115,7 +116,11 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 
 	if exists > 0 {
 		var count int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&count); err == nil && count > 0 {
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&count)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil && count > 0 {
 			return s.migrateV2(ctx)
 		}
 	}
@@ -135,7 +140,11 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 
 func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count); err == nil && count > 0 {
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && count > 0 {
 		return s.migrateV3(ctx)
 	}
 
@@ -148,7 +157,11 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 		var cid, notNull, pk int
 		var name, colType string
 		var dflt sql.NullString
-		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr == nil && name == "triage_json" {
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if name == "triage_json" {
 			hasTriageCol = true
 		}
 	}
@@ -174,7 +187,11 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 
 func (s *SQLiteStore) migrateV3(ctx context.Context) error {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&count); err == nil && count > 0 {
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&count)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && count > 0 {
 		return s.migrateV4(ctx)
 	}
 
@@ -187,7 +204,11 @@ func (s *SQLiteStore) migrateV3(ctx context.Context) error {
 		var cid, notNull, pk int
 		var name, colType string
 		var dflt sql.NullString
-		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr == nil && name == "progress_json" {
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if name == "progress_json" {
 			hasProgressCol = true
 		}
 	}
@@ -213,7 +234,11 @@ func (s *SQLiteStore) migrateV3(ctx context.Context) error {
 
 func (s *SQLiteStore) migrateV4(ctx context.Context) error {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&count); err == nil && count > 0 {
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&count)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && count > 0 {
 		return nil
 	}
 	if _, err := s.db.ExecContext(ctx, `
@@ -225,7 +250,7 @@ func (s *SQLiteStore) migrateV4(ctx context.Context) error {
 	`); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err = s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)`,
 		nowRFC3339(),
 	)
@@ -234,9 +259,13 @@ func (s *SQLiteStore) migrateV4(ctx context.Context) error {
 
 // BackupTo writes a consistent snapshot of the SQLite database using VACUUM INTO.
 func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
-	_ = os.Remove(destPath)
-	escaped := strings.ReplaceAll(destPath, "'", "''")
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
+	if strings.TrimSpace(destPath) == "" || strings.ContainsRune(destPath, 0) {
+		return fmt.Errorf("%w: invalid backup destination path", ErrInvalid)
+	}
+	if err := os.Remove(destPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath)
 	return err
 }
 
@@ -245,6 +274,12 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
 func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
+	}
+	if strings.TrimSpace(dbPath) == "" || strings.ContainsRune(dbPath, 0) {
+		return fmt.Errorf("%w: invalid sqlite file path", ErrInvalid)
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return err
 	}
 	tmpDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -266,10 +301,13 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 }
 
 // IncrementQuotaIfUnderLimit atomically increments a numeric setting key if current value < limit.
-// A limit <= 0 fails closed and never allows increments.
+// A limit <= 0 or a corrupt/negative stored value fails closed and never allows increments.
 func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
 	if limit <= 0 {
-		cur, _ := s.GetSetting(ctx, key)
+		cur, err := s.GetSetting(ctx, key)
+		if err != nil {
+			return 0, false, err
+		}
 		v, _ := strconv.Atoi(strings.TrimSpace(cur))
 		if v < 0 {
 			v = 0
@@ -287,9 +325,13 @@ func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string
 	if err != nil && err != sql.ErrNoRows {
 		return 0, false, err
 	}
-	cur, convErr := strconv.Atoi(strings.TrimSpace(raw))
-	if convErr != nil || cur < 0 {
-		cur = 0
+	cur := 0
+	if err == nil && strings.TrimSpace(raw) != "" {
+		parsed, convErr := strconv.Atoi(strings.TrimSpace(raw))
+		if convErr != nil || parsed < 0 {
+			return limit, false, fmt.Errorf("corrupt quota value for %q", key)
+		}
+		cur = parsed
 	}
 	if cur >= limit {
 		return cur, false, nil
@@ -308,7 +350,7 @@ func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string
 }
 
 // ReserveGlobalDailyCap atomically increments a daily global counter if under capLimit for day.
-// A capLimit <= 0 fails closed.
+// A capLimit <= 0 or a negative stored counter for the active day fails closed.
 func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
 	if capLimit <= 0 {
 		return false, nil
@@ -325,8 +367,10 @@ func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string
 	if err != nil && err != sql.ErrNoRows {
 		return false, err
 	}
-	if err == sql.ErrNoRows || storedDay != day || count < 0 {
+	if err == sql.ErrNoRows || storedDay != day {
 		count = 0
+	} else if count < 0 {
+		return false, fmt.Errorf("corrupt daily counter value for %q", key)
 	}
 	if count >= capLimit {
 		return false, nil
@@ -388,9 +432,15 @@ func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans)
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount); err != nil {
+		return st, err
+	}
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount); err != nil {
+		return st, err
+	}
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans); err != nil {
+		return st, err
+	}
 
 	return st, nil
 }

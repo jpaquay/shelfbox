@@ -3,6 +3,7 @@ package blob
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -61,43 +62,109 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 	default:
 		return "", "", fmt.Errorf("invalid blob kind %q", kind)
 	}
-	base := filepath.Base(strings.TrimSpace(filename))
+	trimmed := strings.TrimSpace(filename)
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", "", errors.New("invalid blob filename")
+		}
+	}
+	base := filepath.Base(trimmed)
 	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
 		return "", "", errors.New("invalid blob filename")
 	}
 	return kind, base, nil
 }
 
-func (l *LocalStore) pathFor(kind, filename string) (string, error) {
+func (l *LocalStore) relPath(kind, filename string) (string, error) {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" {
+		return "", errors.New("blob data dir not configured")
+	}
 	k, base, err := validateKindAndBase(kind, filename)
 	if err != nil {
 		return "", err
 	}
 	if k == KindSharedCovers {
-		return filepath.Join(l.dataDir, "shared", "covers", base), nil
+		return filepath.Join("shared", "covers", base), nil
 	}
-	return filepath.Join(l.dataDir, k, base), nil
+	return filepath.Join(k, base), nil
 }
 
-// Put writes data atomically to <dataDir>/<kind>/<filename>.
+func (l *LocalStore) openRoot() (*os.Root, error) {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" {
+		return nil, errors.New("blob data dir not configured")
+	}
+	return os.OpenRoot(l.dataDir)
+}
+
+func checkNoSymlinkComponents(root *os.Root, rel string) error {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		info, err := root.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("blob path contains symlink")
+		}
+	}
+	return nil
+}
+
+func randomTempSuffix() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// Put writes data atomically to <dataDir>/<kind>/<filename> without following symlinks.
 func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, _ string) error {
-	dest, err := l.pathFor(kind, filename)
+	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(l.dataDir, 0o755); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(dest)+".tmp-*")
+	root, err := l.openRoot()
 	if err != nil {
 		return err
 	}
-	tmpPath := tmpFile.Name()
+	defer root.Close()
+
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return err
+	}
+	dir := filepath.Dir(rel)
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return err
+	}
+	tmpRel := filepath.Join(dir, "."+filepath.Base(rel)+".tmp-"+suffix)
+	tmpFile, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpRel)
 		}
 	}()
 	if _, err := tmpFile.Write(data); err != nil {
@@ -111,7 +178,7 @@ func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, 
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dest); err != nil {
+	if err := root.Rename(tmpRel, rel); err != nil {
 		return err
 	}
 	cleanup = false
@@ -120,15 +187,32 @@ func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, 
 
 // Get reads the blob bytes and detected content type from local disk, bounded by maxBlobReadBytes.
 func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, string, error) {
-	p, err := l.pathFor(kind, filename)
+	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return nil, "", err
 	}
-	f, err := os.Open(p)
+	root, err := l.openRoot()
+	if err != nil {
+		return nil, "", err
+	}
+	defer root.Close()
+
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return nil, "", err
+	}
+	f, err := root.Open(rel)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", errors.New("blob is not a regular file")
+	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBlobReadBytes+1))
 	if err != nil {
@@ -142,11 +226,20 @@ func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, stri
 
 // Stat returns blob size, sniffed content type, and streaming SHA-256 ETag without buffering the payload.
 func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, error) {
-	p, err := l.pathFor(kind, filename)
+	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return BlobMeta{}, err
 	}
-	f, err := os.Open(p)
+	root, err := l.openRoot()
+	if err != nil {
+		return BlobMeta{}, err
+	}
+	defer root.Close()
+
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return BlobMeta{}, err
+	}
+	f, err := root.Open(rel)
 	if err != nil {
 		return BlobMeta{}, err
 	}
@@ -155,6 +248,9 @@ func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, e
 	info, err := f.Stat()
 	if err != nil {
 		return BlobMeta{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return BlobMeta{}, errors.New("blob is not a regular file")
 	}
 	var hdr [512]byte
 	n, err := io.ReadFull(f, hdr[:])
@@ -175,11 +271,20 @@ func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, e
 
 // OpenReader opens a streaming reader for the local blob without buffering the entire file.
 func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.ReadCloser, BlobMeta, error) {
-	p, err := l.pathFor(kind, filename)
+	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return nil, BlobMeta{}, err
 	}
-	f, err := os.Open(p)
+	root, err := l.openRoot()
+	if err != nil {
+		return nil, BlobMeta{}, err
+	}
+	defer root.Close()
+
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return nil, BlobMeta{}, err
+	}
+	f, err := root.Open(rel)
 	if err != nil {
 		return nil, BlobMeta{}, err
 	}
@@ -187,6 +292,10 @@ func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.Re
 	if err != nil {
 		_ = f.Close()
 		return nil, BlobMeta{}, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, BlobMeta{}, errors.New("blob is not a regular file")
 	}
 	var hdr [512]byte
 	n, err := io.ReadFull(f, hdr[:])
@@ -208,23 +317,44 @@ func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.Re
 	return rc, meta, nil
 }
 
-// Exists checks whether the local blob file exists and has non-zero size.
+// Exists checks whether the local blob file exists as a regular file with non-trivial size.
 func (l *LocalStore) Exists(_ context.Context, kind, filename string) bool {
-	p, err := l.pathFor(kind, filename)
+	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return false
 	}
-	info, err := os.Stat(p)
-	return err == nil && info.Size() >= 60
+	root, err := l.openRoot()
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return false
+	}
+	info, err := root.Stat(rel)
+	return err == nil && info.Mode().IsRegular() && info.Size() >= 60
 }
 
 // Delete removes the local blob file if present.
 func (l *LocalStore) Delete(_ context.Context, kind, filename string) error {
-	p, err := l.pathFor(kind, filename)
+	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return err
 	}
-	err = os.Remove(p)
+	root, err := l.openRoot()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return err
+	}
+	err = root.Remove(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

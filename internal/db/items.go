@@ -181,7 +181,10 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	seriesID, err := s.ensureSeriesTx(ctx, tx, in.SeriesName, itemType, in.Publisher)
+	seriesName := truncateRunes(in.SeriesName, maxItemMetaRunes)
+	publisher := truncateRunes(in.Publisher, maxItemMetaRunes)
+
+	seriesID, err := s.ensureSeriesTx(ctx, tx, seriesName, itemType, publisher)
 	if err != nil {
 		return nil, err
 	}
@@ -207,12 +210,12 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 		truncateRunes(in.Subtitle, maxItemTitleRunes),
 		itemType,
 		nullIfEmpty(seriesID),
-		truncateRunes(in.SeriesName, maxItemMetaRunes),
+		seriesName,
 		truncateRunes(in.VolumeNumber, 64),
 		volSortVal,
 		truncateRunes(in.Authors, maxItemMetaRunes),
 		truncateRunes(in.Illustrators, maxItemMetaRunes),
-		truncateRunes(in.Publisher, maxItemMetaRunes),
+		publisher,
 		in.PublishedYear,
 		isbn10,
 		isbn13,
@@ -271,7 +274,10 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	seriesID, err := s.ensureSeriesTx(ctx, tx, in.SeriesName, itemType, in.Publisher)
+	seriesName := truncateRunes(in.SeriesName, maxItemMetaRunes)
+	publisher := truncateRunes(in.Publisher, maxItemMetaRunes)
+
+	seriesID, err := s.ensureSeriesTx(ctx, tx, seriesName, itemType, publisher)
 	if err != nil {
 		return nil, err
 	}
@@ -301,12 +307,12 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 		truncateRunes(in.Subtitle, maxItemTitleRunes),
 		itemType,
 		nullIfEmpty(seriesID),
-		truncateRunes(in.SeriesName, maxItemMetaRunes),
+		seriesName,
 		truncateRunes(in.VolumeNumber, 64),
 		volSortVal,
 		truncateRunes(in.Authors, maxItemMetaRunes),
 		truncateRunes(in.Illustrators, maxItemMetaRunes),
-		truncateRunes(in.Publisher, maxItemMetaRunes),
+		publisher,
 		in.PublishedYear,
 		isbn10,
 		isbn13,
@@ -329,7 +335,10 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, ErrNotFound
 	}
@@ -352,7 +361,10 @@ func (s *SQLiteStore) DeleteItem(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -389,7 +401,10 @@ func (s *SQLiteStore) SetItemEnrichment(ctx context.Context, id, coverPath, cove
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -405,7 +420,10 @@ func (s *SQLiteStore) SetItemCover(ctx context.Context, id, coverPath, sourceURL
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -421,7 +439,10 @@ func (s *SQLiteStore) ClearItemCover(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -430,7 +451,7 @@ func (s *SQLiteStore) ClearItemCover(ctx context.Context, id string) error {
 
 // LoanItem marks an item as loaned to someone.
 func (s *SQLiteStore) LoanItem(ctx context.Context, id, loanedTo, dueAt string) (*Item, error) {
-	loanedTo = strings.TrimSpace(loanedTo)
+	loanedTo = truncateRunes(loanedTo, maxItemMetaRunes)
 	if loanedTo == "" {
 		return nil, fmt.Errorf("%w: loaned_to is required", ErrInvalid)
 	}
@@ -441,7 +462,10 @@ func (s *SQLiteStore) LoanItem(ctx context.Context, id, loanedTo, dueAt string) 
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, ErrNotFound
 	}
@@ -457,7 +481,10 @@ func (s *SQLiteStore) ReturnItem(ctx context.Context, id string) (*Item, error) 
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, ErrNotFound
 	}
@@ -673,7 +700,10 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 		return []Item{}, total, nil
 	}
 
-	locPaths, _ := s.locationPathsMap(ctx)
+	locPaths, err := s.locationPathsMap(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	labelsByItem, err := s.fetchLabelsForItems(ctx, itemIDs)
 	if err != nil {
@@ -844,7 +874,10 @@ func (s *SQLiteStore) UpdateSeries(ctx context.Context, id, itemType, publisher 
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, ErrNotFound
 	}

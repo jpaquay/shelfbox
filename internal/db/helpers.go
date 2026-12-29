@@ -2,6 +2,7 @@ package db
 
 import (
 	"math"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,15 +16,18 @@ func CoverURLForItem(itemID, coverPath string) string {
 	if coverPath == "" || itemID == "" {
 		return ""
 	}
-	base := "/api/items/" + itemID + "/cover"
+	base := "/api/items/" + url.PathEscape(itemID) + "/cover"
 	if strings.HasPrefix(coverPath, "shared:") {
 		name := filepath.Base(strings.TrimPrefix(coverPath, "shared:"))
+		if name == "." || name == ".." {
+			return base
+		}
 		hash := strings.TrimSuffix(name, filepath.Ext(name))
 		if len(hash) >= 12 {
-			return base + "?v=" + hash[:12]
+			return base + "?v=" + url.QueryEscape(hash[:12])
 		}
-		if hash != "" {
-			return base + "?v=" + hash
+		if hash != "" && hash != "." && hash != ".." {
+			return base + "?v=" + url.QueryEscape(hash)
 		}
 	}
 	return base
@@ -266,9 +270,12 @@ func computeSeriesMetrics(sr *Series, items []Item, includeItems bool) {
 		}
 		isWhole := false
 		volInt := 0
-		if it.VolumeNumSort != nil && *it.VolumeNumSort >= 1 && *it.VolumeNumSort == math.Floor(*it.VolumeNumSort) {
-			isWhole = true
-			volInt = int(*it.VolumeNumSort)
+		if it.VolumeNumSort != nil {
+			v := *it.VolumeNumSort
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 1 && v <= 1_000_000 && v == math.Floor(v) {
+				isWhole = true
+				volInt = int(v)
+			}
 		}
 		if it.ReadingStatus == "wishlist" {
 			sr.WishlistCount++

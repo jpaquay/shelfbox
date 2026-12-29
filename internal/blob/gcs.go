@@ -38,6 +38,21 @@ func NewGCSStore(ctx context.Context, bucketName string) (*GCSStore, error) {
 	}, nil
 }
 
+func isValidTenantUID(uid string) bool {
+	if len(uid) == 0 || len(uid) > 128 || uid == "." || uid == ".." || strings.Contains(uid, "..") {
+		return false
+	}
+	if strings.ContainsAny(uid, "/\\ \t\r\n?#@%") {
+		return false
+	}
+	for _, r := range uid {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (g *GCSStore) objectKey(ctx context.Context, kind, filename string) (string, error) {
 	k, base, err := validateKindAndBase(kind, filename)
 	if err != nil {
@@ -50,7 +65,7 @@ func (g *GCSStore) objectKey(ctx context.Context, kind, filename string) (string
 	if uid == "" || uid == db.DefaultUserID {
 		return k + "/" + base, nil
 	}
-	if len(uid) > 128 || uid == "." || uid == ".." || strings.Contains(uid, "..") || strings.ContainsAny(uid, "/\\ \t\r\n") {
+	if !isValidTenantUID(uid) {
 		return "", errors.New("invalid tenant user id")
 	}
 	// Put scans under scans/<uid>/<file> so GCS lifecycle prefix "scans/" deletes raw scan photos cleanly after 30 days without affecting covers.
@@ -69,9 +84,12 @@ func (g *GCSStore) Put(ctx context.Context, kind, filename string, data []byte, 
 	if strings.TrimSpace(contentType) == "" {
 		contentType = http.DetectContentType(data)
 	}
-	w := g.client.Bucket(g.bucket).Object(key).NewWriter(ctx)
+	putCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	w := g.client.Bucket(g.bucket).Object(key).NewWriter(putCtx)
 	w.ContentType = contentType
 	if _, err := w.Write(data); err != nil {
+		cancel()
 		_ = w.Close()
 		return err
 	}
