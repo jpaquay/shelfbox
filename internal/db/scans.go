@@ -106,13 +106,35 @@ func (s *SQLiteStore) SetScanProgress(ctx context.Context, sessionID, progressJS
 	return nil
 }
 
+func isValidScanSessionStatus(status string) bool {
+	switch status {
+	case "analyzing", "reviewing", "completed", "failed":
+		return true
+	}
+	return false
+}
+
 // SaveScanResults persists detected candidates and marks the session as reviewing (or failed).
 func (s *SQLiteStore) SaveScanResults(ctx context.Context, sessionID, status, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error) {
+	if !isValidScanSessionStatus(status) {
+		return nil, fmt.Errorf("%w: invalid scan session status", ErrInvalid)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM scan_sessions WHERE id = ?`, sessionID).Scan(&curStatus); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if (curStatus == "failed" || curStatus == "completed") && status != curStatus {
+		return nil, fmt.Errorf("%w: cannot transition scan session from %s to %s", ErrConflict, curStatus, status)
+	}
 
 	now := nowRFC3339()
 	for idx, c := range candidates {

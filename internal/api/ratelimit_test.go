@@ -479,3 +479,55 @@ func TestClientIPFromRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestUserRateLimiterMonotonicSweepAndZeroValueRace(t *testing.T) {
+	lim := newUserRateLimiter(5, time.Minute)
+	past := time.Now().Add(-time.Second)
+	future := time.Now().Add(time.Minute)
+
+	lim.mu.Lock()
+	for i := 0; i < maxRateLimiterEntries; i++ {
+		reset := past
+		if i < 20 {
+			reset = future
+		}
+		lim.users[fmt.Sprintf("k-%d", i)] = rateWindow{count: 1, reset: reset}
+	}
+	lim.peakSize = maxRateLimiterEntries
+	lim.lastSweep = time.Now().Add(-2 * time.Second)
+	prevSweep := lim.lastSweep
+	lim.mu.Unlock()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < 24; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			key := fmt.Sprintf("new-%d", id)
+			_ = lim.Remaining(key)
+			_ = lim.CanAllow(key)
+			_ = lim.Allow(key)
+			_ = lim.Remaining("k-0")
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+
+	lim.mu.Lock()
+	afterSweep := lim.lastSweep
+	size := len(lim.users)
+	peak := lim.peakSize
+	lim.mu.Unlock()
+
+	if afterSweep.Before(prevSweep) {
+		t.Fatalf("lastSweep moved backwards: prev=%v after=%v", prevSweep, afterSweep)
+	}
+	if size != 44 {
+		t.Fatalf("expected 20 active + 24 new entries after purge, got %d", size)
+	}
+	if peak != 44 {
+		t.Fatalf("expected peakSize rebuilt to 44, got %d", peak)
+	}
+}

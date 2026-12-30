@@ -41,26 +41,17 @@ type scanConcurrencyTracker struct {
 	byUser map[string]int
 }
 
-var (
-	scanTrackersMu sync.Mutex
-	scanTrackers   = make(map[*Server]*scanConcurrencyTracker)
-)
-
 func getScanTracker(s *Server) *scanConcurrencyTracker {
-	scanTrackersMu.Lock()
-	defer scanTrackersMu.Unlock()
-	tr := scanTrackers[s]
-	if tr == nil {
-		tr = &scanConcurrencyTracker{byUser: make(map[string]int)}
-		scanTrackers[s] = tr
-	}
-	return tr
+	return &s.scanTracker
 }
 
 func acquireScanSlot(s *Server, uid string) (release func(), httpStatus int, code, msg string) {
 	tr := getScanTracker(s)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
+	if tr.byUser == nil {
+		tr.byUser = make(map[string]int)
+	}
 	if tr.byUser[uid] >= maxConcurrentScansPerUser {
 		return nil, http.StatusTooManyRequests, "TOO_MANY_CONCURRENT_SCANS", "A bookshelf scan is already in progress for your account. Please wait for it to finish."
 	}
@@ -433,8 +424,6 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		respondScanErr(http.StatusBadGateway, "", "bookshelf scan analysis failed")
 		return
 	}
-	s.recordRecentScan(scanDedupKey, sess.ID)
-
 	emitProgress(vision.ScanProgress{
 		Stage:         "saving",
 		ScanMode:      scanMode,
@@ -469,13 +458,18 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := s.Store.SaveScanResults(r.Context(), sess.ID, "reviewing", "", cands)
 	if err != nil {
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_, _ = s.Store.SaveScanResults(persistCtx, sess.ID, "failed", crypto.RedactSecrets(err.Error()), nil)
+		cancelPersist()
+		log.Printf("save scan results failed for session %s: %v", sess.ID, crypto.RedactSecrets(err.Error()))
 		if wantsStream {
-			respondScanErr(http.StatusInternalServerError, "", err.Error())
+			respondScanErr(http.StatusInternalServerError, "", "failed to save scan results")
 			return
 		}
 		writeStoreError(w, err)
 		return
 	}
+	s.recordRecentScan(scanDedupKey, sess.ID)
 	if wantsStream {
 		stopKeepalive()
 		writeSSE("complete", updated)
@@ -1107,7 +1101,7 @@ func (s *Server) lookupRecentScan(key string) string {
 	if !ok {
 		return ""
 	}
-	if time.Now().After(ent.ExpiresAt) {
+	if !time.Now().Before(ent.ExpiresAt) {
 		delete(s.recentScans, key)
 		return ""
 	}

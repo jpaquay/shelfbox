@@ -730,3 +730,88 @@ func TestHardeningRegressionsDB(t *testing.T) {
 		t.Fatalf("expected malformed floats ignored, got owned=%v missing=%v", sr.OwnedVolumes, sr.MissingVolumes)
 	}
 }
+
+func TestScanSessionStateTransitions(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "scan_states.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Invalid status rejected cleanly.
+	sess, err := st.CreateScanSession(ctx, "a.jpg", "image/jpeg", 10, 10, "", "m")
+	if err != nil {
+		t.Fatalf("CreateScanSession: %v", err)
+	}
+	if sess.Status != "analyzing" {
+		t.Fatalf("initial status = %q, want analyzing", sess.Status)
+	}
+	if _, err := st.SaveScanResults(ctx, sess.ID, "bogus", "", nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid status expected ErrInvalid, got %v", err)
+	}
+
+	// analyzing -> reviewing -> completed -> reviewing (reopen) -> completed (confirm).
+	sess, err = st.SaveScanResults(ctx, sess.ID, "reviewing", "", []ScanCandidateInput{
+		{Position: 1, Title: "Book 1", Confidence: "high"},
+		{Position: 2, Title: "Book 2", Confidence: "medium"},
+	})
+	if err != nil || sess.Status != "reviewing" || sess.PendingCount != 2 {
+		t.Fatalf("expected reviewing with 2 pending, got err=%v sess=%+v", err, sess)
+	}
+
+	if err := st.SetScanCandidateStatus(ctx, sess.ID, sess.Candidates[0].ID, "skipped"); err != nil {
+		t.Fatalf("skip cand 0: %v", err)
+	}
+	item, err := st.CreateItem(ctx, ItemInput{Title: "Book 2"})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	if err := st.ConfirmScanCandidate(ctx, sess.ID, sess.Candidates[1].ID, item.ID, ItemInput{Title: "Book 2"}); err != nil {
+		t.Fatalf("confirm cand 1: %v", err)
+	}
+	sess, err = st.GetScanSession(ctx, sess.ID)
+	if err != nil || sess.Status != "completed" || sess.PendingCount != 0 || sess.ConfirmedCount != 1 || sess.SkippedCount != 1 {
+		t.Fatalf("expected completed session, got err=%v sess=%+v", err, sess)
+	}
+
+	// Completed session refuses SaveScanResults downgrade to analyzing/reviewing.
+	if _, err := st.SaveScanResults(ctx, sess.ID, "reviewing", "", nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("completed->reviewing expected ErrConflict, got %v", err)
+	}
+	if _, err := st.SaveScanResults(ctx, sess.ID, "analyzing", "", nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("completed->analyzing expected ErrConflict, got %v", err)
+	}
+
+	// Reopening a candidate moves completed -> reviewing.
+	if err := st.SetScanCandidateStatus(ctx, sess.ID, sess.Candidates[0].ID, "pending"); err != nil {
+		t.Fatalf("reopen cand 0: %v", err)
+	}
+	sess, err = st.GetScanSession(ctx, sess.ID)
+	if err != nil || sess.Status != "reviewing" || sess.PendingCount != 1 {
+		t.Fatalf("expected reviewing after reopen, got err=%v sess=%+v", err, sess)
+	}
+
+	// Failed session refuses transition back to reviewing and stays failed on candidate mutations.
+	failedSess, err := st.CreateScanSession(ctx, "f.jpg", "image/jpeg", 10, 10, "", "m")
+	if err != nil {
+		t.Fatalf("CreateScanSession failed: %v", err)
+	}
+	if failedSess, err = st.SaveScanResults(ctx, failedSess.ID, "failed", "upstream boom", nil); err != nil || failedSess.Status != "failed" {
+		t.Fatalf("expected failed session, got err=%v sess=%+v", err, failedSess)
+	}
+	// Idempotent failed->failed is allowed.
+	if failedSess, err = st.SaveScanResults(ctx, failedSess.ID, "failed", "retry boom", nil); err != nil || failedSess.Status != "failed" {
+		t.Fatalf("expected idempotent failed->failed, got err=%v sess=%+v", err, failedSess)
+	}
+	if _, err := st.SaveScanResults(ctx, failedSess.ID, "reviewing", "", nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("failed->reviewing expected ErrConflict, got %v", err)
+	}
+	if _, err := st.AddScanCandidate(ctx, failedSess.ID, ScanCandidateInput{Title: "Late"}); err != nil {
+		t.Fatalf("AddScanCandidate: %v", err)
+	}
+	afterAdd, err := st.GetScanSession(ctx, failedSess.ID)
+	if err != nil || afterAdd.Status != "failed" {
+		t.Fatalf("expected failed session to stay failed after candidate add, got err=%v sess=%+v", err, afterAdd)
+	}
+}

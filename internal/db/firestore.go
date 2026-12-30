@@ -1839,6 +1839,9 @@ func (s *FirestoreStore) SetScanProgress(ctx context.Context, sessionID, progres
 }
 
 func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusStr, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error) {
+	if !isValidScanSessionStatus(statusStr) {
+		return nil, fmt.Errorf("%w: invalid scan session status", ErrInvalid)
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return nil, err

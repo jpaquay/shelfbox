@@ -77,9 +77,9 @@ func (l *userRateLimiter) Remaining(key string) int {
 	if l.limit == 0 {
 		return 0
 	}
-	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
 	w, ok := l.users[key]
 	if !ok || !now.Before(w.reset) {
 		return l.limit
@@ -116,9 +116,9 @@ func (l *userRateLimiter) Allow(key string) bool {
 	if l.limit == 0 {
 		return false
 	}
-	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
 	if l.users == nil {
 		l.users = make(map[string]rateWindow)
 	}
@@ -127,14 +127,18 @@ func (l *userRateLimiter) Allow(key string) bool {
 		window = time.Minute
 	}
 
+	swept := false
 	if len(l.users) > 2000 && (len(l.users) >= maxRateLimiterEntries || now.Sub(l.lastSweep) >= time.Second) {
 		l.purgeExpiredLocked(now)
+		swept = true
 	}
 
 	w, ok := l.users[key]
 	if !ok || !now.Before(w.reset) {
 		if !ok && len(l.users) >= maxRateLimiterEntries {
-			l.purgeExpiredLocked(now)
+			if !swept {
+				l.purgeExpiredLocked(now)
+			}
 			// Fail closed for unseen keys while saturated rather than O(N log N) sorting under lock
 			// or evicting active rate-limited entries before their window expires.
 			if len(l.users) >= maxRateLimiterEntries {

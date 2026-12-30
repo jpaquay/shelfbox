@@ -97,6 +97,8 @@ type Server struct {
 
 	recentScanMu sync.Mutex
 	recentScans  map[string]recentScanEntry
+
+	scanTracker scanConcurrencyTracker
 }
 
 // NewServer registers all REST API routes and the embedded SPA handler.
