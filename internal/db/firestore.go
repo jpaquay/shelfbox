@@ -417,20 +417,27 @@ func (s *FirestoreStore) storeCachedSnapshotLocked(uid string, snap *fsUserSnaps
 		}
 		return n + len(snap.items)
 	}
-	if _, exists := s.cache[uid]; !exists && (len(s.cache) >= maxEntries || totalCachedItems() > defaultMaxCachedItemsTotal) {
+	if _, exists := s.cache[uid]; (!exists && len(s.cache) >= maxEntries) || totalCachedItems() > defaultMaxCachedItemsTotal {
 		for k, v := range s.cache {
-			if v == nil || now.Sub(v.fetchedAt) >= userCacheTTL {
+			if k != uid && (v == nil || now.Sub(v.fetchedAt) >= userCacheTTL) {
 				delete(s.cache, k)
 			}
 		}
-		for len(s.cache) >= maxEntries || (len(s.cache) > 0 && totalCachedItems() > defaultMaxCachedItemsTotal) {
+		for (!exists && len(s.cache) >= maxEntries) || (len(s.cache) > 0 && totalCachedItems() > defaultMaxCachedItemsTotal) {
 			var oldestKey string
 			var oldestTime time.Time
 			first := true
 			for k, v := range s.cache {
-				if first || v.fetchedAt.Before(oldestTime) {
+				if k == uid {
+					continue
+				}
+				if v == nil || first || v.fetchedAt.Before(oldestTime) {
 					oldestKey = k
-					oldestTime = v.fetchedAt
+					if v != nil {
+						oldestTime = v.fetchedAt
+					} else {
+						oldestTime = time.Time{}
+					}
 					first = false
 				}
 			}
@@ -599,6 +606,9 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 	if uid == "" {
 		return nil, ErrUnauthorized
 	}
+	if !isValidTenantUID(uid) {
+		return nil, ErrInvalid
+	}
 
 	s.cacheMu.RLock()
 	if s.cache != nil {
@@ -608,6 +618,10 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 		}
 	}
 	s.cacheMu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if s.client == nil && s.snapshotLoader == nil {
 		return nil, errors.New("firestore client is nil")
@@ -1049,7 +1063,7 @@ func (s *FirestoreStore) ClearItemCover(ctx context.Context, id string) error {
 }
 
 func (s *FirestoreStore) LoanItem(ctx context.Context, id, loanedTo, dueAt string) (*Item, error) {
-	loanedTo = strings.TrimSpace(loanedTo)
+	loanedTo = truncateRunes(loanedTo, maxItemMetaRunes)
 	if loanedTo == "" {
 		return nil, fmt.Errorf("%w: loaned_to is required", ErrInvalid)
 	}
@@ -1360,6 +1374,14 @@ func (s *FirestoreStore) ListSeries(ctx context.Context) ([]Series, error) {
 		computeSeriesMetrics(&sr, bySeries[sr.ID], false)
 		out = append(out, sr)
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ni := strings.ToLower(out[i].Name)
+		nj := strings.ToLower(out[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -1809,12 +1831,16 @@ func (s *FirestoreStore) SetScanImagePath(ctx context.Context, sessionID, imageP
 }
 
 func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSON string) error {
+	trimmed := strings.TrimSpace(triageJSON)
+	if trimmed != "" && !json.Valid([]byte(trimmed)) {
+		return fmt.Errorf("%w: invalid triage JSON", ErrInvalid)
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return err
 	}
 	_, err = c.Doc(sessionID).Update(ctx, []firestore.Update{
-		{Path: "triage_json", Value: strings.TrimSpace(triageJSON)},
+		{Path: "triage_json", Value: trimmed},
 		{Path: "updated_at", Value: nowRFC3339()},
 	})
 	if status.Code(err) == codes.NotFound {
@@ -1824,12 +1850,16 @@ func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSO
 }
 
 func (s *FirestoreStore) SetScanProgress(ctx context.Context, sessionID, progressJSON string) error {
+	trimmed := strings.TrimSpace(progressJSON)
+	if trimmed != "" && !json.Valid([]byte(trimmed)) {
+		return fmt.Errorf("%w: invalid progress JSON", ErrInvalid)
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return err
 	}
 	_, err = c.Doc(sessionID).Update(ctx, []firestore.Update{
-		{Path: "progress_json", Value: strings.TrimSpace(progressJSON)},
+		{Path: "progress_json", Value: trimmed},
 		{Path: "updated_at", Value: nowRFC3339()},
 	})
 	if status.Code(err) == codes.NotFound {
@@ -1991,11 +2021,11 @@ func fsSessionDocToScanSession(d fsScanSessionDoc) ScanSession {
 		CreatedAt:         d.CreatedAt,
 		UpdatedAt:         d.UpdatedAt,
 	}
-	if strings.TrimSpace(d.TriageJSON) != "" {
-		ss.Triage = json.RawMessage(d.TriageJSON)
+	if trimmed := strings.TrimSpace(d.TriageJSON); trimmed != "" && json.Valid([]byte(trimmed)) {
+		ss.Triage = json.RawMessage(trimmed)
 	}
-	if strings.TrimSpace(d.ProgressJSON) != "" {
-		ss.Progress = json.RawMessage(d.ProgressJSON)
+	if trimmed := strings.TrimSpace(d.ProgressJSON); trimmed != "" && json.Valid([]byte(trimmed)) {
+		ss.Progress = json.RawMessage(trimmed)
 	}
 	return ss
 }
@@ -2044,6 +2074,9 @@ func (s *FirestoreStore) GetScanSession(ctx context.Context, id string) (*ScanSe
 	if err := snap.DataTo(&d); err != nil {
 		return nil, err
 	}
+	if d.ID == "" {
+		d.ID = snap.Ref.ID
+	}
 	ss := &ScanSession{
 		ID:                d.ID,
 		ImagePath:         d.ImagePath,
@@ -2059,11 +2092,11 @@ func (s *FirestoreStore) GetScanSession(ctx context.Context, id string) (*ScanSe
 		CreatedAt:         d.CreatedAt,
 		UpdatedAt:         d.UpdatedAt,
 	}
-	if strings.TrimSpace(d.TriageJSON) != "" {
-		ss.Triage = json.RawMessage(d.TriageJSON)
+	if trimmed := strings.TrimSpace(d.TriageJSON); trimmed != "" && json.Valid([]byte(trimmed)) {
+		ss.Triage = json.RawMessage(trimmed)
 	}
-	if strings.TrimSpace(d.ProgressJSON) != "" {
-		ss.Progress = json.RawMessage(d.ProgressJSON)
+	if trimmed := strings.TrimSpace(d.ProgressJSON); trimmed != "" && json.Valid([]byte(trimmed)) {
+		ss.Progress = json.RawMessage(trimmed)
 	}
 
 	candSnaps, err := snap.Ref.Collection("candidates").OrderBy("position", firestore.Asc).Documents(ctx).GetAll()
@@ -2431,10 +2464,17 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 			var doc struct {
 				Value string `firestore:"value"`
 			}
-			if dErr := snap.DataTo(&doc); dErr == nil {
-				if parsed, cErr := strconv.Atoi(strings.TrimSpace(doc.Value)); cErr == nil && parsed >= 0 {
-					cur = parsed
+			if dErr := snap.DataTo(&doc); dErr != nil {
+				return fmt.Errorf("corrupt quota value for %q: %w", key, dErr)
+			}
+			if trimmed := strings.TrimSpace(doc.Value); trimmed != "" {
+				parsed, cErr := strconv.Atoi(trimmed)
+				if cErr != nil || parsed < 0 {
+					newVal = limit
+					allowed = false
+					return fmt.Errorf("corrupt quota value for %q", key)
 				}
+				cur = parsed
 			}
 		}
 		if cur >= limit {
@@ -2475,7 +2515,13 @@ func (s *FirestoreStore) ReserveGlobalDailyCap(ctx context.Context, key, day str
 				Day   string `firestore:"day"`
 				Count int    `firestore:"count"`
 			}
-			if dErr := snap.DataTo(&doc); dErr == nil && doc.Day == day && doc.Count >= 0 {
+			if dErr := snap.DataTo(&doc); dErr != nil {
+				return fmt.Errorf("corrupt daily counter value for %q: %w", key, dErr)
+			}
+			if doc.Day == day {
+				if doc.Count < 0 {
+					return fmt.Errorf("corrupt daily counter value for %q", key)
+				}
 				cur = doc.Count
 			}
 		}

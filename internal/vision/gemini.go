@@ -186,12 +186,15 @@ func (g *GeminiAnalyzer) getClient(target aiclient.Target, apiVersion string) (*
 	}
 
 	g.clientMu.Lock()
-	if g.clients == nil || len(g.clients) >= maxCachedVisionClients {
+	if g.clients == nil {
 		g.clients = make(map[visionClientCacheKey]*genai.Client)
 	}
 	if existing, ok := g.clients[cacheKey]; ok && existing != nil {
 		g.clientMu.Unlock()
 		return existing, nil
+	}
+	if len(g.clients) >= maxCachedVisionClients {
+		g.clients = make(map[visionClientCacheKey]*genai.Client)
 	}
 	g.clients[cacheKey] = client
 	g.clientMu.Unlock()
@@ -624,7 +627,7 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 }
 
 func cleanJSONFence(raw string) string {
-	cleaned := strings.TrimSpace(raw)
+	cleaned := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
 	if cleaned == "" {
 		return ""
 	}
@@ -676,15 +679,34 @@ func isSimpleFenceLang(s string) bool {
 
 // recoverTruncatedItems salvages complete JSON item objects from a truncated {"items": [...]} payload.
 func recoverTruncatedItems(raw string) ([]DetectedBook, bool) {
-	arrIdx := strings.Index(raw, `"items"`)
-	if arrIdx < 0 {
-		arrIdx = 0
+	start := -1
+	if arrIdx := strings.Index(raw, `"items"`); arrIdx >= 0 {
+		pos := arrIdx + len(`"items"`)
+		for pos < len(raw) && isJSONSpace(raw[pos]) {
+			pos++
+		}
+		if pos >= len(raw) || raw[pos] != ':' {
+			return nil, false
+		}
+		pos++
+		for pos < len(raw) && isJSONSpace(raw[pos]) {
+			pos++
+		}
+		if pos >= len(raw) || raw[pos] != '[' {
+			return nil, false
+		}
+		start = pos + 1
+	} else {
+		trimmed := strings.TrimSpace(raw)
+		if !strings.HasPrefix(trimmed, "[") {
+			return nil, false
+		}
+		bracketIdx := strings.IndexByte(raw, '[')
+		if bracketIdx < 0 {
+			return nil, false
+		}
+		start = bracketIdx + 1
 	}
-	bracketIdx := strings.IndexByte(raw[arrIdx:], '[')
-	if bracketIdx < 0 {
-		return nil, false
-	}
-	start := arrIdx + bracketIdx + 1
 
 	var items []DetectedBook
 	depth := 0
@@ -711,6 +733,10 @@ func recoverTruncatedItems(raw string) ([]DetectedBook, bool) {
 		switch ch {
 		case '"':
 			inStr = true
+		case ']':
+			if depth == 0 {
+				return items, len(items) > 0
+			}
 		case '{':
 			if depth == 0 {
 				objStart = i
@@ -733,6 +759,10 @@ func recoverTruncatedItems(raw string) ([]DetectedBook, bool) {
 		}
 	}
 	return items, len(items) > 0
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 // ParseAndSortShelfResponse parses structured JSON output, clamps coordinates, validates ISBNs, deduplicates overlapping boxes, and orders spines shelf-by-shelf left-to-right.

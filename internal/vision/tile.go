@@ -782,8 +782,36 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 		wg.Add(1)
 		go func(idx int, tp tilePlan) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			if err := ctx.Err(); err != nil {
+				results[idx] = tileRes{err: err}
+				progMu.Lock()
+				completedTiles++
+				failedTiles++
+				emitReading()
+				progMu.Unlock()
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = tileRes{err: ctx.Err()}
+				progMu.Lock()
+				completedTiles++
+				failedTiles++
+				emitReading()
+				progMu.Unlock()
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				results[idx] = tileRes{err: err}
+				progMu.Lock()
+				completedTiles++
+				failedTiles++
+				emitReading()
+				progMu.Unlock()
+				return
+			}
 
 			cropBytes, cropErr := encodeJPEGNormalizedCrop(img, tp.Box2D, minUpscaleWidthPx)
 			if cropErr != nil {

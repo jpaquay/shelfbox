@@ -319,14 +319,14 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 		}
 		return map[string]any{
-			"total":             total,
-			"returned":          len(summaries),
-			"resolved_location": resolvedLocationName,
-			"items":             summaries,
-		}, &UIAction{
-			Action:  "filter_collection",
-			Payload: uiFilter,
-		}
+				"total":             total,
+				"returned":          len(summaries),
+				"resolved_location": resolvedLocationName,
+				"items":             summaries,
+			}, &UIAction{
+				Action:  "filter_collection",
+				Payload: uiFilter,
+			}
 
 	case "open_item":
 		itemID := strArg(args, "item_id")
@@ -368,21 +368,21 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 		}
 		return map[string]any{
-			"found":          true,
-			"id":             item.ID,
-			"title":          sanitizeToolText(item.Title, maxToolMetaRunes),
-			"series_name":    sanitizeToolText(item.SeriesName, maxToolMetaRunes),
-			"volume_number":  sanitizeToolText(item.VolumeNumber, 40),
-			"authors":        sanitizeToolText(item.Authors, maxToolMetaRunes),
-			"publisher":      sanitizeToolText(item.Publisher, maxToolMetaRunes),
-			"location":       sanitizeToolText(item.LocationPath, maxToolMetaRunes),
-			"reading_status": item.ReadingStatus,
-			"loaned_to":      sanitizeToolText(item.LoanedTo, maxToolMetaRunes),
-			"summary":        sanitizeToolText(item.Summary, maxToolSummaryRunes),
-		}, &UIAction{
-			Action:  "open_item",
-			Payload: map[string]any{"item_id": item.ID},
-		}
+				"found":          true,
+				"id":             item.ID,
+				"title":          sanitizeToolText(item.Title, maxToolMetaRunes),
+				"series_name":    sanitizeToolText(item.SeriesName, maxToolMetaRunes),
+				"volume_number":  sanitizeToolText(item.VolumeNumber, 40),
+				"authors":        sanitizeToolText(item.Authors, maxToolMetaRunes),
+				"publisher":      sanitizeToolText(item.Publisher, maxToolMetaRunes),
+				"location":       sanitizeToolText(item.LocationPath, maxToolMetaRunes),
+				"reading_status": item.ReadingStatus,
+				"loaned_to":      sanitizeToolText(item.LoanedTo, maxToolMetaRunes),
+				"summary":        sanitizeToolText(item.Summary, maxToolSummaryRunes),
+			}, &UIAction{
+				Action:  "open_item",
+				Payload: map[string]any{"item_id": item.ID},
+			}
 
 	case "get_library_stats":
 		st, err := store.GetStats(ctx)
@@ -596,14 +596,14 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			return map[string]any{"error": err.Error()}, nil
 		}
 		return map[string]any{
-			"updated":        true,
-			"id":             updated.ID,
-			"title":          sanitizeToolText(updated.Title, maxToolMetaRunes),
-			"reading_status": updated.ReadingStatus,
-		}, &UIAction{
-			Action:  "refresh",
-			Payload: map[string]any{"item_id": updated.ID},
-		}
+				"updated":        true,
+				"id":             updated.ID,
+				"title":          sanitizeToolText(updated.Title, maxToolMetaRunes),
+				"reading_status": updated.ReadingStatus,
+			}, &UIAction{
+				Action:  "refresh",
+				Payload: map[string]any{"item_id": updated.ID},
+			}
 
 	default:
 		return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil

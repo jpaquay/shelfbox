@@ -460,6 +460,9 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 		}
 	}()
 	for idx, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return BulkImportResult{}, err
+		}
 		line, in, isbn10, isbn13, errMsg := prepareImportItem(row, idx+1)
 		pref := preferredISBN(isbn10, isbn13)
 		if errMsg != "" {
