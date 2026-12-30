@@ -23,6 +23,8 @@ func safeToolError(toolName string, err error) map[string]any {
 const (
 	maxToolMetaRunes    = 250
 	maxToolSummaryRunes = 600
+	maxToolArgRunes     = 500
+	maxToolIDLen        = 128
 )
 
 func sanitizeToolText(s string, maxRunes int) string {
@@ -221,6 +223,9 @@ func ToolDeclarations() []map[string]any {
 // ExecuteTool runs a declared ShelfBox voice tool against store (scoped to ctx's tenant)
 // and returns the JSON-serializable tool result plus an optional UIAction for the browser.
 func ExecuteTool(ctx context.Context, store db.Store, name string, args map[string]any) (map[string]any, *UIAction) {
+	if ctx != nil && ctx.Err() != nil {
+		return map[string]any{"error": "request canceled"}, nil
+	}
 	if store == nil {
 		return map[string]any{"error": "store unavailable"}, nil
 	}
@@ -229,6 +234,9 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	case "navigate_to":
 		page := normalizeNavigatePage(strArg(args, "page"))
 		seriesID := strArg(args, "series_id")
+		if len(seriesID) > maxToolIDLen {
+			seriesID = seriesID[:maxToolIDLen]
+		}
 		hash := "#/" + page
 		if page == "series" && seriesID != "" {
 			hash = "#/series/" + url.PathEscape(seriesID)
@@ -290,7 +298,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 					"returned":          0,
 					"resolved_location": "",
 					"items":             []map[string]any{},
-					"message":           fmt.Sprintf("No location matching %q found.", locName),
+					"message":           fmt.Sprintf("No location matching %q found.", sanitizeToolText(locName, 80)),
 				}, nil
 			}
 		}
@@ -349,7 +357,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			q := strArg(args, "title_query")
 			if q == "" {
 				if itemID != "" {
-					return map[string]any{"found": false, "message": fmt.Sprintf("No item found with id %q.", itemID)}, nil
+					return map[string]any{"found": false, "message": fmt.Sprintf("No item found with id %q.", sanitizeToolText(itemID, maxToolIDLen))}, nil
 				}
 				return map[string]any{"error": "item_id or title_query is required"}, nil
 			}
@@ -519,7 +527,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	case "open_quick_add":
 		defaults := map[string]any{}
 		for _, k := range []string{"title", "isbn", "series_name", "item_type"} {
-			if v := strArg(args, k); v != "" {
+			if v := sanitizeToolText(strArg(args, k), maxToolMetaRunes); v != "" {
 				defaults[k] = v
 			}
 		}
@@ -544,7 +552,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			q := strArg(args, "title_query")
 			if q == "" {
 				if itemID != "" {
-					return map[string]any{"updated": false, "message": fmt.Sprintf("No item found with id %q.", itemID)}, nil
+					return map[string]any{"updated": false, "message": fmt.Sprintf("No item found with id %q.", sanitizeToolText(itemID, maxToolIDLen))}, nil
 				}
 				return map[string]any{"error": "item_id or title_query is required"}, nil
 			}
@@ -627,13 +635,32 @@ func strArg(args map[string]any, key string) string {
 	if !ok || v == nil {
 		return ""
 	}
+	var raw string
 	switch t := v.(type) {
 	case string:
-		return strings.TrimSpace(t)
+		raw = t
 	default:
 		b, _ := json.Marshal(t)
-		return strings.Trim(string(b), `"`)
+		raw = strings.Trim(string(b), `"`)
 	}
+	raw = strings.ToValidUTF8(strings.TrimSpace(raw), "")
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	count := 0
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if count >= maxToolArgRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func boolArg(args map[string]any, key string) (bool, bool) {

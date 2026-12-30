@@ -225,26 +225,29 @@ func clientIPFromRequest(r *http.Request) string {
 	// Walk X-Forwarded-For right-to-left only when the immediate peer is a trusted proxy
 	// (Cloud Run / GFE / private ingress), preventing direct-client XFF spoofing.
 	if isTrustedProxyRemoteAddr(r.RemoteAddr) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			var fallback string
-			hops := 0
-			for i := len(parts) - 1; i >= 0 && hops < maxXFFHops; i-- {
-				hops++
-				raw := strings.TrimSpace(parts[i])
-				ip := net.ParseIP(raw)
-				if ip == nil || ip.IsUnspecified() {
-					continue
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			xff := strings.TrimSpace(strings.Join(vals, ","))
+			if xff != "" {
+				parts := strings.Split(xff, ",")
+				var fallback string
+				hops := 0
+				for i := len(parts) - 1; i >= 0 && hops < maxXFFHops; i-- {
+					hops++
+					raw := strings.TrimSpace(parts[i])
+					ip := net.ParseIP(raw)
+					if ip == nil || ip.IsUnspecified() {
+						continue
+					}
+					if fallback == "" {
+						fallback = normalizeClientIP(ip)
+					}
+					if !isNonPublicClientIP(ip) {
+						return normalizeClientIP(ip)
+					}
 				}
-				if fallback == "" {
-					fallback = normalizeClientIP(ip)
+				if fallback != "" {
+					return fallback
 				}
-				if !isNonPublicClientIP(ip) {
-					return normalizeClientIP(ip)
-				}
-			}
-			if fallback != "" {
-				return fallback
 			}
 		}
 	}

@@ -615,6 +615,10 @@ func (s *Server) handleUploadItemCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := r.Context().Err(); err != nil {
+		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "cover upload canceled")
+		return
+	}
 	filename := id + ext
 	if err := s.Blobs.Put(r.Context(), blob.KindCovers, filename, cleanData, outMime); err != nil {
 		log.Printf("cover store put failed for item %s: %v", id, crypto.RedactSecrets(err.Error()))

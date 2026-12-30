@@ -572,7 +572,15 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	var mediaType string
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		var mtErr error
+		mediaType, _, mtErr = mime.ParseMediaType(ct)
+		if mtErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid Content-Type header")
+			return
+		}
+	}
 	var batch parsedImportBatch
 
 	switch mediaType {
