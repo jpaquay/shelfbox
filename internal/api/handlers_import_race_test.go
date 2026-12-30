@@ -480,3 +480,116 @@ func TestBulkImportPerUserLimitAndSemBusyTimeout(t *testing.T) {
 		t.Fatalf("expected 503 IMPORT_BUSY with Retry-After, got %d headers=%v body=%s", recBusy.Code, recBusy.Header(), recBusy.Body.String())
 	}
 }
+
+func TestBulkImportJSONISBNsBoundsAndConcurrentExport(t *testing.T) {
+	srv := newBulkImportTestServer(t)
+	srv.ExportLimiter = newUserRateLimiter(-1, time.Hour)
+	h := srv.Handler()
+
+	// Oversized JSON isbns array (> MaxBulkImportRows) rejected with 400.
+	over := make([]string, db.MaxBulkImportRows+50)
+	for i := range over {
+		over[i] = ""
+	}
+	overBody, err := json.Marshal(map[string]any{"isbns": over})
+	if err != nil {
+		t.Fatalf("marshal oversized isbns: %v", err)
+	}
+	reqOver := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(string(overBody)))
+	reqOver.Header.Set("Content-Type", "application/json")
+	recOver := httptest.NewRecorder()
+	h.ServeHTTP(recOver, reqOver)
+	if recOver.Code != http.StatusBadRequest {
+		t.Fatalf("oversized isbns expected 400, got %d body=%s", recOver.Code, recOver.Body.String())
+	}
+
+	// Exact MaxBulkImportRows JSON items batch accepted with formula-like titles.
+	exactItems := make([]map[string]string, db.MaxBulkImportRows)
+	for i := range exactItems {
+		exactItems[i] = map[string]string{"title": fmt.Sprintf("=HYPERLINK(\"http://evil/%d\")", i)}
+	}
+	exactBody, err := json.Marshal(map[string]any{"items": exactItems})
+	if err != nil {
+		t.Fatalf("marshal exact items: %v", err)
+	}
+
+	// Concurrent bulk import alongside JSON and CSV exports under -race.
+	var wg sync.WaitGroup
+	var exportErrs atomic.Int64
+	stopExports := make(chan struct{})
+	var exportWG sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		exportWG.Add(2)
+		go func() {
+			defer exportWG.Done()
+			for {
+				select {
+				case <-stopExports:
+					return
+				default:
+					r := httptest.NewRequest(http.MethodGet, "/api/export/json", nil)
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, r)
+					if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
+						exportErrs.Add(1)
+					}
+				}
+			}
+		}()
+		go func() {
+			defer exportWG.Done()
+			for {
+				select {
+				case <-stopExports:
+					return
+				default:
+					r := httptest.NewRequest(http.MethodGet, "/api/export/csv", nil)
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, r)
+					if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "text/csv") {
+						exportErrs.Add(1)
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(string(exactBody)))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("exact items expected 200, got %d body=%s", rec.Code, rec.Body.String())
+			return
+		}
+		var res db.BulkImportResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Errorf("decode exact items result: %v", err)
+			return
+		}
+		if res.Summary.Created != db.MaxBulkImportRows || res.Summary.Total != db.MaxBulkImportRows {
+			t.Errorf("expected %d created, got %+v", db.MaxBulkImportRows, res.Summary)
+		}
+	}()
+	wg.Wait()
+	close(stopExports)
+	exportWG.Wait()
+
+	if exportErrs.Load() != 0 {
+		t.Fatalf("expected 0 concurrent export errors, got %d", exportErrs.Load())
+	}
+
+	// Final CSV export must escape every formula-prefixed title with a leading apostrophe.
+	csvReq := httptest.NewRequest(http.MethodGet, "/api/export/csv", nil)
+	csvRec := httptest.NewRecorder()
+	h.ServeHTTP(csvRec, csvReq)
+	if csvRec.Code != http.StatusOK {
+		t.Fatalf("final CSV export expected 200, got %d", csvRec.Code)
+	}
+	if !strings.Contains(csvRec.Body.String(), "'=HYPERLINK(") {
+		t.Fatalf("expected CSV formula escaping with leading apostrophe, got prefix=%q", csvRec.Body.String()[:min(len(csvRec.Body.String()), 200)])
+	}
+}

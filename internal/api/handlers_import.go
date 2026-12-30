@@ -613,6 +613,10 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 		case len(req.Items) > 0:
 			batch = parseImportEntries(req.Items, defs)
 		case len(req.ISBNs) > 0:
+			if len(req.ISBNs) > db.MaxBulkImportRows {
+				batch.totalCount = len(req.ISBNs)
+				break
+			}
 			entries := make([]bulkImportEntry, len(req.ISBNs))
 			for i, isbn := range req.ISBNs {
 				entries[i] = bulkImportEntry{ISBN: isbn}

@@ -1025,13 +1025,14 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 			return
 		}
 		if strings.Contains(clean, "://") {
-			if u, err := url.Parse(clean); err == nil && u.Host != "" {
-				clean = strings.ToLower(u.Host)
-			} else {
+			u, err := url.Parse(clean)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" ||
+				(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 				return
 			}
+			clean = strings.ToLower(u.Host)
 		}
-		if strings.ContainsAny(clean, " /\\?#@") {
+		if strings.ContainsAny(clean, " /\\?#@;,'\"`") || strings.IndexFunc(clean, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
 			return
 		}
 		if _, ok := seen[clean]; ok {
