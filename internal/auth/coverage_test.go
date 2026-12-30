@@ -2,16 +2,20 @@ package auth
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -336,5 +340,381 @@ func TestFirebaseVerifierErrorAndCertEdgeBranches(t *testing.T) {
 		if isPublicRoute(privPath) {
 			t.Fatalf("expected %q to be protected", privPath)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type errReadCloser struct{}
+
+func (errReadCloser) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+func (errReadCloser) Close() error             { return nil }
+
+func signRawJWT(t *testing.T, priv *rsa.PrivateKey, hdrSegment, payloadSegment string) string {
+	t.Helper()
+	unsigned := hdrSegment + "." + payloadSegment
+	digest := sha256.Sum256([]byte(unsigned))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatalf("SignPKCS1v15: %v", err)
+	}
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func makeTestRSACert(t *testing.T, now time.Time) (*rsa.PrivateKey, string) {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: "firebase-edge"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return priv, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func TestFirebaseVerifyPayloadAndBoundaryEdgeCases(t *testing.T) {
+	const proj = "proj-boundaries"
+	fixedNow := time.Unix(1_700_000_000, 0)
+	priv, certPEM := makeTestRSACert(t, fixedNow)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kid-b": certPEM})
+	}))
+	defer srv.Close()
+
+	v := NewFirebaseVerifier(proj)
+	v.CertsURL = srv.URL
+	v.HTTPClient = srv.Client()
+	v.Now = func() time.Time { return fixedNow }
+
+	// Empty ProjectID rejected
+	if _, err := (&FirebaseVerifier{}).Verify(context.Background(), "a.b.c"); err == nil {
+		t.Fatal("expected empty ProjectID error")
+	}
+
+	// Whitespace-only and oversized kid rejected
+	for _, hdr := range []string{
+		`{"alg":"RS256","kid":"   "}`,
+		`{"alg":"RS256","kid":"` + strings.Repeat("k", maxJWTKidLen+1) + `"}`,
+	} {
+		tok := base64.RawURLEncoding.EncodeToString([]byte(hdr)) + ".abc.def"
+		if _, err := v.Verify(context.Background(), tok); err == nil {
+			t.Fatalf("expected invalid kid header %s to fail", hdr)
+		}
+	}
+
+	hdrEnc := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"kid-b"}`))
+
+	// Valid signature over invalid base64 payload
+	if _, err := v.Verify(context.Background(), signRawJWT(t, priv, hdrEnc, "!!!not-base64!!!")); err == nil || !strings.Contains(err.Error(), "payload encoding") {
+		t.Fatalf("expected payload encoding error, got %v", err)
+	}
+
+	// Valid signature over invalid JSON payload
+	badJSONEnc := base64.RawURLEncoding.EncodeToString([]byte("{not-json"))
+	if _, err := v.Verify(context.Background(), signRawJWT(t, priv, hdrEnc, badJSONEnc)); err == nil || !strings.Contains(err.Error(), "payload JSON") {
+		t.Fatalf("expected payload JSON error, got %v", err)
+	}
+
+	// Unknown kid triggers refresh then still fails with "unknown signing key id"
+	v.mu.Lock()
+	v.fetchedAt = fixedNow.Add(-2 * time.Minute)
+	v.expiresAt = fixedNow.Add(-time.Minute)
+	v.mu.Unlock()
+	unkHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"kid-absent"}`))
+	if _, err := v.Verify(context.Background(), unkHdr+".abc.def"); err == nil || !strings.Contains(err.Error(), "unknown signing key id") {
+		t.Fatalf("expected unknown signing key id after refresh, got %v", err)
+	}
+
+	// Clock-skew exact boundary tests (clockSkew = 60s)
+	now := fixedNow.Unix()
+	hdr := map[string]any{"alg": "RS256", "kid": "kid-b"}
+	base := func() map[string]any {
+		return map[string]any{
+			"iss":       "https://securetoken.google.com/" + proj,
+			"aud":       proj,
+			"sub":       strings.Repeat("u", 128),
+			"email":     "  reader@example.com  ",
+			"name":      "  Reader  ",
+			"picture":   "  https://example.com/p.png  ",
+			"iat":       now,
+			"exp":       now + 300,
+			"auth_time": now,
+		}
+	}
+
+	// exp == now-60 fails with "token expired"; exp == now-59 passes
+	c := base()
+	c["exp"] = now - 60
+	if _, err := v.Verify(context.Background(), signCustomJWT(t, priv, hdr, c)); err == nil || !strings.Contains(err.Error(), "token expired") {
+		t.Fatalf("expected token expired at exp==now-60, got %v", err)
+	}
+	c["exp"] = now - 59
+	u, err := v.Verify(context.Background(), "  "+signCustomJWT(t, priv, hdr, c)+"  ")
+	if err != nil {
+		t.Fatalf("expected valid token at exp==now-59, got %v", err)
+	}
+	if len(u.UID) != 128 || u.Email != "reader@example.com" || u.Name != "Reader" || u.Picture != "https://example.com/p.png" {
+		t.Fatalf("unexpected trimmed user fields: %+v", u)
+	}
+
+	// iat == now+60 passes; iat == now+61 fails
+	c = base()
+	c["iat"] = now + 60
+	if _, err := v.Verify(context.Background(), signCustomJWT(t, priv, hdr, c)); err != nil {
+		t.Fatalf("expected valid token at iat==now+60, got %v", err)
+	}
+	c["iat"] = now + 61
+	if _, err := v.Verify(context.Background(), signCustomJWT(t, priv, hdr, c)); err == nil {
+		t.Fatal("expected future iat error at iat==now+61")
+	}
+
+	// auth_time == now+60 passes; auth_time == now+61 fails
+	c = base()
+	c["auth_time"] = now + 60
+	if _, err := v.Verify(context.Background(), signCustomJWT(t, priv, hdr, c)); err != nil {
+		t.Fatalf("expected valid token at auth_time==now+60, got %v", err)
+	}
+	c["auth_time"] = now + 61
+	if _, err := v.Verify(context.Background(), signCustomJWT(t, priv, hdr, c)); err == nil {
+		t.Fatal("expected invalid auth_time error at auth_time==now+61")
+	}
+
+	// Empty sub with invalid user_id fails
+	c = base()
+	delete(c, "sub")
+	c["user_id"] = "../escape"
+	if _, err := v.Verify(context.Background(), signCustomJWT(t, priv, hdr, c)); err == nil {
+		t.Fatal("expected invalid user_id to fail")
+	}
+}
+
+func TestFirebaseRefreshKeysAndCoalescingErrors(t *testing.T) {
+	now := time.Now()
+	_, certPEM := makeTestRSACert(t, now)
+
+	// 1. Empty CertsURL defaults to DefaultFirebaseCertsURL (intercepted offline)
+	var seenURL string
+	v := NewFirebaseVerifier("proj-refresh")
+	v.CertsURL = ""
+	v.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenURL = r.URL.String()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Cache-Control": []string{"public, max-age=120"}},
+				Body:       io.NopCloser(strings.NewReader(`{"kid-d":` + mustJSONString(certPEM) + `}`)),
+			}, nil
+		}),
+	}
+	if err := v.refreshKeys(context.Background()); err != nil {
+		t.Fatalf("refreshKeys default URL: %v", err)
+	}
+	if seenURL != DefaultFirebaseCertsURL {
+		t.Fatalf("expected DefaultFirebaseCertsURL, got %q", seenURL)
+	}
+
+	// 2. Malformed CertsURL fails in NewRequestWithContext
+	v.CertsURL = "://invalid-url"
+	if err := v.refreshKeys(context.Background()); err == nil {
+		t.Fatal("expected error for malformed CertsURL")
+	}
+
+	// 3. Transport error wrapped
+	v.CertsURL = "http://127.0.0.1:0/certs"
+	v.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial boom")
+		}),
+	}
+	if err := v.refreshKeys(context.Background()); err == nil || !strings.Contains(err.Error(), "fetch firebase certs") {
+		t.Fatalf("expected wrapped transport error, got %v", err)
+	}
+
+	// 4. Response body read error
+	v.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       errReadCloser{},
+			}, nil
+		}),
+	}
+	if err := v.refreshKeys(context.Background()); err == nil {
+		t.Fatal("expected body read error")
+	}
+
+	// 5. Nil HTTPClient falls back to http.DefaultClient (against local httptest.Server)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=120")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kid-default-client": certPEM})
+	}))
+	defer srv.Close()
+	v.CertsURL = srv.URL
+	v.HTTPClient = nil
+	if err := v.refreshKeys(context.Background()); err != nil {
+		t.Fatalf("refreshKeys with nil HTTPClient: %v", err)
+	}
+
+	// 6. refreshKeysCoalesced returns nil immediately when already refreshed
+	v.mu.Lock()
+	v.fetchedAt = now
+	v.mu.Unlock()
+	if err := v.refreshKeysCoalesced(context.Background(), now.Add(-time.Minute)); err != nil {
+		t.Fatalf("expected alreadyRefreshed shortcut to return nil, got %v", err)
+	}
+
+	// 7. Initiator and waiter context cancellation while fetch is blocked
+	started := make(chan struct{})
+	release := make(chan struct{})
+	vc := NewFirebaseVerifier("proj-cancel")
+	vc.CertsURL = "http://example.invalid/certs"
+	vc.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"kid-c":` + mustJSONString(certPEM) + `}`)),
+			}, nil
+		}),
+	}
+
+	initCtx, initCancel := context.WithCancel(context.Background())
+	initErrCh := make(chan error, 1)
+	go func() {
+		initErrCh <- vc.refreshKeysCoalesced(initCtx, time.Time{})
+	}()
+
+	<-started
+
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- vc.refreshKeysCoalesced(waitCtx, time.Time{})
+	}()
+
+	waitCancel()
+	if err := <-waitErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected waiter context.Canceled, got %v", err)
+	}
+
+	initCancel()
+	if err := <-initErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected initiator context.Canceled, got %v", err)
+	}
+	close(release)
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestSessionManagerEdgeBranches(t *testing.T) {
+	// SignToken rejects firebase mode with short secret even when configErr == nil
+	shortMgr := &SessionManager{AuthMode: "firebase", secret: []byte("too-short")}
+	if _, err := shortMgr.SignToken(User{UID: "u1"}); !errors.Is(err, ErrInvalidSessionSecret) {
+		t.Fatalf("expected ErrInvalidSessionSecret, got %v", err)
+	}
+
+	// VerifyTokenWithIssuedAt rejects invalid exp / negative iat_ns / exp == now
+	mgr := NewSessionManager("firebase", strings.Repeat("m", MinSessionSecretBytes), nil)
+	for _, sp := range []sessionPayload{
+		{User: User{UID: "u1"}, Exp: 0, IatNano: 1},
+		{User: User{UID: "u1"}, Exp: time.Now().Add(time.Hour).Unix(), IatNano: -1},
+		{User: User{UID: "u1"}, Exp: time.Now().Unix(), IatNano: 1},
+		{User: User{UID: "../bad"}, Exp: time.Now().Add(time.Hour).Unix(), IatNano: 1},
+	} {
+		raw, _ := json.Marshal(sp)
+		enc := base64.RawURLEncoding.EncodeToString(raw)
+		if _, _, err := mgr.VerifyTokenWithIssuedAt(enc + "." + mgr.signString(enc)); err == nil {
+			t.Fatalf("expected VerifyTokenWithIssuedAt to reject %+v", sp)
+		}
+	}
+
+	// Bearer token with missing/zero iat sets issuedAtNano = 0, and revoked cookie falls through to valid Bearer token.
+	const proj = "proj-iat"
+	now := time.Now()
+	priv, certPEM := makeTestRSACert(t, now)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kid-i": certPEM})
+	}))
+	defer srv.Close()
+
+	verifier := NewFirebaseVerifier(proj)
+	verifier.CertsURL = srv.URL
+	verifier.HTTPClient = srv.Client()
+
+	mgr = NewSessionManager("firebase", strings.Repeat("z", MinSessionSecretBytes), verifier)
+	cookieTok, err := mgr.SignToken(User{UID: "cookie-user"})
+	if err != nil {
+		t.Fatalf("SignToken: %v", err)
+	}
+	bearerJWT := signCustomJWT(t, priv, map[string]any{"alg": "RS256", "kid": "kid-i"}, map[string]any{
+		"iss": "https://securetoken.google.com/" + proj,
+		"aud": proj,
+		"sub": "bearer-user",
+		"iat": 0,
+		"exp": now.Unix() + 3600,
+	})
+
+	var sawBearerCheck bool
+	mgr.IsSessionRevoked = func(_ context.Context, uid string, iatNano int64) bool {
+		if uid == "cookie-user" {
+			return true // revoke cookie to force fallthrough
+		}
+		if uid == "bearer-user" && iatNano == 0 {
+			sawBearerCheck = true
+		}
+		return false
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: cookieTok})
+	req.Header.Set("Authorization", "bEaReR "+bearerJWT)
+
+	u, iatNs, fromBearer, ok := mgr.userFromRequestDetailed(req)
+	if !ok || !fromBearer || u.UID != "bearer-user" || iatNs != 0 || !sawBearerCheck {
+		t.Fatalf("expected fallthrough to bearer-user with iatNs=0, got u=%+v iatNs=%d fromBearer=%v ok=%v checked=%v", u, iatNs, fromBearer, ok, sawBearerCheck)
+	}
+
+	// Empty bearer token rejected
+	emptyBearerReq := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	emptyBearerReq.Header.Set("Authorization", "Bearer   ")
+	if _, ok := mgr.UserFromRequest(emptyBearerReq); ok {
+		t.Fatal("expected empty Bearer header to fail")
+	}
+
+	// Middleware on public route when misconfigured still calls next
+	badMgr := NewSessionManager("firebase", "short", verifier)
+	var pubCalled bool
+	rec := httptest.NewRecorder()
+	badMgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pubCalled = true
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if !pubCalled || rec.Code != http.StatusOK {
+		t.Fatalf("expected public route to pass when misconfigured, called=%v code=%d", pubCalled, rec.Code)
 	}
 }
