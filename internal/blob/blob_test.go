@@ -211,3 +211,135 @@ func TestLocalStoreSymlinkAndControlCharGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalStoreEdgeAndErrorPaths(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	st := NewLocalStore(rootDir)
+	defer st.Close()
+
+	// Delete and Exists on non-existent dataDir behave cleanly without error.
+	missingDirStore := NewLocalStore(filepath.Join(rootDir, "does-not-exist"))
+	if err := missingDirStore.Delete(ctx, KindCovers, "absent.jpg"); err != nil {
+		t.Fatalf("Delete missing dataDir: %v", err)
+	}
+	if missingDirStore.Exists(ctx, KindCovers, "absent.jpg") {
+		t.Fatal("expected Exists=false for missing dataDir")
+	}
+	if err := missingDirStore.Delete(ctx, "invalid", "a.jpg"); err == nil {
+		t.Fatal("expected Delete error for invalid kind")
+	}
+	if missingDirStore.Exists(ctx, "invalid", "a.jpg") {
+		t.Fatal("expected Exists=false for invalid kind")
+	}
+
+	// Empty dataDir rejects Delete, Stat, OpenReader, and returns Exists=false.
+	empty := NewLocalStore("")
+	if err := empty.Delete(ctx, KindCovers, "a.jpg"); err == nil {
+		t.Fatal("expected Delete error for empty dataDir")
+	}
+	if _, err := empty.Stat(ctx, KindCovers, "a.jpg"); err == nil {
+		t.Fatal("expected Stat error for empty dataDir")
+	}
+	if _, _, err := empty.OpenReader(ctx, KindCovers, "a.jpg"); err == nil {
+		t.Fatal("expected OpenReader error for empty dataDir")
+	}
+	if empty.Exists(ctx, KindCovers, "a.jpg") {
+		t.Fatal("expected Exists=false for empty dataDir")
+	}
+
+	// dataDir pointing to a regular file fails openRoot cleanly.
+	fileAsDir := filepath.Join(rootDir, "not-a-dir")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	badRoot := NewLocalStore(fileAsDir)
+	if err := badRoot.Put(ctx, KindCovers, "a.jpg", []byte("data"), "image/jpeg"); err == nil {
+		t.Fatal("expected Put error when dataDir is a file")
+	}
+	if _, _, err := badRoot.Get(ctx, KindCovers, "a.jpg"); err == nil {
+		t.Fatal("expected Get error when dataDir is a file")
+	}
+	if err := badRoot.Delete(ctx, KindCovers, "a.jpg"); err == nil {
+		t.Fatal("expected Delete error when dataDir is a file")
+	}
+
+	// Non-regular entry (directory) inside covers/ rejected by Get/Stat/OpenReader/Exists.
+	dirBlob := filepath.Join(rootDir, KindCovers, "subdir.jpg")
+	if err := os.MkdirAll(dirBlob, 0o755); err != nil {
+		t.Fatalf("MkdirAll dirBlob: %v", err)
+	}
+	if _, _, err := st.Get(ctx, KindCovers, "subdir.jpg"); err == nil {
+		t.Fatal("expected Get error on directory")
+	}
+	if _, err := st.Stat(ctx, KindCovers, "subdir.jpg"); err == nil {
+		t.Fatal("expected Stat error on directory")
+	}
+	if _, _, err := st.OpenReader(ctx, KindCovers, "subdir.jpg"); err == nil {
+		t.Fatal("expected OpenReader error on directory")
+	}
+	if st.Exists(ctx, KindCovers, "subdir.jpg") {
+		t.Fatal("expected Exists=false on directory")
+	}
+
+	// 0-byte and 59-byte blobs: Get/Stat/OpenReader succeed; Exists enforces >=60 byte floor.
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"empty.bin", nil, false},
+		{"short59.bin", bytes.Repeat([]byte("S"), 59), false},
+		{"exact60.bin", bytes.Repeat([]byte("E"), 60), true},
+	} {
+		if err := st.Put(ctx, KindSharedCovers, tc.name, tc.data, ""); err != nil {
+			t.Fatalf("Put %s: %v", tc.name, err)
+		}
+		if got := st.Exists(ctx, KindSharedCovers, tc.name); got != tc.want {
+			t.Fatalf("Exists(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+		got, _, err := st.Get(ctx, KindSharedCovers, tc.name)
+		if err != nil || !bytes.Equal(got, tc.data) {
+			t.Fatalf("Get(%s) mismatch: len=%d err=%v", tc.name, len(got), err)
+		}
+		meta, err := st.Stat(ctx, KindSharedCovers, tc.name)
+		if err != nil || meta.Size != int64(len(tc.data)) || meta.ETag == "" {
+			t.Fatalf("Stat(%s) unexpected meta=%+v err=%v", tc.name, meta, err)
+		}
+		rc, rmeta, err := st.OpenReader(ctx, KindSharedCovers, tc.name)
+		if err != nil {
+			t.Fatalf("OpenReader(%s): %v", tc.name, err)
+		}
+		streamed, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || !bytes.Equal(streamed, tc.data) || rmeta.Size != int64(len(tc.data)) {
+			t.Fatalf("OpenReader(%s) mismatch: len=%d meta=%+v err=%v", tc.name, len(streamed), rmeta, err)
+		}
+	}
+
+	// Delete missing file succeeds idempotently.
+	if err := st.Delete(ctx, KindSharedCovers, "never-existed.bin"); err != nil {
+		t.Fatalf("Delete missing file: %v", err)
+	}
+
+	// Delete through symlinked directory is blocked.
+	outsideDir := t.TempDir()
+	scansLink := filepath.Join(rootDir, KindScans)
+	if err := os.Symlink(outsideDir, scansLink); err != nil {
+		t.Fatalf("Symlink scans: %v", err)
+	}
+	if err := st.Delete(ctx, KindScans, "secret.jpg"); err == nil {
+		t.Fatal("expected Delete blocked through symlinked directory")
+	}
+
+	// No leftover .tmp-* files in shared/covers after atomic Puts.
+	entries, err := os.ReadDir(filepath.Join(rootDir, "shared", "covers"))
+	if err != nil {
+		t.Fatalf("ReadDir shared/covers: %v", err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".bin" {
+			t.Fatalf("unexpected leftover file in shared/covers: %s", e.Name())
+		}
+	}
+}
