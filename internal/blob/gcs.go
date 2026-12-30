@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"cloud.google.com/go/storage"
 	"github.com/jpaquay/shelfbox/internal/db"
@@ -22,11 +23,32 @@ type GCSStore struct {
 	bucket string
 }
 
+func isValidBucketName(name string) bool {
+	if len(name) < 3 || len(name) > 222 || !utf8.ValidString(name) {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\ \t\r\n?#@%") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // NewGCSStore opens a Cloud Storage client targeting bucketName.
 func NewGCSStore(ctx context.Context, bucketName string) (*GCSStore, error) {
 	bucketName = strings.TrimSpace(bucketName)
 	if bucketName == "" {
 		return nil, errors.New("GCS_BUCKET is required")
+	}
+	if !isValidBucketName(bucketName) {
+		return nil, errors.New("invalid GCS_BUCKET name")
 	}
 	client, err := storage.NewClient(ctx)
 	if err != nil {
@@ -39,7 +61,7 @@ func NewGCSStore(ctx context.Context, bucketName string) (*GCSStore, error) {
 }
 
 func isValidTenantUID(uid string) bool {
-	if len(uid) == 0 || len(uid) > 128 || uid == "." || uid == ".." || strings.Contains(uid, "..") {
+	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
 	if strings.ContainsAny(uid, "/\\ \t\r\n?#@%") {
@@ -77,9 +99,15 @@ func (g *GCSStore) objectKey(ctx context.Context, kind, filename string) (string
 
 // Put uploads data to the tenant-scoped GCS object key.
 func (g *GCSStore) Put(ctx context.Context, kind, filename string, data []byte, contentType string) error {
+	if g == nil || g.client == nil {
+		return errors.New("gcs store not initialized")
+	}
 	key, err := g.objectKey(ctx, kind, filename)
 	if err != nil {
 		return err
+	}
+	if len(data) > maxBlobWriteBytes {
+		return fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobWriteBytes)
 	}
 	if strings.TrimSpace(contentType) == "" {
 		contentType = http.DetectContentType(data)
@@ -98,6 +126,9 @@ func (g *GCSStore) Put(ctx context.Context, kind, filename string, data []byte, 
 
 // Get downloads the object bytes and content type from GCS, returning os.ErrNotExist when absent.
 func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, string, error) {
+	if g == nil || g.client == nil {
+		return nil, "", errors.New("gcs store not initialized")
+	}
 	key, err := g.objectKey(ctx, kind, filename)
 	if err != nil {
 		return nil, "", err
@@ -116,7 +147,7 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 		return nil, "", err
 	}
 	if len(data) > maxBlobReadBytes {
-		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", filename, maxBlobReadBytes)
+		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	}
 	ct := r.Attrs.ContentType
 	if ct == "" {
@@ -127,6 +158,9 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 
 // Stat returns GCS object metadata and ETag without downloading the object payload.
 func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, error) {
+	if g == nil || g.client == nil {
+		return BlobMeta{}, errors.New("gcs store not initialized")
+	}
 	key, err := g.objectKey(ctx, kind, filename)
 	if err != nil {
 		return BlobMeta{}, err
@@ -155,6 +189,9 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 
 // OpenReader opens a streaming reader for the GCS object without buffering its entire payload.
 func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.ReadCloser, BlobMeta, error) {
+	if g == nil || g.client == nil {
+		return nil, BlobMeta{}, errors.New("gcs store not initialized")
+	}
 	key, err := g.objectKey(ctx, kind, filename)
 	if err != nil {
 		return nil, BlobMeta{}, err
@@ -190,6 +227,9 @@ func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.Re
 
 // Exists reports whether the object exists in GCS.
 func (g *GCSStore) Exists(ctx context.Context, kind, filename string) bool {
+	if g == nil || g.client == nil {
+		return false
+	}
 	key, err := g.objectKey(ctx, kind, filename)
 	if err != nil {
 		return false
@@ -200,6 +240,9 @@ func (g *GCSStore) Exists(ctx context.Context, kind, filename string) bool {
 
 // Delete removes the object from GCS if it exists.
 func (g *GCSStore) Delete(ctx context.Context, kind, filename string) error {
+	if g == nil || g.client == nil {
+		return errors.New("gcs store not initialized")
+	}
 	key, err := g.objectKey(ctx, kind, filename)
 	if err != nil {
 		return err
@@ -213,5 +256,8 @@ func (g *GCSStore) Delete(ctx context.Context, kind, filename string) error {
 
 // Close closes the underlying GCS client.
 func (g *GCSStore) Close() error {
+	if g == nil || g.client == nil {
+		return nil
+	}
 	return g.client.Close()
 }
