@@ -79,17 +79,7 @@ func cleanISBN(s string) string {
 }
 
 func normalizeISBNPair(raw10, raw13 string) (string, string) {
-	isbn10 := cleanISBN(raw10)
-	isbn13 := cleanISBN(raw13)
-	if len(isbn10) == 13 && isbn13 == "" {
-		isbn13 = isbn10
-		isbn10 = ""
-	}
-	if len(isbn13) == 10 && isbn10 == "" {
-		isbn10 = isbn13
-		isbn13 = ""
-	}
-	return isbn10, isbn13
+	return swapISBNFieldsIfReversed(cleanISBN(raw10), cleanISBN(raw13))
 }
 
 func pickCandidateISBN(edited ItemInput) string {
@@ -223,7 +213,7 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 		in.PageCount,
 		truncateRunes(in.Summary, maxItemSummaryRunes),
 		truncateRunes(in.Notes, maxItemNotesRunes),
-		nullIfEmpty(in.LocationID),
+		nullIfEmpty(strings.TrimSpace(in.LocationID)),
 		readingStatus,
 		rating,
 		truncateRunes(in.LoanedTo, maxItemMetaRunes),
@@ -231,7 +221,7 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 		strings.TrimSpace(in.LoanDueAt),
 		truncateRunes(in.CoverSourceURL, 2048),
 		enrichStatus,
-		nullIfEmpty(in.ScanCandidateID),
+		nullIfEmpty(strings.TrimSpace(in.ScanCandidateID)),
 		now,
 		now,
 	)
@@ -320,7 +310,7 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 		in.PageCount,
 		truncateRunes(in.Summary, maxItemSummaryRunes),
 		truncateRunes(in.Notes, maxItemNotesRunes),
-		nullIfEmpty(in.LocationID),
+		nullIfEmpty(strings.TrimSpace(in.LocationID)),
 		readingStatus,
 		rating,
 		truncateRunes(in.LoanedTo, maxItemMetaRunes),
@@ -536,17 +526,17 @@ func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int,
 		args = append(args, strings.TrimSpace(f.LabelID))
 	}
 
-	if strings.TrimSpace(f.ItemType) != "" {
+	if itemType := strings.ToLower(strings.TrimSpace(f.ItemType)); itemType != "" {
 		where = append(where, "i.item_type = ?")
-		args = append(args, strings.TrimSpace(f.ItemType))
+		args = append(args, itemType)
 	}
 
-	if strings.TrimSpace(f.ReadingStatus) != "" {
+	if readingStatus := strings.ToLower(strings.TrimSpace(f.ReadingStatus)); readingStatus != "" {
 		where = append(where, "i.reading_status = ?")
-		args = append(args, strings.TrimSpace(f.ReadingStatus))
+		args = append(args, readingStatus)
 	}
 
-	switch strings.TrimSpace(f.CoverStatus) {
+	switch strings.ToLower(strings.TrimSpace(f.CoverStatus)) {
 	case "with_cover":
 		where = append(where, "i.cover_path != ''")
 	case "missing_cover":
@@ -575,7 +565,7 @@ func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int,
 	}
 
 	orderSQL := "ORDER BY i.updated_at DESC, i.id ASC"
-	switch f.Sort {
+	switch normalizeSortOrder(f.Sort) {
 	case "title_asc":
 		orderSQL = "ORDER BY i.title COLLATE NOCASE ASC, i.id ASC"
 	case "series_asc":
@@ -586,22 +576,16 @@ func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int,
 		orderSQL = "ORDER BY i.created_at DESC, i.id ASC"
 	}
 
-	limit := f.Limit
-	if limit <= 0 || limit > 2000 {
-		limit = 200
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	limit := normalizeListLimit(f.Limit)
+	offset := normalizeListOffset(f.Offset)
 
 	return s.queryItems(ctx, whereSQL, args, orderSQL, limit, offset)
 }
 
 // ListItemsNeedingEnrichment returns item IDs missing either a local cover or a summary.
 func (s *SQLiteStore) ListItemsNeedingEnrichment(ctx context.Context, limit int) ([]string, error) {
-	if limit <= 0 {
-		limit = 2000
+	if limit <= 0 || limit > MaxListItemsLimit {
+		limit = MaxListItemsLimit
 	}
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id FROM items

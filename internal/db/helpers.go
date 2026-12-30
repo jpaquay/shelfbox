@@ -155,6 +155,37 @@ func hasAlnum(s string) bool {
 	return false
 }
 
+const (
+	// DefaultListItemsLimit is used when ItemFilter.Limit is unset or non-positive.
+	DefaultListItemsLimit = 200
+	// MaxListItemsLimit bounds ItemFilter.Limit and ListItemsNeedingEnrichment queries.
+	MaxListItemsLimit = 2000
+	// MaxListScanSessionsLimit bounds ListScanSessions queries.
+	MaxListScanSessionsLimit = 200
+	maxLabelNameRunes        = 100
+)
+
+func normalizeListLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultListItemsLimit
+	}
+	if limit > MaxListItemsLimit {
+		return MaxListItemsLimit
+	}
+	return limit
+}
+
+func normalizeListOffset(offset int) int {
+	if offset < 0 {
+		return 0
+	}
+	return offset
+}
+
+func normalizeSortOrder(sortBy string) string {
+	return strings.ToLower(strings.TrimSpace(sortBy))
+}
+
 func normalizeReadingStatusValue(v string) string {
 	return normalizeReadingStatus(v)
 }
@@ -354,7 +385,7 @@ func matchesSearchTokens(it Item, query string) bool {
 }
 
 func sortItems(items []Item, sortBy string) {
-	switch sortBy {
+	switch normalizeSortOrder(sortBy) {
 	case "title_asc":
 		sort.SliceStable(items, func(i, j int) bool {
 			ti := strings.ToLower(items[i].Title)

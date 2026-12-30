@@ -777,11 +777,7 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	if skipDupes {
 		if sigs, err := s.Store.ListItemSignatures(r.Context()); err == nil {
 			for _, sig := range sigs {
-				isbn := sig.ISBN13
-				if isbn == "" {
-					isbn = sig.ISBN10
-				}
-				for _, k := range vision.BookMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, isbn) {
+				for _, k := range itemDuplicateMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, sig.ISBN10, sig.ISBN13) {
 					existingCounts[k]++
 				}
 			}
@@ -837,8 +833,15 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		}
 
 		cleanCandISBN := vision.SanitizeISBN(cand.ISBN)
+		var candISBN10, candISBN13 string
+		switch len(cleanCandISBN) {
+		case 10:
+			candISBN10 = cleanCandISBN
+		case 13:
+			candISBN13 = cleanCandISBN
+		}
 		if skipDupes {
-			keys := vision.BookMatchKeys(cand.SeriesName, cand.VolumeNumber, title, cand.Authors, cleanCandISBN)
+			keys := itemDuplicateMatchKeys(cand.SeriesName, cand.VolumeNumber, title, cand.Authors, candISBN10, candISBN13)
 			maxExisting := 0
 			for _, k := range keys {
 				sessionSeenCounts[k]++
@@ -851,14 +854,6 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 				skippedDuplicates++
 				continue
 			}
-		}
-
-		var candISBN10, candISBN13 string
-		switch len(cleanCandISBN) {
-		case 10:
-			candISBN10 = cleanCandISBN
-		case 13:
-			candISBN13 = cleanCandISBN
 		}
 		in := db.ItemInput{
 			Title:           title,
@@ -927,6 +922,45 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		"items":              createdItems,
 		"session":            updatedSess,
 	})
+}
+
+// itemDuplicateMatchKeys generates deduplicated match keys with ISBN-10/ISBN-13
+// cross-format canonicalization so legacy or scanned ISBN-10 entries match ISBN-13 records.
+func itemDuplicateMatchKeys(seriesName, volumeNumber, title, authors, isbn10, isbn13 string) []string {
+	base := vision.BookMatchKeys(seriesName, volumeNumber, title, authors, "")
+	n10 := db.NormalizeISBN(isbn10)
+	n13 := db.NormalizeISBN(isbn13)
+	switch {
+	case len(n10) == 13 && n13 == "":
+		n13, n10 = n10, ""
+	case len(n13) == 10 && n10 == "":
+		n10, n13 = n13, ""
+	case len(n10) == 13 && len(n13) == 10:
+		n10, n13 = n13, n10
+	}
+
+	seen := make(map[string]bool, len(base)+2)
+	out := make([]string, 0, len(base)+2)
+	add := func(k string) {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if db.ValidateISBN13(n13) {
+		add("isbn:" + n13)
+	}
+	if db.ValidateISBN10(n10) {
+		if derived := db.ISBN10ToISBN13(n10); derived != "" {
+			add("isbn:" + derived)
+		} else {
+			add("isbn:" + n10)
+		}
+	}
+	for _, k := range base {
+		add(k)
+	}
+	return out
 }
 
 func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {

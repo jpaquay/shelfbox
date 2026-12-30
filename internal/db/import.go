@@ -52,13 +52,18 @@ type BulkImportResult struct {
 	Results []ImportRowResult `json:"results"`
 }
 
-// NormalizeISBN trims whitespace, uppercases, and strips common ISBN hyphen/dash separators.
+// NormalizeISBN trims whitespace, uppercases, and strips common ISBN hyphen/dash,
+// whitespace, and invisible formatting separators.
 func NormalizeISBN(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range strings.ToUpper(strings.TrimSpace(raw)) {
 		switch r {
-		case '-', ' ', '\t', '\u00a0', '\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015':
+		case '-', ' ', '\t', '\r', '\n', '\v', '\f',
+			'\u00a0', '\u00ad',
+			'\u200b', '\u200c', '\u200d',
+			'\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015',
+			'\u2212', '\ufeff':
 			continue
 		default:
 			b.WriteRune(r)
@@ -139,13 +144,7 @@ func NormalizeAndValidateISBNs(raw10, raw13 string) (string, string, error) {
 	n10 := NormalizeISBN(raw10)
 	n13 := NormalizeISBN(raw13)
 
-	if len(n10) == 13 && n13 == "" {
-		n13 = n10
-		n10 = ""
-	} else if len(n13) == 10 && n10 == "" {
-		n10 = n13
-		n13 = ""
-	}
+	n10, n13 = swapISBNFieldsIfReversed(n10, n13)
 
 	if n10 != "" && !ValidateISBN10(n10) {
 		return "", "", fmt.Errorf("invalid ISBN-10")
@@ -205,9 +204,21 @@ func prepareImportItem(row ImportItemRow, fallbackLine int) (line int, in ItemIn
 	return line, in, isbn10, isbn13, ""
 }
 
+func swapISBNFieldsIfReversed(n10, n13 string) (string, string) {
+	switch {
+	case len(n10) == 13 && n13 == "":
+		return "", n10
+	case len(n13) == 10 && n10 == "":
+		return n13, ""
+	case len(n10) == 13 && len(n13) == 10:
+		return n13, n10
+	default:
+		return n10, n13
+	}
+}
+
 func indexExistingISBNs(by13, by10 map[string]string, id, raw10, raw13 string) {
-	n10 := NormalizeISBN(raw10)
-	n13 := NormalizeISBN(raw13)
+	n10, n13 := swapISBNFieldsIfReversed(NormalizeISBN(raw10), NormalizeISBN(raw13))
 	if n13 != "" {
 		if _, ok := by13[n13]; !ok {
 			by13[n13] = id
@@ -368,7 +379,7 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 			in.PageCount,
 			truncateRunes(in.Summary, maxItemSummaryRunes),
 			truncateRunes(in.Notes, maxItemNotesRunes),
-			nullIfEmpty(in.LocationID),
+			nullIfEmpty(strings.TrimSpace(in.LocationID)),
 			in.ReadingStatus,
 			in.Rating,
 			truncateRunes(in.LoanedTo, maxItemMetaRunes),
