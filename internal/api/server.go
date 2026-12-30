@@ -69,6 +69,7 @@ type Server struct {
 	SummaryLimiter        *userRateLimiter
 	EnrichLimiter         *userRateLimiter
 	BackupLimiter         *userRateLimiter
+	ImportLimiter         *userRateLimiter
 	DailyScanLimiter      *userRateLimiter
 	DailyVoiceLimiter     *userRateLimiter
 	DailyQuickScanLimiter *userRateLimiter
@@ -192,6 +193,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		SummaryLimiter:        newUserRateLimiter(20, time.Hour),
 		EnrichLimiter:         newUserRateLimiter(6, time.Hour),
 		BackupLimiter:         newUserRateLimiter(6, time.Hour),
+		ImportLimiter:         newUserRateLimiter(30, time.Hour),
 		DailyScanLimiter:      newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
 		DailyVoiceLimiter:     newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
 		DailyQuickScanLimiter: newUserRateLimiter(cfg.ServerDailyQuickScanCap, 24*time.Hour),
@@ -411,6 +413,7 @@ func (s *Server) registerRoutes() {
 	// Items
 	s.mux.HandleFunc("GET /api/items", s.handleListItems)
 	s.mux.HandleFunc("POST /api/items", s.handleCreateItem)
+	s.mux.HandleFunc("POST /api/items/import", s.handleBulkImportItems)
 	s.mux.HandleFunc("GET /api/items/{id}", s.handleGetItem)
 	s.mux.HandleFunc("PUT /api/items/{id}", s.handleUpdateItem)
 	s.mux.HandleFunc("DELETE /api/items/{id}", s.handleDeleteItem)

@@ -45,7 +45,8 @@ type FirestoreStore struct {
 	seriesSf        singleflight.Group
 
 	// Optional test hook for deterministic unit testing of snapshot singleflight & epoch invalidation.
-	snapshotLoader func(ctx context.Context, uid string) (*fsUserSnapshot, error)
+	snapshotLoader   func(ctx context.Context, uid string) (*fsUserSnapshot, error)
+	bulkImportWriter func(ctx context.Context, uid string, doc fsItemDoc) error
 }
 
 // OpenFirestore connects to a Cloud Firestore database (Standard or Enterprise edition).
