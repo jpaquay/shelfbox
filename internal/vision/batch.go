@@ -8,6 +8,7 @@ import (
 
 const (
 	defaultBatchMaxAttempts = 3
+	maxBatchMaxAttempts     = 10
 	defaultBatchBaseDelay   = 100 * time.Millisecond
 	defaultBatchMaxDelay    = 5 * time.Second
 )
@@ -66,6 +67,8 @@ type BatchSummary struct {
 func (o BatchOptions) normalized() BatchOptions {
 	if o.MaxAttempts <= 0 {
 		o.MaxAttempts = defaultBatchMaxAttempts
+	} else if o.MaxAttempts > maxBatchMaxAttempts {
+		o.MaxAttempts = maxBatchMaxAttempts
 	}
 	if o.BaseDelay <= 0 {
 		o.BaseDelay = defaultBatchBaseDelay

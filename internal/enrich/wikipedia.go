@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -44,18 +43,39 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 	}
 
 	var out []MetadataCandidate
+	var lastErr error
 	for _, lang := range langs {
+		if err := ctx.Err(); err != nil {
+			if len(out) == 0 {
+				return nil, err
+			}
+			break
+		}
 		base := fmt.Sprintf(tmpl, lang)
 		titles, err := c.openSearch(ctx, base, searchText)
-		if err != nil || len(titles) == 0 {
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(titles) == 0 {
 			continue
 		}
 		for i, t := range titles {
 			if i >= 2 {
 				break
 			}
+			if err := ctx.Err(); err != nil {
+				if len(out) == 0 {
+					return nil, err
+				}
+				break
+			}
 			sum, err := c.fetchSummary(ctx, base, t)
-			if err != nil || sum == nil || strings.TrimSpace(sum.Extract) == "" {
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if sum == nil || strings.TrimSpace(sum.Extract) == "" {
 				continue
 			}
 			// Filter obvious disambiguation pages
@@ -66,7 +86,7 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 			}
 			cand := MetadataCandidate{
 				Source:   "wikipedia_" + lang,
-				Title:    strings.TrimSpace(sum.Title),
+				Title:    truncateEnrichField(sum.Title, maxEnrichTitleRunes),
 				Language: lang,
 				Summary:  cleanSummary(sum.Extract),
 			}
@@ -80,7 +100,7 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 					imgURL = sum.Thumbnail.Source
 				}
 				if imgURL != "" && !strings.HasSuffix(strings.ToLower(imgURL), ".svg") {
-					cand.CoverURL = imgURL
+					cand.CoverURL = sanitizeCoverURL(imgURL)
 				}
 			}
 			out = append(out, cand)
@@ -88,6 +108,9 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 		if len(out) > 0 {
 			break
 		}
+	}
+	if len(out) == 0 && lastErr != nil {
+		return nil, lastErr
 	}
 	return out, nil
 }
@@ -107,7 +130,7 @@ func (c *WikipediaClient) openSearch(ctx context.Context, base, query string) ([
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +141,7 @@ func (c *WikipediaClient) openSearch(ctx context.Context, base, query string) ([
 
 	// OpenSearch returns [query, [titles], [descriptions], [urls]]
 	var raw []json.RawMessage
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&raw); err != nil {
+	if err := decodeBoundedJSON(resp.Body, 512<<10, &raw); err != nil {
 		return nil, err
 	}
 	if len(raw) < 2 {
@@ -127,6 +150,9 @@ func (c *WikipediaClient) openSearch(ctx context.Context, base, query string) ([
 	var titles []string
 	if err := json.Unmarshal(raw[1], &titles); err != nil {
 		return nil, err
+	}
+	if len(titles) > 5 {
+		titles = titles[:5]
 	}
 	return titles, nil
 }
@@ -140,7 +166,7 @@ func (c *WikipediaClient) fetchSummary(ctx context.Context, base, pageTitle stri
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +176,7 @@ func (c *WikipediaClient) fetchSummary(ctx context.Context, base, pageTitle stri
 	}
 
 	var parsed wikiSummaryResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&parsed); err != nil {
+	if err := decodeBoundedJSON(resp.Body, 512<<10, &parsed); err != nil {
 		return nil, err
 	}
 	return &parsed, nil

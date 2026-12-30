@@ -316,3 +316,92 @@ func TestBulkImportCSVEdgeCasesAndBounds(t *testing.T) {
 		}
 	})
 }
+
+type concurrencyTrackingStore struct {
+	db.Store
+	inFlight atomic.Int64
+	peak     atomic.Int64
+	gate     chan struct{}
+}
+
+func (c *concurrencyTrackingStore) BulkImportItems(ctx context.Context, rows []db.ImportItemRow) (db.BulkImportResult, error) {
+	cur := c.inFlight.Add(1)
+	defer c.inFlight.Add(-1)
+	for {
+		p := c.peak.Load()
+		if cur <= p || c.peak.CompareAndSwap(p, cur) {
+			break
+		}
+	}
+	select {
+	case <-c.gate:
+	case <-ctx.Done():
+		return db.BulkImportResult{}, ctx.Err()
+	}
+	return c.Store.BulkImportItems(ctx, rows)
+}
+
+func TestBulkImportConcurrencySemaphoreAndSlotRelease(t *testing.T) {
+	srv := newBulkImportTestServer(t)
+	srv.importSem = make(chan struct{}, 2)
+	tracker := &concurrencyTrackingStore{
+		Store: srv.Store,
+		gate:  make(chan struct{}),
+	}
+	srv.Store = tracker
+	h := srv.Handler()
+
+	// Pre-canceled request while semaphore is full must return non-200 and not leak slots.
+	srv.importSem <- struct{}{}
+	srv.importSem <- struct{}{}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reqC := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(`{"items":[{"title":"Canceled"}]}`)).WithContext(canceledCtx)
+	reqC.Header.Set("Content-Type", "application/json")
+	recC := httptest.NewRecorder()
+	h.ServeHTTP(recC, reqC)
+	if recC.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for canceled request, got %d body=%s", recC.Code, recC.Body.String())
+	}
+	<-srv.importSem
+	<-srv.importSem
+
+	// Launch 8 concurrent valid imports; peak in-flight Store calls must stay <= 2.
+	const total = 8
+	var wg sync.WaitGroup
+	var okCount atomic.Int64
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"items":[{"title":"Sem Book %d"}]}`, idx)
+			req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK {
+				okCount.Add(1)
+			} else {
+				t.Errorf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+
+	// Wait briefly until the semaphore saturates, then release all workers.
+	deadline := time.Now().Add(2 * time.Second)
+	for tracker.inFlight.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(tracker.gate)
+	wg.Wait()
+
+	if okCount.Load() != total {
+		t.Fatalf("expected %d successful imports, got %d", total, okCount.Load())
+	}
+	if peak := tracker.peak.Load(); peak > 2 {
+		t.Fatalf("expected peak concurrent BulkImportItems <= 2, got %d", peak)
+	}
+	if len(srv.importSem) != 0 {
+		t.Fatalf("expected importSem drained after completion, got %d", len(srv.importSem))
+	}
+}

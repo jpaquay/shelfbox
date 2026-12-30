@@ -9,6 +9,7 @@ import (
 
 const (
 	defaultEnrichMaxAttempts = 3
+	maxEnrichMaxAttempts     = 10
 	defaultEnrichBaseDelay   = 100 * time.Millisecond
 	defaultEnrichMaxDelay    = 5 * time.Second
 )
@@ -50,6 +51,8 @@ var ErrTransientEnrich = errors.New("transient enrichment error")
 func (o BatchEnrichOptions) normalized() BatchEnrichOptions {
 	if o.MaxAttempts <= 0 {
 		o.MaxAttempts = defaultEnrichMaxAttempts
+	} else if o.MaxAttempts > maxEnrichMaxAttempts {
+		o.MaxAttempts = maxEnrichMaxAttempts
 	}
 	if o.BaseDelay <= 0 {
 		o.BaseDelay = defaultEnrichBaseDelay
