@@ -455,10 +455,15 @@ func (s *Service) isTrustedWSOrigin(r *http.Request) bool {
 		return false
 	}
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	isTLS := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	isTLS := r.TLS != nil || strings.EqualFold(proto, "https")
 	if isTLS && u.Scheme != "https" {
 		return false
 	}

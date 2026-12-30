@@ -895,6 +895,28 @@ func TestVoiceConcurrencyRevocationOriginAndPromptHardening(t *testing.T) {
 		t.Fatalf("expected 403 for missing Origin on WS upgrade, got %d", rrOrigin.Code)
 	}
 
+	// Malformed RFC 6454 origins and HTTPS downgrade rejected on WS upgrade.
+	for _, tc := range []struct {
+		name   string
+		origin string
+		proto  string
+	}{
+		{"userinfo", "https://evil@books.example.com", "https"},
+		{"path", "https://books.example.com/extra", "https"},
+		{"query", "https://books.example.com?q=1", "https"},
+		{"fragment", "https://books.example.com#frag", "https"},
+		{"downgrade multi-hop xfp", "http://books.example.com", "https, http"},
+	} {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/ws/voice", nil)
+		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("X-Forwarded-Proto", tc.proto)
+		svc.HandleWS(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected 403 for Origin=%q XFP=%q, got %d", tc.name, tc.origin, tc.proto, rr.Code)
+		}
+	}
+
 	// Revoked session rejected immediately.
 	revoked.Store(true)
 	rrRev := httptest.NewRecorder()

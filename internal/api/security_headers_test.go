@@ -2,13 +2,25 @@ package api
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/config"
+	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 	"github.com/jpaquay/shelfbox/web"
 )
@@ -316,5 +328,247 @@ func TestHSTSHeaderRegressionBehavior(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSanitizeOriginPatternsAndCSPInjectionGuard(t *testing.T) {
+	raw := []string{
+		"https://app.example.com",
+		"APP.EXAMPLE.COM",
+		"http://localhost:8080",
+		"http://[::1]:8080",
+		"*.example.com",
+		"evil.example;script-src 'unsafe-inline'",
+		"evil.example,https://other.example",
+		"evil.example\" onload=\"alert(1)",
+		"evil.example\r\nX-Injected: 1",
+		"ftp://files.example.com",
+		"javascript://alert(1)",
+		"https://user:pass@app.example.com",
+		"https://evil.example/path",
+		"evil.example?q=1",
+		"evil.example#frag",
+		"   ",
+	}
+	got := sanitizeOriginPatterns("https://shelfbox.example.com", raw)
+	want := []string{
+		"shelfbox.example.com",
+		"app.example.com",
+		"localhost:8080",
+		"[::1]:8080",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sanitizeOriginPatterns = %#v, want %#v", got, want)
+	}
+
+	srv := NewServer(config.Config{
+		AuthMode:       "firebase",
+		PublicBaseURL:  "https://shelfbox.example.com",
+		AllowedOrigins: raw,
+		SessionSecret:  strings.Repeat("s", 32),
+	}, openTestAPIStore(t), nil, nil, web.Assets)
+	csp := srv.contentSecurityPolicy()
+	for _, forbidden := range []string{"'unsafe-inline'", "'unsafe-eval'", "X-Injected", "files.example.com", "javascript", "user:pass", "*.example.com"} {
+		if strings.Contains(csp, forbidden) {
+			t.Fatalf("CSP leaked forbidden token %q: %s", forbidden, csp)
+		}
+	}
+}
+
+func TestConcurrentCORSOriginGuardAndSecurityHeadersRace(t *testing.T) {
+	store := openTestAPIStore(t)
+	srv := NewServer(config.Config{
+		AuthMode:            "firebase",
+		FirebaseProjectID:   "test-project",
+		StorageBackend:      "firestore",
+		PublicBaseURL:       "https://shelfbox.example.com",
+		AllowedOrigins:      []string{"https://app.example.com", "evil.example;script-src 'unsafe-inline'"},
+		SessionSecret:       strings.Repeat("s", 32),
+		KeyEncryptionSecret: strings.Repeat("k", 32),
+	}, store, nil, nil, web.Assets)
+	h := srv.Handler()
+	cookieTok, err := srv.Auth.SignToken(auth.User{UID: "uid-cors-race", Email: "race@example.com", EmailVerified: true})
+	if err != nil {
+		t.Fatalf("SignToken: %v", err)
+	}
+
+	cases := []struct {
+		method     string
+		path       string
+		origin     string
+		sfs        string
+		proto      string
+		withCookie bool
+		wantStatus int
+		wantHSTS   bool
+	}{
+		{http.MethodPost, "/api/locations", "https://evil.example", "", "https", true, http.StatusForbidden, true},
+		{http.MethodPost, "/api/locations", "http://shelfbox.example.com", "", "https", true, http.StatusForbidden, true},
+		{http.MethodPost, "/api/locations", "https://user@shelfbox.example.com", "", "https", true, http.StatusForbidden, true},
+		{http.MethodPost, "/api/locations", "https://shelfbox.example.com/extra", "", "https", true, http.StatusForbidden, true},
+		{http.MethodPost, "/api/locations", "", "cross-site", "https", true, http.StatusForbidden, true},
+		{http.MethodPost, "/api/locations", "https://app.example.com", "", "https", false, http.StatusUnauthorized, true},
+		{http.MethodGet, "/livez", "https://evil.example", "", "http", false, http.StatusOK, false},
+		{http.MethodGet, "/api/items", "", "", "https, http", false, http.StatusUnauthorized, true},
+	}
+
+	var wg sync.WaitGroup
+	var failures atomic.Int64
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 15; iter++ {
+				for _, tc := range cases {
+					req := httptest.NewRequest(tc.method, "http://shelfbox.example.com"+tc.path, nil)
+					if tc.withCookie {
+						req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookieTok})
+					}
+					if tc.origin != "" {
+						req.Header.Set("Origin", tc.origin)
+					}
+					if tc.sfs != "" {
+						req.Header.Set("Sec-Fetch-Site", tc.sfs)
+					}
+					if tc.proto != "" {
+						req.Header.Set("X-Forwarded-Proto", tc.proto)
+					}
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					if rec.Code != tc.wantStatus {
+						t.Errorf("%s %s origin=%q sfs=%q status=%d want=%d", tc.method, tc.path, tc.origin, tc.sfs, rec.Code, tc.wantStatus)
+						failures.Add(1)
+					}
+					if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+						failures.Add(1)
+					}
+					if tc.wantStatus == http.StatusForbidden && !strings.Contains(rec.Body.String(), "CSRF_ORIGIN_REJECTED") {
+						t.Errorf("expected CSRF_ORIGIN_REJECTED, got %s", rec.Body.String())
+						failures.Add(1)
+					}
+					hasHSTS := rec.Header().Get("Strict-Transport-Security") != ""
+					if hasHSTS != tc.wantHSTS {
+						t.Errorf("proto=%q hasHSTS=%v want=%v", tc.proto, hasHSTS, tc.wantHSTS)
+						failures.Add(1)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if failures.Load() != 0 {
+		t.Fatalf("encountered %d concurrent header/origin guard failures", failures.Load())
+	}
+}
+
+func TestVaultKeyRotationAndLegacyUpgradeRace(t *testing.T) {
+	store := openTestAPIStore(t)
+	ctx := db.WithUserID(context.Background(), "uid-rot-1")
+	oldSecret := strings.Repeat("1", crypto.MinVaultSecretBytes)
+	newSecret := strings.Repeat("2", crypto.MinVaultSecretBytes)
+	serverSyntheticKey := "AI" + "za" + strings.Repeat("S", 35)
+	userSyntheticKey := "AI" + "za" + strings.Repeat("U", 35)
+
+	// Seal legacy enc:v1: ciphertext with oldSecret.
+	keyV1 := sha256.Sum256([]byte(oldSecret))
+	block, err := aes.NewCipher(keyV1[:])
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("cipher.NewGCM: %v", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatalf("rand nonce: %v", err)
+	}
+	sealedV1 := gcm.Seal(nonce, nonce, []byte(userSyntheticKey), []byte("uid-rot-1:"+settingGeminiKey))
+	legacyV1 := crypto.EncPrefixV1 + base64.RawStdEncoding.EncodeToString(sealedV1)
+	if err := store.SetSetting(ctx, settingGeminiKey, legacyV1); err != nil {
+		t.Fatalf("SetSetting legacyV1: %v", err)
+	}
+
+	// 1. Concurrent resolveGeminiConfigStatus with oldSecret upgrades enc:v1: -> enc:v2: without races.
+	srvOld := NewServer(config.Config{
+		AuthMode:             "none",
+		AllowServerGeminiKey: true,
+		GeminiAPIKey:         serverSyntheticKey,
+		KeyEncryptionSecret:  oldSecret,
+	}, store, nil, nil, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, src, _, _, _, unreadable := srvOld.resolveGeminiConfigStatus(ctx)
+			if unreadable || src != "settings" || got != userSyntheticKey {
+				t.Errorf("unexpected resolve result: got=%q src=%q unreadable=%v", got, src, unreadable)
+			}
+		}()
+	}
+	wg.Wait()
+	upgraded, err := store.GetSetting(ctx, settingGeminiKey)
+	if err != nil || !strings.HasPrefix(upgraded, crypto.EncPrefixV2) {
+		t.Fatalf("expected upgraded enc:v2: ciphertext, got %q err=%v", upgraded, err)
+	}
+
+	// 2. Rotating to newSecret must report unreadable and MUST NOT fall back to serverSyntheticKey.
+	srvRotated := NewServer(config.Config{
+		AuthMode:             "none",
+		AllowServerGeminiKey: true,
+		GeminiAPIKey:         serverSyntheticKey,
+		KeyEncryptionSecret:  newSecret,
+	}, store, nil, nil, nil)
+	gotKey, gotSrc, _, _, _, unreadable := srvRotated.resolveGeminiConfigStatus(ctx)
+	if !unreadable || gotSrc != "settings" || gotKey != "" {
+		t.Fatalf("after rotation expected (\"\", \"settings\", unreadable=true), got (%q, %q, %v)", gotKey, gotSrc, unreadable)
+	}
+
+	// 3. handleTestAPIKey with use_saved=true returns 428 USER_KEY_UNREADABLE without leaking secrets.
+	reqTest := httptest.NewRequest(http.MethodPost, "/api/settings/test-key", strings.NewReader(`{"use_saved":true}`)).WithContext(ctx)
+	recTest := httptest.NewRecorder()
+	srvRotated.handleTestAPIKey(recTest, reqTest)
+	if recTest.Code != http.StatusPreconditionRequired {
+		t.Fatalf("expected 428 USER_KEY_UNREADABLE, got %d body=%s", recTest.Code, recTest.Body.String())
+	}
+	var errOut map[string]any
+	if err := json.Unmarshal(recTest.Body.Bytes(), &errOut); err != nil {
+		t.Fatalf("decode error JSON: %v", err)
+	}
+	if errOut["code"] != "USER_KEY_UNREADABLE" {
+		t.Fatalf("expected code USER_KEY_UNREADABLE, got %+v", errOut)
+	}
+	if strings.Contains(recTest.Body.String(), userSyntheticKey) || strings.Contains(recTest.Body.String(), newSecret) || strings.Contains(recTest.Body.String(), oldSecret) {
+		t.Fatalf("error response leaked secret material: %s", recTest.Body.String())
+	}
+
+	// 4. handlePutSettings with broken VaultErr fails closed with 500 without leaking raw vault error.
+	srvBrokenVault := NewServer(config.Config{
+		AuthMode:            "firebase",
+		StorageBackend:      "firestore",
+		KeyEncryptionSecret: "too-short",
+	}, store, nil, nil, nil)
+	putBody, _ := json.Marshal(map[string]any{"gemini_api_key": userSyntheticKey, "verify_key": false})
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(string(putBody))).WithContext(ctx)
+	recPut := httptest.NewRecorder()
+	srvBrokenVault.handlePutSettings(recPut, reqPut)
+	if recPut.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on VaultErr, got %d body=%s", recPut.Code, recPut.Body.String())
+	}
+	if strings.Contains(recPut.Body.String(), "too-short") || strings.Contains(recPut.Body.String(), userSyntheticKey) {
+		t.Fatalf("VaultErr response leaked sensitive detail: %s", recPut.Body.String())
+	}
+
+	// 5. Re-saving key with rotated secret clears unreadable state cleanly.
+	reqReSave := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(string(putBody))).WithContext(ctx)
+	recReSave := httptest.NewRecorder()
+	srvRotated.handlePutSettings(recReSave, reqReSave)
+	if recReSave.Code != http.StatusOK {
+		t.Fatalf("expected 200 re-saving key after rotation, got %d body=%s", recReSave.Code, recReSave.Body.String())
+	}
+	afterKey, afterSrc, _, _, _, afterUnreadable := srvRotated.resolveGeminiConfigStatus(ctx)
+	if afterUnreadable || afterSrc != "settings" || afterKey != userSyntheticKey {
+		t.Fatalf("after re-save expected (%q, \"settings\", false), got (%q, %q, %v)", userSyntheticKey, afterKey, afterSrc, afterUnreadable)
 	}
 }
