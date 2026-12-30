@@ -102,7 +102,7 @@ var importHeaderAliases = map[string]string{
 }
 
 func looksLikeISBNToken(raw string) bool {
-	s := strings.TrimSpace(raw)
+	s := db.NormalizeISBN(raw)
 	if s == "" {
 		return false
 	}
@@ -112,8 +112,7 @@ func looksLikeISBNToken(raw string) bool {
 		switch {
 		case c >= '0' && c <= '9':
 			digits++
-		case c == '-' || c == ' ':
-		case (c == 'X' || c == 'x') && i == len(s)-1:
+		case c == 'X' && i == len(s)-1:
 			digits++
 		default:
 			return false
@@ -314,10 +313,14 @@ func parseImportCSV(raw string, defs bulkImportDefaults) parsedImportBatch {
 				}
 			}
 			if rowErr != "" {
+				pref := db.NormalizeISBN(in.ISBN13)
+				if pref == "" {
+					pref = db.NormalizeISBN(in.ISBN10)
+				}
 				batch.invalid = append(batch.invalid, db.ImportRowResult{
 					Line:   line,
 					Status: db.ImportStatusInvalid,
-					ISBN:   strings.TrimSpace(in.ISBN13),
+					ISBN:   pref,
 					Title:  in.Title,
 					Reason: rowErr,
 				})
