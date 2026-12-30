@@ -50,6 +50,9 @@ func (c *AppleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metadat
 
 	var out []MetadataCandidate
 	for _, term := range queries {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		cands, err := c.runSearch(ctx, base, country, q.Language, term)
 		if err != nil {
 			return out, err
@@ -108,8 +111,9 @@ func (c *AppleBooksClient) runSearch(ctx context.Context, base, country, langHin
 			Summary:  cleanAppleDescription(item.Description),
 			CoverURL: sanitizeCoverURL(upgradeAppleArtwork(firstNonEmpty(item.ArtworkURL100, item.ArtworkURL60))),
 		}
-		if len(item.ReleaseDate) >= 4 {
-			if yr, err := strconv.Atoi(item.ReleaseDate[:4]); err == nil && yr > 1000 && yr < 2100 {
+		releaseDate := strings.TrimSpace(item.ReleaseDate)
+		if len(releaseDate) >= 4 {
+			if yr, err := strconv.Atoi(releaseDate[:4]); err == nil && yr > 1000 && yr < 2100 {
 				cand.PublishedYear = &yr
 			}
 		}

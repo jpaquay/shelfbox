@@ -75,7 +75,7 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 	params.Set("q", strings.Join(terms, " "))
 	params.Set("maxResults", "6")
 	params.Set("printType", "books")
-	if lang := strings.ToLower(strings.TrimSpace(q.Language)); len(lang) == 2 {
+	if lang := strings.ToLower(strings.TrimSpace(q.Language)); len(lang) == 2 && lang[0] >= 'a' && lang[0] <= 'z' && lang[1] >= 'a' && lang[1] <= 'z' {
 		params.Set("langRestrict", lang)
 	}
 
@@ -120,8 +120,9 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 			Language:  strings.ToLower(truncateEnrichField(vi.Language, maxEnrichLangRunes)),
 			Summary:   cleanSummary(vi.Description),
 		}
-		if len(vi.PublishedDate) >= 4 {
-			if yr, err := strconv.Atoi(vi.PublishedDate[:4]); err == nil && yr > 1000 && yr < 2100 {
+		pubDate := strings.TrimSpace(vi.PublishedDate)
+		if len(pubDate) >= 4 {
+			if yr, err := strconv.Atoi(pubDate[:4]); err == nil && yr > 1000 && yr < 2100 {
 				cand.PublishedYear = &yr
 			}
 		}

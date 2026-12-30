@@ -53,7 +53,20 @@ func (g *GeminiSummaryFallback) SearchQueriesUsed() int64 {
 }
 
 func (g *GeminiSummaryFallback) resolveTarget(apiKey string) (aiclient.Target, bool) {
+	if g == nil {
+		return aiclient.Target{}, false
+	}
+	return g.resolveTargetWithFallback(apiKey, g.ServerTarget)
+}
+
+func (g *GeminiSummaryFallback) resolveTargetWithFallback(apiKey string, serverFallback aiclient.Target) (aiclient.Target, bool) {
+	if g == nil {
+		return aiclient.Target{}, false
+	}
 	server := g.ServerTarget
+	if !server.IsConfigured() && serverFallback.IsConfigured() {
+		server = serverFallback
+	}
 	if !server.IsConfigured() && strings.TrimSpace(g.DefaultAPIKey) != "" {
 		server = aiclient.ForAPIKey(g.DefaultAPIKey)
 	}
@@ -65,6 +78,15 @@ func (g *GeminiSummaryFallback) resolveTarget(apiKey string) (aiclient.Target, b
 }
 
 func (g *GeminiSummaryFallback) getClient(target aiclient.Target) (*genai.Client, error) {
+	return g.getClientWithContext(context.Background(), target)
+}
+
+func (g *GeminiSummaryFallback) getClientWithContext(ctx context.Context, target aiclient.Target) (*genai.Client, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	credHash := ""
 	if target.IsAIStudio() {
 		sum := sha256.Sum256([]byte(strings.TrimSpace(target.APIKey)))
@@ -91,6 +113,7 @@ func (g *GeminiSummaryFallback) getClient(target aiclient.Target) (*genai.Client
 		client *genai.Client
 		err    error
 	)
+	// Use background context so a single canceled request never poisons a shared cached client.
 	if factory != nil {
 		client, err = factory(context.Background(), target)
 	} else {
@@ -101,12 +124,15 @@ func (g *GeminiSummaryFallback) getClient(target aiclient.Target) (*genai.Client
 	}
 
 	g.clientMu.Lock()
-	if g.clients == nil || len(g.clients) >= maxCachedSummaryClients {
+	if g.clients == nil {
 		g.clients = make(map[summaryClientCacheKey]*genai.Client)
 	}
 	if existing, ok := g.clients[cacheKey]; ok && existing != nil {
 		g.clientMu.Unlock()
 		return existing, nil
+	}
+	if len(g.clients) >= maxCachedSummaryClients {
+		g.clients = make(map[summaryClientCacheKey]*genai.Client)
 	}
 	g.clients[cacheKey] = client
 	g.clientMu.Unlock()
@@ -114,7 +140,21 @@ func (g *GeminiSummaryFallback) getClient(target aiclient.Target) (*genai.Client
 }
 
 func (g *GeminiSummaryFallback) FetchSummary(ctx context.Context, q SearchQuery, apiKey, model string) (string, error) {
+	if g == nil {
+		return "", nil
+	}
 	target, ok := g.resolveTarget(apiKey)
+	if !ok {
+		return "", nil
+	}
+	return g.FetchSummaryForTarget(ctx, q, target, model)
+}
+
+func (g *GeminiSummaryFallback) fetchSummaryWithServer(ctx context.Context, q SearchQuery, apiKey, model string, serverFallback aiclient.Target) (string, error) {
+	if g == nil {
+		return "", nil
+	}
+	target, ok := g.resolveTargetWithFallback(apiKey, serverFallback)
 	if !ok {
 		return "", nil
 	}
@@ -123,8 +163,14 @@ func (g *GeminiSummaryFallback) FetchSummary(ctx context.Context, q SearchQuery,
 
 // FetchSummaryForTarget generates a concise synopsis using an explicitly resolved aiclient.Target.
 func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q SearchQuery, target aiclient.Target, model string) (string, error) {
-	if !target.IsConfigured() {
+	if g == nil || !target.IsConfigured() {
 		return "", nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	mdl := strings.TrimSpace(model)
 	if mdl == "" {
@@ -133,12 +179,15 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	if mdl == "" {
 		mdl = config.DefaultSummaryModel
 	}
-	if target.IsVertex() && mdl == config.ModelGemini4Helium {
+	if target.IsVertex() && strings.EqualFold(mdl, config.ModelGemini4Helium) {
 		mdl = config.ModelGemini4Hydrogen
 	}
 
-	client, err := g.getClient(target)
+	client, err := g.getClientWithContext(ctx, target)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 

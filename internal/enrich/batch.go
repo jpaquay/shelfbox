@@ -13,6 +13,7 @@ const (
 	maxEnrichMaxAttempts     = 10
 	defaultEnrichBaseDelay   = 100 * time.Millisecond
 	defaultEnrichMaxDelay    = 5 * time.Second
+	maxEnrichMaxDelay        = 30 * time.Second
 	maxBatchEnrichQueries    = 200
 	maxBatchEnrichWorkers    = 4
 )
@@ -61,9 +62,13 @@ func (o BatchEnrichOptions) normalized() BatchEnrichOptions {
 	}
 	if o.BaseDelay <= 0 {
 		o.BaseDelay = defaultEnrichBaseDelay
+	} else if o.BaseDelay > maxEnrichMaxDelay {
+		o.BaseDelay = maxEnrichMaxDelay
 	}
 	if o.MaxDelay <= 0 {
 		o.MaxDelay = defaultEnrichMaxDelay
+	} else if o.MaxDelay > maxEnrichMaxDelay {
+		o.MaxDelay = maxEnrichMaxDelay
 	}
 	if o.MaxDelay < o.BaseDelay {
 		o.MaxDelay = o.BaseDelay
@@ -78,7 +83,7 @@ func (o BatchEnrichOptions) normalized() BatchEnrichOptions {
 }
 
 func isRetryableEnrichError(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -100,8 +105,14 @@ func isRetryableEnrichError(ctx context.Context, err error) bool {
 }
 
 func enrichBackoff(attempt int, baseDelay, maxDelay time.Duration) time.Duration {
+	if baseDelay <= 0 || maxDelay <= 0 {
+		return 0
+	}
+	if maxDelay < baseDelay {
+		return maxDelay
+	}
 	if attempt <= 0 {
-		return min(baseDelay, maxDelay)
+		return baseDelay
 	}
 	delay := baseDelay
 	for i := 0; i < attempt; i++ {
@@ -114,8 +125,14 @@ func enrichBackoff(attempt int, baseDelay, maxDelay time.Duration) time.Duration
 }
 
 func sleepEnrichWithContext(ctx context.Context, delay time.Duration, sleepFn func(context.Context, time.Duration) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if delay <= 0 {
+		return nil
 	}
 	if sleepFn != nil {
 		return sleepFn(ctx, delay)
@@ -217,16 +234,20 @@ func RunBatchSearch(
 		if workers > limit {
 			workers = limit
 		}
-		sem := make(chan struct{}, workers)
-		var wg sync.WaitGroup
+		jobs := make(chan int, limit)
 		for i := 0; i < limit; i++ {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
 			wg.Add(1)
-			go func(idx int) {
+			go func() {
 				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				summary.Results[idx] = processOne(idx)
-			}(i)
+				for idx := range jobs {
+					summary.Results[idx] = processOne(idx)
+				}
+			}()
 		}
 		wg.Wait()
 	}

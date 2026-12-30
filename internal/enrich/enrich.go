@@ -298,6 +298,12 @@ func (s *Service) ReserveDailyBulk(cap, requested int) int {
 
 // Start launches 3 concurrent background enrichment worker goroutines.
 func (s *Service) Start(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for i := 0; i < 3; i++ {
 		s.wg.Add(1)
 		go func() {
@@ -340,8 +346,11 @@ func (s *Service) Stop() {
 
 // Enqueue schedules an item ID for asynchronous cover/summary enrichment, preserving tenant and auth context.
 func (s *Service) Enqueue(ctx context.Context, itemID string) {
-	if strings.TrimSpace(itemID) == "" {
+	if s == nil || s.queue == nil || strings.TrimSpace(itemID) == "" {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	uid := db.UserIDFromContext(ctx)
 	if uid == "" {
@@ -363,7 +372,17 @@ func (s *Service) SearchMatches(ctx context.Context, q SearchQuery) []MetadataCa
 }
 
 func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([]MetadataCandidate, bool) {
-	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	if s == nil {
+		return nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	parentCtx := ctx
+	ctx, cancel := context.WithTimeout(parentCtx, 7*time.Second)
 	defer cancel()
 
 	type result struct {
@@ -420,7 +439,9 @@ func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([
 	hadTransientErr := false
 	for res := range ch {
 		all = append(all, res.cands...)
-		if res.err != nil && isRetryableEnrichError(ctx, res.err) {
+		// Check retryability against parentCtx so an internal 7s timeout while the caller
+		// context is still alive is classified as transient instead of suppressed.
+		if res.err != nil && isRetryableEnrichError(parentCtx, res.err) {
 			hadTransientErr = true
 		}
 	}
@@ -430,6 +451,12 @@ func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([
 
 // EnrichItem fetches metadata, cover image, and summary for a stored item and persists the result.
 func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
+	if s == nil || s.Store == nil {
+		return errors.New("enrich service store is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	it, err := s.Store.GetItem(ctx, itemID)
 	if err != nil {
 		return err
@@ -580,10 +607,7 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 		}
 
 		// Optional Gemini summary fallback when public APIs lacked a synopsis.
-		if summary == "" && s.GeminiSummary != nil {
-			if s.ServerTarget.IsConfigured() && !s.GeminiSummary.ServerTarget.IsConfigured() {
-				s.GeminiSummary.ServerTarget = s.ServerTarget
-			}
+		if summary == "" && s.GeminiSummary != nil && ctx.Err() == nil {
 			if s.ResolveGeminiTarget != nil {
 				target, sumModel := s.ResolveGeminiTarget(ctx)
 				if genSum, genErr := s.GeminiSummary.FetchSummaryForTarget(ctx, q, target, sumModel); genErr == nil && genSum != "" {
@@ -601,7 +625,7 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 					apiKey, _ = s.Store.GetSetting(ctx, "gemini_api_key")
 					sumModel, _ = s.Store.GetSetting(ctx, "summary_model")
 				}
-				if genSum, genErr := s.GeminiSummary.FetchSummary(ctx, q, apiKey, sumModel); genErr == nil && genSum != "" {
+				if genSum, genErr := s.GeminiSummary.fetchSummaryWithServer(ctx, q, apiKey, sumModel, s.ServerTarget); genErr == nil && genSum != "" {
 					// Never persist LLM summaries synthesized from user-supplied fields into
 					// cross-tenant catalog_cache to prevent second-order cache poisoning.
 					summary = genSum
@@ -660,6 +684,12 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 // DownloadAndCacheCover validates the URL, blocks private/loopback networks (SSRF defense),
 // verifies image content, and atomically saves the cover under CoversDir.
 func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL string) (string, error) {
+	if s == nil {
+		return "", errors.New("enrich service is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return "", errors.New("empty cover URL")
