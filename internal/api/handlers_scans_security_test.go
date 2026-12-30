@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -262,4 +263,156 @@ func TestConfirmBatchAndRecentScansHardCap(t *testing.T) {
 func jsonNumber(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+type saveReviewFailOnceStore struct {
+	db.Store
+	mu     sync.Mutex
+	failed bool
+	err    error
+}
+
+func (s *saveReviewFailOnceStore) SaveScanResults(ctx context.Context, sessionID, status, errMsg string, candidates []db.ScanCandidateInput) (*db.ScanSession, error) {
+	if status == "reviewing" {
+		s.mu.Lock()
+		shouldFail := !s.failed
+		s.failed = true
+		err := s.err
+		s.mu.Unlock()
+		if shouldFail {
+			return nil, err
+		}
+	}
+	return s.Store.SaveScanResults(ctx, sessionID, status, errMsg, candidates)
+}
+
+func TestScanSaveFailureMarksFailedAndDoesNotPoisonDedupCache(t *testing.T) {
+	ctx := context.Background()
+	base, err := db.Open(ctx, filepath.Join(t.TempDir(), "scans_save_fail.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer base.Close()
+
+	sentinel := "internal-sqlite-detail-987654"
+	store := &saveReviewFailOnceStore{Store: base, err: errors.New(sentinel)}
+	vis := &blockingProgressVision{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	close(vis.release)
+
+	cfg := config.Config{
+		DataDir:              t.TempDir(),
+		AuthMode:             "none",
+		AllowServerGeminiKey: true,
+		GeminiAPIKey:         "AI" + "zaSyTestKey12345678901234567890123456",
+		MaxUploadMB:          5,
+	}
+	srv := NewServer(cfg, store, vis, nil, nil)
+	h := srv.Handler()
+	img := makeTinyJPEG(t, 48, 48, 7)
+
+	// 1. SSE scan fails during SaveScanResults("reviewing"): marks session failed and does not leak sentinel.
+	req1 := makeMultipartScanRequest(t, "/api/scans?stream=1", img)
+	req1.Header.Set("Accept", "text/event-stream")
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, req1)
+	if !strings.Contains(rr1.Body.String(), "event: error") || strings.Contains(rr1.Body.String(), sentinel) {
+		t.Fatalf("unexpected SSE error response: %s", rr1.Body.String())
+	}
+
+	scans, err := base.ListScanSessions(ctx, 10)
+	if err != nil || len(scans) != 1 || scans[0].Status != "failed" {
+		t.Fatalf("expected 1 failed session after save failure, got err=%v scans=%+v", err, scans)
+	}
+
+	// 2. Retrying the exact same image must NOT reuse the failed session from recentScans; it succeeds cleanly.
+	req2 := makeMultipartScanRequest(t, "/api/scans", img)
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusCreated {
+		t.Fatalf("retry scan expected 201, got %d (%s)", rr2.Code, rr2.Body.String())
+	}
+	var created db.ScanSession
+	if err := json.Unmarshal(rr2.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode retry scan: %v", err)
+	}
+	if created.ID == scans[0].ID || created.Status != "reviewing" {
+		t.Fatalf("expected fresh reviewing session on retry, got %+v (old=%s)", created, scans[0].ID)
+	}
+}
+
+func TestRecentScansBoundaryAndConcurrentRace(t *testing.T) {
+	srv := &Server{}
+
+	// Exact boundary (ExpiresAt <= now) expires and deletes the entry.
+	srv.recentScanMu.Lock()
+	srv.recentScans = map[string]recentScanEntry{
+		"expired": {SessionID: "old", ExpiresAt: time.Now()},
+	}
+	srv.recentScanMu.Unlock()
+	if got := srv.lookupRecentScan("expired"); got != "" {
+		t.Fatalf("expected expired boundary entry to return empty, got %q", got)
+	}
+	srv.recentScanMu.Lock()
+	_, stillPresent := srv.recentScans["expired"]
+	srv.recentScanMu.Unlock()
+	if stillPresent {
+		t.Fatal("expected expired entry to be deleted on lookup")
+	}
+
+	// Concurrent record/lookup stays race-free and strictly capped at maxRecentScans.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 400; i++ {
+				k := "g" + jsonNumber(id) + "-k" + jsonNumber(i)
+				srv.recordRecentScan(k, "s"+jsonNumber(i))
+				_ = srv.lookupRecentScan(k)
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+
+	srv.recentScanMu.Lock()
+	n := len(srv.recentScans)
+	srv.recentScanMu.Unlock()
+	if n > maxRecentScans {
+		t.Fatalf("recentScans len=%d exceeds maxRecentScans=%d", n, maxRecentScans)
+	}
+}
+
+func TestScanTrackerServerScopedConcurrency(t *testing.T) {
+	srv := &Server{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rel, status, _, _ := acquireScanSlot(srv, "u"+jsonNumber(idx%4))
+			if status == 0 {
+				rel()
+				rel() // idempotent second release must not underflow
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	tr := getScanTracker(srv)
+	tr.mu.Lock()
+	total := tr.total
+	users := len(tr.byUser)
+	tr.mu.Unlock()
+	if total != 0 || users != 0 {
+		t.Fatalf("expected clean tracker state (total=0, users=0), got total=%d users=%d", total, users)
+	}
 }

@@ -716,7 +716,10 @@ func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 
 func isCSVFormulaPrefix(r rune) bool {
 	switch r {
-	case '=', '+', '-', '@', '\uff1d', '\uff0b', '\uff0d', '\uff20':
+	case '=', '+', '-', '@',
+		'\uff1d', '\uff0b', '\uff0d', '\uff20',
+		'\ufe66', '\ufe62', '\ufe63', '\ufe6b',
+		'\u2212':
 		return true
 	}
 	return false

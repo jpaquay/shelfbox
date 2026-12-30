@@ -717,3 +717,110 @@ func TestHandleExportEmptyFormulaAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestExportEscapingQuotesNewlinesUnicodeAndRace(t *testing.T) {
+	t.Run("unicode formula lookalikes and safe prefixes", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{"\ufe621+1", "'\ufe621+1"},
+			{"\ufe631", "'\ufe631"},
+			{"\ufe66SUM(A1)", "'\ufe66SUM(A1)"},
+			{"\ufe6bimport", "'\ufe6bimport"},
+			{"\u221210", "'\u221210"},
+			{"  \r\n=1+1", "'  \r\n=1+1"},
+			{" \u202e\uff1dcmd", "' \u202e\uff1dcmd"},
+			{"\ufeffSafe title", "\ufeffSafe title"},
+			{"\u00a0Safe NBSP", "\u00a0Safe NBSP"},
+			{"日本語タイトル 📚", "日本語タイトル 📚"},
+			{"مرحبا بالعالم", "مرحبا بالعالم"},
+			{"\"Quoted\", line1\nline2", "\"Quoted\", line1\nline2"},
+		} {
+			if got := sanitizeCSVCell(tc.in); got != tc.want {
+				t.Fatalf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("quotes newlines and unicode round-trip cleanly under race", func(t *testing.T) {
+		ctx := context.Background()
+		store := openTestAPIStore(t)
+		srv := NewServer(config.Config{AuthMode: "none", DataDir: t.TempDir()}, store, nil, nil, nil)
+
+		title := "Book \"One\", Vol. 1"
+		subtitle := "Line 1\r\nLine 2\nLine 3"
+		authors := "Jean-Luc, 日本語, مرحبا 📚"
+		summary := "Has \"quotes\", commas, line\u2028sep\u2029par and \u2212minus"
+		notes := "\ufe66SUM(A1:A2)"
+
+		if _, err := store.CreateItem(ctx, db.ItemInput{
+			Title:    title,
+			Subtitle: subtitle,
+			Authors:  authors,
+			Summary:  summary,
+			Notes:    notes,
+		}); err != nil {
+			t.Fatalf("CreateItem: %v", err)
+		}
+
+		// encoding/csv normalizes embedded CRLF to LF when decoding quoted fields.
+		wantCSVSubtitle := "Line 1\nLine 2\nLine 3"
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				rec := httptest.NewRecorder()
+				if idx%2 == 0 {
+					srv.handleExportJSON(rec, httptest.NewRequest(http.MethodGet, "/api/export/json", nil))
+					if rec.Code != http.StatusOK {
+						t.Errorf("export json %d status = %d", idx, rec.Code)
+						return
+					}
+					if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+						t.Errorf("export json %d content-type = %q", idx, ct)
+					}
+					var exp struct {
+						Items []db.Item `json:"items"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &exp); err != nil {
+						t.Errorf("decode export json %d: %v", idx, err)
+						return
+					}
+					if len(exp.Items) != 1 {
+						t.Errorf("expected 1 item, got %d", len(exp.Items))
+						return
+					}
+					it := exp.Items[0]
+					if it.Title != title || it.Subtitle != subtitle || it.Authors != authors || it.Summary != summary || it.Notes != "'"+notes {
+						t.Errorf("JSON export round-trip mismatch: %+v", it)
+					}
+				} else {
+					srv.handleExportCSV(rec, httptest.NewRequest(http.MethodGet, "/api/export/csv", nil))
+					if rec.Code != http.StatusOK {
+						t.Errorf("export csv %d status = %d", idx, rec.Code)
+						return
+					}
+					if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+						t.Errorf("export csv %d content-type = %q", idx, ct)
+					}
+					parsed, err := csv.NewReader(bytes.NewReader(rec.Body.Bytes())).ReadAll()
+					if err != nil || len(parsed) != 2 {
+						t.Errorf("csv parse %d rows=%v err=%v", idx, parsed, err)
+						return
+					}
+					row := parsed[1]
+					if row[1] != title || row[2] != wantCSVSubtitle || row[6] != authors || row[17] != summary {
+						t.Errorf("CSV export round-trip mismatch: row=%q", row)
+					}
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+	})
+}
