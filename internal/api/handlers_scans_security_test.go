@@ -105,20 +105,25 @@ func TestScanConcurrencyLimitsAndRateLimiter(t *testing.T) {
 	srv := NewServer(cfg, store, vis, nil, nil)
 	h := srv.Handler()
 
-	// Launch 2 distinct concurrent scans (filling both per-user and global cap=2).
-	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			req := makeMultipartScanRequest(t, "/api/scans", makeTinyJPEG(t, 40+idx, 40+idx, byte(idx+1)))
-			rr := httptest.NewRecorder()
-			h.ServeHTTP(rr, req)
-			if rr.Code != http.StatusCreated {
-				t.Errorf("concurrent scan %d expected 201, got %d (%s)", idx, rr.Code, rr.Body.String())
-			}
-		}(i)
+	// Launch 1 scan from default user (filling per-user cap=1) and 1 from another user
+	// via direct tracker slot (filling global cap=2).
+	relOther, otherStatus, _, _ := acquireScanSlot(srv, "other-user")
+	if otherStatus != 0 {
+		t.Fatalf("expected other-user slot acquired, got status=%d", otherStatus)
 	}
+	defer relOther()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := makeMultipartScanRequest(t, "/api/scans", makeTinyJPEG(t, 40, 40, 1))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusCreated {
+			t.Errorf("concurrent scan expected 201, got %d (%s)", rr.Code, rr.Body.String())
+		}
+	}()
 	<-vis.started
 	// Wait briefly until both slots are acquired in the tracker.
 	deadline := time.Now().Add(2 * time.Second)
@@ -133,12 +138,18 @@ func TestScanConcurrencyLimitsAndRateLimiter(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// 3rd concurrent scan from same user must be rejected with 429 TOO_MANY_CONCURRENT_SCANS.
-	req3 := makeMultipartScanRequest(t, "/api/scans", makeTinyJPEG(t, 60, 60, 9))
-	rr3 := httptest.NewRecorder()
-	h.ServeHTTP(rr3, req3)
-	if rr3.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 TOO_MANY_CONCURRENT_SCANS, got %d (%s)", rr3.Code, rr3.Body.String())
+	// 2nd concurrent scan from same user must be rejected with 429 TOO_MANY_CONCURRENT_SCANS
+	// (single user cannot saturate global cap=2).
+	req2 := makeMultipartScanRequest(t, "/api/scans", makeTinyJPEG(t, 60, 60, 9))
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 TOO_MANY_CONCURRENT_SCANS, got %d (%s)", rr2.Code, rr2.Body.String())
+	}
+
+	// A 3rd distinct user hits 503 SERVER_BUSY when global cap=2 is occupied.
+	if _, status3, code3, _ := acquireScanSlot(srv, "third-user"); status3 != http.StatusServiceUnavailable || code3 != "SERVER_BUSY" {
+		t.Fatalf("expected 503 SERVER_BUSY for third user, got status=%d code=%s", status3, code3)
 	}
 
 	close(vis.release)

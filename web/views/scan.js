@@ -1043,6 +1043,21 @@ async function renderReviewWorkspace(container, sess, signal) {
   missedModal?.addEventListener('click', (e) => {
     if (e.target === missedModal) closeMissedModal();
   });
+  missedModal?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || !missedModal.open) return;
+    const focusables = Array.from(missedModal.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !missedModal.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !missedModal.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
 
   document.getElementById('btn-add-missed')?.addEventListener('click', (e) => {
     if (!missedModal || !missedForm) return;

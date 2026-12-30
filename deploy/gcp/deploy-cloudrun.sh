@@ -295,7 +295,7 @@ echo "==> Applying 30-day scan photo GCS lifecycle policy to gs://${GCS_BUCKET}"
 run_cmd gcloud storage buckets update "gs://${GCS_BUCKET}" \
   "${ACCOUNT_ARGS[@]}" \
   --project="${RUN_PROJECT}" \
-  --lifecycle-file="${SCRIPT_DIR}/gcs-lifecycle.json" || true
+  --lifecycle-file="${SCRIPT_DIR}/gcs-lifecycle.json"
 
 DEPLOY_ARGS=(
   gcloud run deploy "${SERVICE_NAME}"

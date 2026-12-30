@@ -169,7 +169,23 @@ func RouteDetectedBook(b DetectedBook, numeric *float64) RoutedDetection {
 	if !ok {
 		warns = append(warns, "invalid_confidence")
 	}
-	if strings.TrimSpace(b.Confidence) == "" && numeric != nil {
+	// If both an explicit qualitative label and numeric score are present and strongly disagree
+	// (e.g. "low" label paired with 0.99 numeric score), fail safe to needs_review.
+	label := strings.ToLower(strings.TrimSpace(b.Confidence))
+	if numeric != nil && label != "" {
+		if labelScore, labelOK := NormalizeConfidenceScore(label, nil); labelOK {
+			labelAccept := labelScore >= ConfidenceAcceptThreshold
+			numAccept := status == ReviewStatusAccepted
+			if labelAccept != numAccept {
+				status = ReviewStatusNeedsReview
+				warns = append(warns, "confidence_mismatch")
+				if labelScore < score {
+					score = labelScore
+				}
+			}
+		}
+	}
+	if label == "" && numeric != nil {
 		b.Confidence = confidenceLabelFromScore(score, ok)
 	}
 	return RoutedDetection{
@@ -212,6 +228,10 @@ func decodeStrictObject(raw string, dst any) error {
 // (recording warnings), routes items around ConfidenceAcceptThreshold (0.70),
 // and deterministically deduplicates overlapping detections.
 func ParseVisionResponseStrict(rawJSON string) (*VisionExtractionResult, error) {
+	return parseVisionResponseStrict(rawJSON, true)
+}
+
+func parseVisionResponseStrict(rawJSON string, dedupAndSort bool) (*VisionExtractionResult, error) {
 	var root map[string]json.RawMessage
 	if err := decodeStrictObject(rawJSON, &root); err != nil {
 		return nil, fmt.Errorf("parse vision response strict: %w", err)
@@ -347,10 +367,12 @@ func ParseVisionResponseStrict(rawJSON string) (*VisionExtractionResult, error) 
 		routed = append(routed, rd)
 	}
 
-	deduped := DeduplicateRoutedDetections(routed)
-	SortRoutedDetectionsByShelf(deduped)
-	result.Items = deduped
-	for _, rd := range deduped {
+	if dedupAndSort {
+		routed = DeduplicateRoutedDetections(routed)
+		SortRoutedDetectionsByShelf(routed)
+	}
+	result.Items = routed
+	for _, rd := range routed {
 		if rd.ReviewStatus == ReviewStatusAccepted {
 			result.Accepted = append(result.Accepted, rd)
 		} else {

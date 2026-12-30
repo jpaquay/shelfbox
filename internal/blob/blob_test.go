@@ -47,23 +47,43 @@ func TestLocalStorePutGetExistsDeleteAndTraversalGuard(t *testing.T) {
 		t.Fatalf("expected os.ErrNotExist after delete, got %v", err)
 	}
 
-	// Path traversal names collapse to filepath.Base or fail validation cleanly.
+	// Path traversal names with separators fail validation cleanly.
 	if err := st.Put(ctx, "invalid", "x.jpg", payload, "image/jpeg"); err == nil {
 		t.Fatal("expected invalid kind error")
 	}
 	if err := st.Put(ctx, KindCovers, "..", payload, "image/jpeg"); err == nil {
 		t.Fatal("expected invalid filename error")
 	}
+	if err := st.Put(ctx, KindCovers, "sub/book.jpg", payload, "image/jpeg"); err == nil {
+		t.Fatal("expected slash path separator to be rejected")
+	}
+	if err := st.Put(ctx, KindCovers, "../evil/book.png", payload, "image/jpeg"); err == nil {
+		t.Fatal("expected traversal path separator to be rejected")
+	}
 }
 
 func TestGCSObjectKeyScoping(t *testing.T) {
 	g := &GCSStore{bucket: "test-bucket"}
-	keyDefault, err := g.objectKey(db.WithUserID(context.Background(), db.DefaultUserID), KindCovers, "../evil/book.png")
+	if _, err := g.objectKey(db.WithUserID(context.Background(), db.DefaultUserID), KindCovers, "../evil/book.png"); err == nil {
+		t.Fatal("expected traversal filename with slashes to be rejected")
+	}
+	keyDefault, err := g.objectKey(db.WithUserID(context.Background(), db.DefaultUserID), KindCovers, "book.png")
 	if err != nil {
 		t.Fatalf("objectKey default: %v", err)
 	}
 	if keyDefault != "covers/book.png" {
-		t.Fatalf("expected sanitized covers/book.png, got %q", keyDefault)
+		t.Fatalf("expected covers/book.png, got %q", keyDefault)
+	}
+
+	gStrict := &GCSStore{bucket: "test-bucket", RequireTenantUID: true}
+	if _, err := gStrict.objectKey(context.Background(), KindCovers, "book.png"); err == nil {
+		t.Fatal("expected RequireTenantUID to reject empty UID")
+	}
+	if _, err := gStrict.objectKey(db.WithUserID(context.Background(), db.DefaultUserID), KindCovers, "book.png"); err == nil {
+		t.Fatal("expected RequireTenantUID to reject default UID")
+	}
+	if _, err := gStrict.objectKey(db.WithUserID(context.Background(), "uid-123"), KindCovers, "book.png"); err != nil {
+		t.Fatalf("expected RequireTenantUID to allow valid tenant UID: %v", err)
 	}
 
 	keyUser, err := g.objectKey(db.WithUserID(context.Background(), "uid-123"), KindScans, "scan1.jpg")

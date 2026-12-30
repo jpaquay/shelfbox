@@ -52,7 +52,10 @@ const (
 	maxEnrichURLBytes            = 2048
 	maxEnrichPageCount           = 100_000
 	defaultEnrichHTTPTimeout     = 6 * time.Second
+	maxConcurrentCoverDecodes    = 2
 )
+
+var defaultCoverDecodeSem = make(chan struct{}, maxConcurrentCoverDecodes)
 
 var defaultEnrichHTTPClient = &http.Client{
 	Timeout: defaultEnrichHTTPTimeout,
@@ -187,11 +190,12 @@ type Service struct {
 	ResolveGemini       func(ctx context.Context) (apiKey string, summaryModel string)
 	ResolveGeminiTarget func(ctx context.Context) (target aiclient.Target, summaryModel string)
 
-	queue       chan enrichJob
-	stopCh      chan struct{}
-	stopOnce    sync.Once
-	wg          sync.WaitGroup
-	droppedJobs atomic.Int64
+	queue          chan enrichJob
+	stopCh         chan struct{}
+	stopOnce       sync.Once
+	wg             sync.WaitGroup
+	droppedJobs    atomic.Int64
+	coverDecodeSem chan struct{}
 
 	dailyMu    sync.Mutex
 	dailyUsed  int
@@ -250,9 +254,10 @@ func NewServiceWithTarget(store db.Store, coversDir string, serverTarget aiclien
 			SummaryThinkingLevel:   config.DefaultGeminiSummaryThinkingLevel,
 			SummaryMaxOutputTokens: config.DefaultGeminiSummaryMaxOutputTokens,
 		},
-		CoverClient: newSSRFSafeClient(10 * time.Second),
-		queue:       make(chan enrichJob, 4096),
-		stopCh:      make(chan struct{}),
+		CoverClient:    newSSRFSafeClient(10 * time.Second),
+		queue:          make(chan enrichJob, 4096),
+		stopCh:         make(chan struct{}),
+		coverDecodeSem: make(chan struct{}, maxConcurrentCoverDecodes),
 	}
 }
 
@@ -415,7 +420,7 @@ func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([
 	hadTransientErr := false
 	for res := range ch {
 		all = append(all, res.cands...)
-		if res.err != nil {
+		if res.err != nil && isRetryableEnrichError(ctx, res.err) {
 			hadTransientErr = true
 		}
 	}
@@ -582,9 +587,10 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			if s.ResolveGeminiTarget != nil {
 				target, sumModel := s.ResolveGeminiTarget(ctx)
 				if genSum, genErr := s.GeminiSummary.FetchSummaryForTarget(ctx, q, target, sumModel); genErr == nil && genSum != "" {
+					// Never persist LLM summaries synthesized from user-supplied fields into
+					// cross-tenant catalog_cache to prevent second-order cache poisoning.
 					summary = genSum
-					cacheEntrySummary = genSum
-				} else if genErr != nil {
+				} else if genErr != nil && isRetryableEnrichError(ctx, genErr) {
 					hadTransientErr = true
 				}
 			} else {
@@ -596,9 +602,10 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 					sumModel, _ = s.Store.GetSetting(ctx, "summary_model")
 				}
 				if genSum, genErr := s.GeminiSummary.FetchSummary(ctx, q, apiKey, sumModel); genErr == nil && genSum != "" {
+					// Never persist LLM summaries synthesized from user-supplied fields into
+					// cross-tenant catalog_cache to prevent second-order cache poisoning.
 					summary = genSum
-					cacheEntrySummary = genSum
-				} else if genErr != nil {
+				} else if genErr != nil && isRetryableEnrichError(ctx, genErr) {
 					hadTransientErr = true
 				}
 			}
@@ -711,6 +718,16 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 		return "", fmt.Errorf("unsupported cover content-type: %s", mimeType)
 	}
 
+	sem := s.coverDecodeSem
+	if sem == nil {
+		sem = defaultCoverDecodeSem
+	}
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	if err := validateCoverSrcBounds(data); err != nil {
 		return "", err
 	}

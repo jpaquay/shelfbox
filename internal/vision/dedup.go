@@ -394,14 +394,70 @@ func mergeDetectedBookFields(primary, secondary DetectedBook) DetectedBook {
 	return out
 }
 
+type normalizedBookMeta struct {
+	isbn   string
+	series string
+	vol    string
+	title  string
+	key    string
+}
+
+func precomputeBookMeta(b DetectedBook) normalizedBookMeta {
+	return normalizedBookMeta{
+		isbn:   SanitizeISBN(b.ISBN),
+		series: NormalizeText(b.SeriesName),
+		vol:    NormalizeVolume(b.VolumeNumber),
+		title:  NormalizeText(b.Title),
+		key:    normalizedBookKey(b),
+	}
+}
+
+func sameBookMetadataNorm(a, b normalizedBookMeta) bool {
+	if a.isbn != "" && b.isbn != "" && a.isbn == b.isbn {
+		return true
+	}
+	if a.vol != "" && b.vol != "" && a.vol != b.vol {
+		return false
+	}
+	if a.series != "" && b.series != "" {
+		if !(a.series == b.series || tokenOverlapRatio(a.series, b.series) >= 0.66) {
+			return false
+		}
+		if a.vol != "" && b.vol != "" {
+			return a.vol == b.vol
+		}
+	}
+	if a.title != "" && b.title != "" {
+		seriesRef := a.series
+		if seriesRef == "" {
+			seriesRef = b.series
+		}
+		sta := stripSeriesFromTitle(a.title, seriesRef)
+		stb := stripSeriesFromTitle(b.title, seriesRef)
+		if a.vol == b.vol {
+			if a.title == b.title || tokenOverlapRatio(a.title, b.title) >= 0.80 {
+				return true
+			}
+			if sta != "" && stb != "" && (sta == stb || tokenOverlapRatio(sta, stb) >= 0.80) {
+				return true
+			}
+		} else if sta != "" && stb != "" && (sta == stb || tokenOverlapRatio(sta, stb) >= 0.80) {
+			return true
+		}
+	}
+	return false
+}
+
 // DeduplicateAcrossScans removes duplicate entries across multiple scan batches while
 // preserving first-seen slot order, enforcing valid ISBN checksums, keeping the
 // highest-confidence/most-complete entry, and merging complementary fields.
 func DeduplicateAcrossScans(books []DetectedBook) []DetectedBook {
 	keyToIdx := make(map[string]int, len(books)*2)
 	out := make([]DetectedBook, 0, len(books))
+	outMeta := make([]normalizedBookMeta, 0, len(books))
 	for _, b := range books {
 		b.ISBN = SanitizeISBN(b.ISBN)
+		bm := precomputeBookMeta(b)
 		keys := BookMatchKeys(b.SeriesName, b.VolumeNumber, b.Title, b.Authors, b.ISBN)
 		matchIdx := -1
 		for _, k := range keys {
@@ -411,8 +467,8 @@ func DeduplicateAcrossScans(books []DetectedBook) []DetectedBook {
 			}
 		}
 		if matchIdx < 0 {
-			for i := range out {
-				if SameBookMetadata(out[i], b) {
+			for i := range outMeta {
+				if sameBookMetadataNorm(outMeta[i], bm) {
 					matchIdx = i
 					break
 				}
@@ -424,6 +480,7 @@ func DeduplicateAcrossScans(books []DetectedBook) []DetectedBook {
 			} else {
 				out[matchIdx] = mergeDetectedBookFields(out[matchIdx], b)
 			}
+			outMeta[matchIdx] = precomputeBookMeta(out[matchIdx])
 			for _, k := range keys {
 				keyToIdx[k] = matchIdx
 			}
@@ -437,6 +494,7 @@ func DeduplicateAcrossScans(books []DetectedBook) []DetectedBook {
 			keyToIdx[k] = idx
 		}
 		out = append(out, b)
+		outMeta = append(outMeta, bm)
 	}
 	return out
 }
@@ -447,8 +505,10 @@ func DeduplicateAcrossScans(books []DetectedBook) []DetectedBook {
 func DeduplicateRoutedDetections(items []RoutedDetection) []RoutedDetection {
 	keyToIdx := make(map[string]int, len(items)*2)
 	out := make([]RoutedDetection, 0, len(items))
+	outMeta := make([]normalizedBookMeta, 0, len(items))
 	for _, item := range items {
 		item.Book.ISBN = SanitizeISBN(item.Book.ISBN)
+		im := precomputeBookMeta(item.Book)
 		keys := BookMatchKeys(item.Book.SeriesName, item.Book.VolumeNumber, item.Book.Title, item.Book.Authors, item.Book.ISBN)
 		matchIdx := -1
 		for _, k := range keys {
@@ -458,9 +518,9 @@ func DeduplicateRoutedDetections(items []RoutedDetection) []RoutedDetection {
 			}
 		}
 		if matchIdx < 0 {
-			for i := range out {
-				if SameBookMetadata(out[i].Book, item.Book) ||
-					(boxIoU(out[i].Book.Box2D, item.Book.Box2D) > 0.75 && normalizedBookKey(out[i].Book) == normalizedBookKey(item.Book)) {
+			for i := range outMeta {
+				if sameBookMetadataNorm(outMeta[i], im) ||
+					(boxIoU(out[i].Book.Box2D, item.Book.Box2D) > 0.75 && outMeta[i].key == im.key) {
 					matchIdx = i
 					break
 				}
@@ -478,6 +538,7 @@ func DeduplicateRoutedDetections(items []RoutedDetection) []RoutedDetection {
 			}
 			merged.Warnings = mergeStringSets(merged.Warnings, prev.Warnings, item.Warnings)
 			out[matchIdx] = merged
+			outMeta[matchIdx] = precomputeBookMeta(merged.Book)
 			for _, k := range keys {
 				keyToIdx[k] = matchIdx
 			}
@@ -491,6 +552,7 @@ func DeduplicateRoutedDetections(items []RoutedDetection) []RoutedDetection {
 			keyToIdx[k] = idx
 		}
 		out = append(out, item)
+		outMeta = append(outMeta, im)
 	}
 	return out
 }
@@ -524,33 +586,72 @@ func SortRoutedDetectionsByShelf(items []RoutedDetection) {
 	if len(items) <= 1 {
 		return
 	}
-	books := make([]DetectedBook, len(items))
-	for i := range items {
-		books[i] = items[i].Book
+	order := make([]int, len(items))
+	for i := range order {
+		order[i] = i
 	}
-	SortBooksByShelf(books)
+	sort.SliceStable(order, func(a, b int) bool {
+		ba := items[order[a]].Book.Box2D
+		bb := items[order[b]].Book.Box2D
+		midA := (ba[0] + ba[2]) / 2
+		midB := (bb[0] + bb[2]) / 2
+		if midA != midB {
+			return midA < midB
+		}
+		return ba[1] < bb[1]
+	})
 
-	type indexedDetection struct {
-		item RoutedDetection
-		rank int
+	type shelfRow struct {
+		sumYMin int
+		sumYMax int
+		indices []int
 	}
-	indexed := make([]indexedDetection, len(items))
-	used := make([]bool, len(items))
-	for i := range items {
-		r := len(items)
-		for pos, b := range books {
-			if !used[pos] && items[i].Book == b {
-				used[pos] = true
-				r = pos
+	var rows []shelfRow
+	for _, idx := range order {
+		box := items[idx].Book.Box2D
+		placed := false
+		for r := range rows {
+			n := len(rows[r].indices)
+			avgYMin := rows[r].sumYMin / n
+			avgYMax := rows[r].sumYMax / n
+			if verticalOverlapRatio(avgYMin, avgYMax, box[0], box[2]) > 0.35 {
+				rows[r].indices = append(rows[r].indices, idx)
+				rows[r].sumYMin += box[0]
+				rows[r].sumYMax += box[2]
+				placed = true
 				break
 			}
 		}
-		indexed[i] = indexedDetection{item: items[i], rank: r}
+		if !placed {
+			rows = append(rows, shelfRow{
+				sumYMin: box[0],
+				sumYMax: box[2],
+				indices: []int{idx},
+			})
+		}
 	}
-	sort.SliceStable(indexed, func(i, j int) bool {
-		return indexed[i].rank < indexed[j].rank
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		ni := len(rows[i].indices)
+		nj := len(rows[j].indices)
+		avgI := (rows[i].sumYMin + rows[i].sumYMax) / (2 * ni)
+		avgJ := (rows[j].sumYMin + rows[j].sumYMax) / (2 * nj)
+		return avgI < avgJ
 	})
-	for i := range indexed {
-		items[i] = indexed[i].item
+
+	sorted := make([]RoutedDetection, 0, len(items))
+	for _, r := range rows {
+		sort.SliceStable(r.indices, func(i, j int) bool {
+			bi := items[r.indices[i]].Book.Box2D
+			bj := items[r.indices[j]].Book.Box2D
+			if bi[1] != bj[1] {
+				return bi[1] < bj[1]
+			}
+			return bi[0] < bj[0]
+		})
+		for _, idx := range r.indices {
+			sorted = append(sorted, items[idx])
+		}
 	}
+	copy(items, sorted)
 }

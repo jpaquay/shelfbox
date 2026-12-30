@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+func init() {
+	allowTestClientIP = true
+}
+
 func TestUserRateLimiterBasicsAndDefaults(t *testing.T) {
 	t.Run("nil receiver fails open", func(t *testing.T) {
 		var lim *userRateLimiter

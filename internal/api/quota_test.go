@@ -504,21 +504,21 @@ func TestCheckAndReserveAICallKindsCommitReleaseAndDailyCap(t *testing.T) {
 			kind:       "scan",
 			settingKey: settingStarterScansUsed,
 			dailyKey:   "global:scan",
-			setLimits:  func(c *config.Config, n int) { c.StarterScanLimit = n; c.ServerDailyScanCap = 2 },
+			setLimits:  func(c *config.Config, n int) { c.StarterScanLimit = n; c.ServerDailyScanCap = 3 },
 			getDaily:   func(s *Server) *userRateLimiter { return s.DailyScanLimiter },
 		},
 		{
 			kind:       "voice",
 			settingKey: settingStarterVoiceUsed,
 			dailyKey:   "global:voice",
-			setLimits:  func(c *config.Config, n int) { c.StarterVoiceLimit = n; c.ServerDailyVoiceCap = 2 },
+			setLimits:  func(c *config.Config, n int) { c.StarterVoiceLimit = n; c.ServerDailyVoiceCap = 3 },
 			getDaily:   func(s *Server) *userRateLimiter { return s.DailyVoiceLimiter },
 		},
 		{
 			kind:       "quick_scan",
 			settingKey: settingStarterQuickScansUsed,
 			dailyKey:   "global:quick_scan",
-			setLimits:  func(c *config.Config, n int) { c.StarterQuickScanLimit = n; c.ServerDailyQuickScanCap = 2 },
+			setLimits:  func(c *config.Config, n int) { c.StarterQuickScanLimit = n; c.ServerDailyQuickScanCap = 3 },
 			getDaily:   func(s *Server) *userRateLimiter { return s.DailyQuickScanLimiter },
 		},
 	}
@@ -548,14 +548,15 @@ func TestCheckAndReserveAICallKindsCommitReleaseAndDailyCap(t *testing.T) {
 				t.Fatalf("expected 402 STARTER_QUOTA_EXCEEDED from in-flight, got %+v", b3)
 			}
 
-			// Releasing slot 1 frees capacity without persisting or consuming daily cap.
+			// Releasing slot 1 frees per-user starter capacity without persisting user usage
+			// or advancing the in-memory daily limiter (durable pre-reserve stays conservative).
 			release1()
 			release1() // idempotent
 			if got := srv.getIntSetting(ctx, tc.settingKey); got != 0 {
 				t.Fatalf("release should not persist usage, got %d", got)
 			}
-			if rem := tc.getDaily(srv).Remaining(tc.dailyKey); rem != 2 {
-				t.Fatalf("release should not consume daily cap, remaining=%d", rem)
+			if rem := tc.getDaily(srv).Remaining(tc.dailyKey); rem != 3 {
+				t.Fatalf("release should not advance in-memory daily limiter, remaining=%d", rem)
 			}
 
 			// Commit slot 2; double-commit and release after commit are idempotent.
@@ -566,11 +567,11 @@ func TestCheckAndReserveAICallKindsCommitReleaseAndDailyCap(t *testing.T) {
 			if got := srv.getIntSetting(ctx, tc.settingKey); got != 1 {
 				t.Fatalf("expected persisted usage=1 after double commit, got %d", got)
 			}
-			if rem := tc.getDaily(srv).Remaining(tc.dailyKey); rem != 1 {
-				t.Fatalf("expected daily remaining=1 after double commit, got %d", rem)
+			if rem := tc.getDaily(srv).Remaining(tc.dailyKey); rem != 2 {
+				t.Fatalf("expected daily remaining=2 after double commit, got %d", rem)
 			}
 
-			// Reserve and commit one more slot to reach starter limit=2 and daily cap=2.
+			// Reserve and commit one more slot to reach starter limit=2 and durable daily cap=3.
 			_, _, c3, _, b3 := srv.checkAndReserveAICall(ctx, nil, tc.kind)
 			if b3 != nil {
 				t.Fatalf("expected slot 2 reserve to succeed, got %+v", b3)
@@ -579,8 +580,8 @@ func TestCheckAndReserveAICallKindsCommitReleaseAndDailyCap(t *testing.T) {
 			if got := srv.getIntSetting(ctx, tc.settingKey); got != 2 {
 				t.Fatalf("expected persisted usage=2, got %d", got)
 			}
-			if rem := tc.getDaily(srv).Remaining(tc.dailyKey); rem != 0 {
-				t.Fatalf("expected daily remaining=0, got %d", rem)
+			if rem := tc.getDaily(srv).Remaining(tc.dailyKey); rem != 1 {
+				t.Fatalf("expected daily remaining=1, got %d", rem)
 			}
 
 			// Exhausted starter quota returns 402.
@@ -661,9 +662,22 @@ func TestCheckAndReserveAICallAtomicStoreAndPersistErrors(t *testing.T) {
 			t.Fatalf("expected ReserveGlobalDailyCap to be skipped when limit<0, got %d calls", dailyCallCount)
 		}
 
-		// With incErr and positive daily limiter, both paths execute and in-flight slots are cleaned up.
+		// Pre-dispatch dailyErr fails closed with 503 QUOTA_UNAVAILABLE and leaves no leaked in-flight slots.
 		atomicStore.incErr = errors.New("inc rpc failed")
 		srv.DailyScanLimiter = newUserRateLimiter(2, time.Hour)
+		_, _, _, _, block = srv.checkAndReserveAICall(ctx, nil, "scan")
+		if block == nil || block.HTTPStatus != http.StatusServiceUnavailable || block.Code != "QUOTA_UNAVAILABLE" {
+			t.Fatalf("expected 503 QUOTA_UNAVAILABLE on pre-dispatch daily cap error, got %+v", block)
+		}
+		srv.quotaMu.Lock()
+		if len(srv.inFlightStarter) != 0 || len(srv.inFlightDaily) != 0 {
+			srv.quotaMu.Unlock()
+			t.Fatalf("in-flight leak after daily cap error: starter=%d daily=%d", len(srv.inFlightStarter), len(srv.inFlightDaily))
+		}
+		srv.quotaMu.Unlock()
+
+		// Clear dailyErr: incErr still cleans up in-flight slots on commit.
+		atomicStore.dailyErr = nil
 		_, _, commit2, _, block := srv.checkAndReserveAICall(ctx, nil, "scan")
 		if block != nil {
 			t.Fatalf("unexpected block: %+v", block)
@@ -993,4 +1007,100 @@ func TestUserQuotaLockDeterminismAndBounds(t *testing.T) {
 	if !inBounds {
 		t.Fatal("expected userQuotaLock pointer to belong to srv.userQuotaStripes")
 	}
+}
+
+func TestQuotaFailClosedAndDurableDailyPreReserve(t *testing.T) {
+	t.Run("corrupt and negative starter counters fail closed", func(t *testing.T) {
+		for _, bad := range []string{"abc", "-3", "NaN"} {
+			base := openTestAPIStore(t)
+			srv := NewServer(config.Config{
+				AuthMode:             "firebase",
+				AllowServerGeminiKey: true,
+				GeminiAPIKey:         "srv-key",
+				StarterScanLimit:     5,
+				ServerDailyScanCap:   10,
+			}, base, nil, nil, nil)
+			ctx := verifiedUserCtx("u-corrupt", "c@example.com")
+			if err := base.SetSetting(ctx, settingStarterScansUsed, bad); err != nil {
+				t.Fatalf("SetSetting(%q): %v", bad, err)
+			}
+			_, _, _, _, block := srv.checkAndReserveAICall(ctx, nil, "scan")
+			if block == nil || block.HTTPStatus != http.StatusPaymentRequired || block.Code != "STARTER_QUOTA_EXCEEDED" {
+				t.Fatalf("bad=%q expected 402 STARTER_QUOTA_EXCEEDED, got %+v", bad, block)
+			}
+		}
+	})
+
+	t.Run("store read error fails closed with 503 QUOTA_UNAVAILABLE", func(t *testing.T) {
+		base := openTestAPIStore(t)
+		errStore := &errSettingStore{Store: base, getErr: errors.New("firestore unavailable")}
+		srv := NewServer(config.Config{
+			AuthMode:             "firebase",
+			AllowServerGeminiKey: true,
+			GeminiAPIKey:         "srv-key",
+			StarterScanLimit:     5,
+			ServerDailyScanCap:   10,
+		}, errStore, nil, nil, nil)
+		ctx := verifiedUserCtx("u-readerr", "r@example.com")
+		_, _, _, _, block := srv.checkAndReserveAICall(ctx, nil, "scan")
+		if block == nil || block.HTTPStatus != http.StatusServiceUnavailable || block.Code != "QUOTA_UNAVAILABLE" {
+			t.Fatalf("expected 503 QUOTA_UNAVAILABLE on GetSetting error, got %+v", block)
+		}
+	})
+
+	t.Run("pre-dispatch ReserveGlobalDailyCap blocks across fresh instance limiter", func(t *testing.T) {
+		base := openTestAPIStore(t)
+		today := time.Now().UTC().Format("2006-01-02")
+		atomicBase, ok := base.(db.AtomicQuotaStore)
+		if !ok {
+			t.Fatal("expected SQLite test store to implement db.AtomicQuotaStore")
+		}
+		if allowed, err := atomicBase.ReserveGlobalDailyCap(context.Background(), "global:scan", today, 1); err != nil || !allowed {
+			t.Fatalf("seed daily cap failed: allowed=%v err=%v", allowed, err)
+		}
+		// New Server simulates a fresh Cloud Run instance whose in-memory DailyScanLimiter is empty.
+		srv := NewServer(config.Config{
+			AuthMode:             "firebase",
+			AllowServerGeminiKey: true,
+			GeminiAPIKey:         "srv-key",
+			StarterScanLimit:     5,
+			ServerDailyScanCap:   1,
+		}, base, nil, nil, nil)
+		ctx := verifiedUserCtx("u-fresh", "f@example.com")
+		_, _, _, _, block := srv.checkAndReserveAICall(ctx, nil, "scan")
+		if block == nil || block.HTTPStatus != http.StatusServiceUnavailable || block.Code != "SERVER_DAILY_CAP_REACHED" {
+			t.Fatalf("expected 503 SERVER_DAILY_CAP_REACHED across fresh instance, got %+v", block)
+		}
+		srv.quotaMu.Lock()
+		if len(srv.inFlightStarter) != 0 || len(srv.inFlightDaily) != 0 {
+			srv.quotaMu.Unlock()
+			t.Fatalf("in-flight leak: starter=%d daily=%d", len(srv.inFlightStarter), len(srv.inFlightDaily))
+		}
+		srv.quotaMu.Unlock()
+	})
+
+	t.Run("non-atomic commit does not overwrite corrupt counter", func(t *testing.T) {
+		base := openTestAPIStore(t)
+		nonAtomic := struct{ db.Store }{Store: base}
+		srv := NewServer(config.Config{
+			AuthMode:             "firebase",
+			AllowServerGeminiKey: true,
+			GeminiAPIKey:         "srv-key",
+			StarterScanLimit:     5,
+			ServerDailyScanCap:   10,
+		}, nonAtomic, nil, nil, nil)
+		ctx := verifiedUserCtx("u-na", "na@example.com")
+		_, _, commit, _, block := srv.checkAndReserveAICall(ctx, nil, "scan")
+		if block != nil {
+			t.Fatalf("unexpected block: %+v", block)
+		}
+		if err := base.SetSetting(ctx, settingStarterScansUsed, "corrupt"); err != nil {
+			t.Fatalf("corrupt setting: %v", err)
+		}
+		commit()
+		got, _ := base.GetSetting(ctx, settingStarterScansUsed)
+		if got != "corrupt" {
+			t.Fatalf("non-atomic commit overwrote corrupt counter with %q", got)
+		}
+	})
 }

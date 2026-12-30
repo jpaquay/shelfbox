@@ -225,10 +225,11 @@ func TestBulkImportConcurrentIdempotency(t *testing.T) {
 
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
 			req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(payload))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", idx+20))
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusOK {
@@ -244,10 +245,75 @@ func TestBulkImportConcurrentIdempotency(t *testing.T) {
 			totalCreated += res.Summary.Created
 			totalSkipped += res.Summary.DuplicateSkipped
 			mu.Unlock()
-		}()
+		}(i)
 	}
 	wg.Wait()
 	if totalCreated != 1 || totalSkipped != 5 {
 		t.Fatalf("expected 1 created and 5 skipped under concurrent retry, got created=%d skipped=%d", totalCreated, totalSkipped)
+	}
+}
+
+func TestBulkImportScalarUTF8AndCSVCaps(t *testing.T) {
+	srv := newBulkImportTestServer(t)
+	h := srv.Handler()
+
+	// JSON items[] must reject out-of-range published_year, page_count, rating, and NUL/invalid UTF-8.
+	badJSON := `{"items":[
+		{"title":"NegYear","published_year":-10},
+		{"title":"BigPages","page_count":200000},
+		{"title":"BadRating","rating":9},
+		{"title":"NulTitle\u0000x"}
+	]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(badJSON))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with per-row invalids, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var res db.BulkImportResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if res.Summary.Invalid != 4 || res.Summary.Created != 0 {
+		t.Fatalf("expected 4 invalid rows, got %+v", res)
+	}
+
+	// Raw invalid UTF-8 byte in CSV must be rejected per-row.
+	reqUTF8 := httptest.NewRequest(http.MethodPost, "/api/items/import", bytes.NewReader([]byte("title\nBad\xffUTF8\nGood Book\n")))
+	reqUTF8.Header.Set("Content-Type", "text/csv")
+	recUTF8 := httptest.NewRecorder()
+	h.ServeHTTP(recUTF8, reqUTF8)
+	if recUTF8.Code != http.StatusOK {
+		t.Fatalf("expected 200 for invalid UTF-8 row, got %d", recUTF8.Code)
+	}
+	var utf8Res db.BulkImportResult
+	_ = json.Unmarshal(recUTF8.Body.Bytes(), &utf8Res)
+	if utf8Res.Summary.Invalid != 1 || utf8Res.Summary.Created != 1 {
+		t.Fatalf("expected 1 invalid / 1 created for invalid UTF-8 CSV, got %+v", utf8Res)
+	}
+
+	// > maxCSVColumns header row rejected safely.
+	wideHeader := strings.Repeat("title,", maxCSVColumns+5) + "notes\n"
+	reqWide := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(wideHeader))
+	reqWide.Header.Set("Content-Type", "text/csv")
+	recWide := httptest.NewRecorder()
+	h.ServeHTTP(recWide, reqWide)
+	if recWide.Code != http.StatusOK {
+		t.Fatalf("expected 200 with invalid wide header, got %d body=%s", recWide.Code, recWide.Body.String())
+	}
+	var wideRes db.BulkImportResult
+	_ = json.Unmarshal(recWide.Body.Bytes(), &wideRes)
+	if wideRes.Summary.Invalid != 1 || wideRes.Summary.Created != 0 {
+		t.Fatalf("expected 1 invalid row for wide header, got %+v", wideRes)
+	}
+
+	// Oversized default_reading_status rejected upfront with 400.
+	reqDef := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(`{"default_reading_status":"`+strings.Repeat("x", maxItemShortFieldLen+1)+`","items":[{"title":"A"}]}`))
+	reqDef.Header.Set("Content-Type", "application/json")
+	recDef := httptest.NewRecorder()
+	h.ServeHTTP(recDef, reqDef)
+	if recDef.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized default_reading_status, got %d body=%s", recDef.Code, recDef.Body.String())
 	}
 }

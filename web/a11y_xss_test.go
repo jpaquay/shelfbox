@@ -226,6 +226,9 @@ func TestWebSafeEscapingInvariants(t *testing.T) {
 		"bindDialogA11y",
 		"openerEl.focus()",
 		"MAX_BULK_IMPORT_ROWS = 200",
+		"MAX_IMPORT_BYTES = 512 * 1024",
+		"queueGeneration",
+		"ownerUid",
 	} {
 		if !strings.Contains(importJS, want) {
 			t.Errorf("import_queue.js missing required a11y/safety guard %q", want)

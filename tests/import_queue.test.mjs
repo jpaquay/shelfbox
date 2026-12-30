@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   MAX_BULK_IMPORT_ROWS,
+  MAX_IMPORT_BYTES,
+  MAX_QUEUED_BATCHES,
   normalizeIsbn,
   validateIsbn10,
   validateIsbn13,
@@ -133,4 +135,97 @@ test('offline queue deduplicates, persists, and flushes safely without losing en
 
   await q.clear();
   assert.equal((await q.list()).length, 0);
+});
+
+test('offline queue enforces ownerUid isolation, 401/clear race guard, 403 stop, size/batch caps, and storage errors', async () => {
+  const storage = makeMemoryStorage();
+  const q = createOfflineQueue({ indexedDB: null, storage });
+
+  // Owner isolation: User B flush purges User A entry without POSTing it
+  await q.enqueue({ csv: '9780306406157' }, 1, 'user-a');
+  await q.enqueue({ csv: '9780201633610' }, 1, 'user-b');
+  assert.equal((await q.list('user-a')).length, 1);
+  assert.equal((await q.list('user-b')).length, 1);
+
+  const posted = [];
+  const resB = await q.flush({
+    expectedOwnerUid: 'user-b',
+    isOnline: () => true,
+    apiFn: async (_path, opts) => {
+      posted.push(JSON.parse(opts.body).csv);
+      return { summary: { created: 1, duplicate_skipped: 0, invalid: 0 }, results: [] };
+    },
+  });
+  assert.deepEqual(posted, ['9780201633610']);
+  assert.equal(resB.flushed, 1);
+  assert.equal((await q.list()).length, 0);
+
+  // 401 sign-out race guard: clear() during 401 must NOT resurrect entry
+  await q.enqueue({ csv: '9780134190440' }, 1, 'user-a');
+  await q.flush({
+    expectedOwnerUid: 'user-a',
+    isOnline: () => true,
+    apiFn: async () => {
+      await q.clear();
+      const err = new Error('unauthorized');
+      err.status = 401;
+      throw err;
+    },
+  });
+  assert.equal((await q.list()).length, 0);
+
+  // 403 stops flush loop without hammering subsequent batches
+  await q.enqueue({ csv: '9780306406157' }, 1, 'user-a');
+  await q.enqueue({ csv: '9780201633610' }, 1, 'user-a');
+  let calls403 = 0;
+  await q.flush({
+    expectedOwnerUid: 'user-a',
+    isOnline: () => true,
+    apiFn: async () => {
+      calls403 += 1;
+      const err = new Error('forbidden');
+      err.status = 403;
+      throw err;
+    },
+  });
+  assert.equal(calls403, 1);
+  assert.equal((await q.list('user-a')).length, 2);
+
+  // Paste byte limit enforced
+  await assert.rejects(
+    () => q.enqueue({ csv: 'A'.repeat(MAX_IMPORT_BYTES + 10) }, 1, 'user-a'),
+    (err) => err.code === 'IMPORT_TOO_LARGE',
+  );
+
+  // Queue batch cap enforced
+  await q.clear();
+  for (let i = 0; i < MAX_QUEUED_BATCHES; i += 1) {
+    await q.enqueue({ csv: `Book ${i}` }, 1, 'user-a');
+  }
+  await assert.rejects(
+    () => q.enqueue({ csv: 'Book overflow' }, 1, 'user-a'),
+    (err) => err.code === 'QUEUE_FULL',
+  );
+
+  // Storage quota error propagates instead of silently dropping data
+  const fullStorage = {
+    getItem: () => null,
+    setItem: (k) => {
+      if (k === 'shelfbox-import-queue-v1') throw new Error('QuotaExceededError');
+    },
+    removeItem: () => {},
+  };
+  const qFull = createOfflineQueue({ indexedDB: null, storage: fullStorage });
+  await assert.rejects(
+    () => qFull.enqueue({ csv: '9780306406157' }, 1, 'user-a'),
+    (err) => err.code === 'QUEUE_STORAGE_FULL',
+  );
+
+  // Malformed localStorage entries are filtered safely
+  const badStorage = makeMemoryStorage();
+  badStorage.setItem('shelfbox-import-queue-v1', JSON.stringify([null, 42, { id: 'bad' }, { id: 'ok', ownerUid: 'u1', payload: { csv: '9780306406157' }, createdAt: 'not-a-date' }]));
+  const qBad = createOfflineQueue({ indexedDB: null, storage: badStorage });
+  const parsed = await qBad.list();
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].id, 'ok');
 });

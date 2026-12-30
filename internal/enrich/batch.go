@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -12,6 +13,8 @@ const (
 	maxEnrichMaxAttempts     = 10
 	defaultEnrichBaseDelay   = 100 * time.Millisecond
 	defaultEnrichMaxDelay    = 5 * time.Second
+	maxBatchEnrichQueries    = 200
+	maxBatchEnrichWorkers    = 4
 )
 
 // BatchEnrichOptions configures bounded retries and injected sleep hooks for batch enrichment.
@@ -19,6 +22,8 @@ type BatchEnrichOptions struct {
 	MaxAttempts int
 	BaseDelay   time.Duration
 	MaxDelay    time.Duration
+	// MaxWorkers bounds optional concurrent query execution (<= 1 runs sequentially, capped at 4).
+	MaxWorkers  int
 	Sleep       func(ctx context.Context, d time.Duration) error
 	IsRetryable func(ctx context.Context, err error) bool
 	OnRetry     func(index int, attempt int, err error, delay time.Duration)
@@ -62,6 +67,9 @@ func (o BatchEnrichOptions) normalized() BatchEnrichOptions {
 	}
 	if o.MaxDelay < o.BaseDelay {
 		o.MaxDelay = o.BaseDelay
+	}
+	if o.MaxWorkers > maxBatchEnrichWorkers {
+		o.MaxWorkers = maxBatchEnrichWorkers
 	}
 	if o.IsRetryable == nil {
 		o.IsRetryable = isRetryableEnrichError
@@ -139,14 +147,28 @@ func RunBatchSearch(
 		Results:    make([]BatchEnrichResult, len(queries)),
 	}
 
-	for i, q := range queries {
+	limit := len(queries)
+	if limit > maxBatchEnrichQueries {
+		for i := maxBatchEnrichQueries; i < len(queries); i++ {
+			err := errors.New("batch search exceeds maximum query limit")
+			summary.Results[i] = BatchEnrichResult{
+				Index: i,
+				Query: queries[i],
+				Err:   err,
+				Error: err.Error(),
+			}
+			summary.FailedItems++
+		}
+		limit = maxBatchEnrichQueries
+	}
+
+	processOne := func(i int) BatchEnrichResult {
+		q := queries[i]
 		res := BatchEnrichResult{Index: i, Query: q}
 		if fn == nil {
 			res.Err = errors.New("batch search function is nil")
 			res.Error = res.Err.Error()
-			summary.Results[i] = res
-			summary.FailedItems++
-			continue
+			return res
 		}
 
 		var (
@@ -177,18 +199,46 @@ func RunBatchSearch(
 			}
 		}
 
-		summary.TotalRetries += res.Retries
 		if err != nil {
 			res.Err = err
 			res.Error = err.Error()
-			summary.Results[i] = res
-			summary.FailedItems++
-			continue
+			return res
 		}
-
 		res.Candidates = rankAndDedup(q, cands)
-		summary.Results[i] = res
-		summary.SucceededItems++
+		return res
+	}
+
+	workers := cfg.MaxWorkers
+	if workers <= 1 || limit <= 1 {
+		for i := 0; i < limit; i++ {
+			summary.Results[i] = processOne(i)
+		}
+	} else {
+		if workers > limit {
+			workers = limit
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < limit; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				summary.Results[idx] = processOne(idx)
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	for i := 0; i < limit; i++ {
+		res := summary.Results[i]
+		summary.TotalRetries += res.Retries
+		if res.Err != nil {
+			summary.FailedItems++
+		} else {
+			summary.SucceededItems++
+		}
 	}
 
 	summary.PartialFailure = summary.FailedItems > 0 && summary.SucceededItems > 0

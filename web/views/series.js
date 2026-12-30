@@ -113,7 +113,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   const wireGridEvents = (scopeEl) => {
     scopeEl.querySelectorAll('[data-open-series]').forEach((el) => {
       el.addEventListener('click', () => {
-        window.location.hash = '#/series/' + el.dataset.openSeries;
+        window.location.hash = '#/series/' + encodeURIComponent(el.dataset.openSeries);
       });
     });
 

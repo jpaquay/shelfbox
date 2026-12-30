@@ -88,20 +88,25 @@ func TestSQLiteBulkImportConcurrentCrossFormatAndReads(t *testing.T) {
 			created.Load(), skipped.Load(), invalid.Load())
 	}
 
-	// Verify FK error rolls back the entire SQLite batch atomically.
-	_, err = st.BulkImportItems(ctx, []ImportItemRow{
-		{Line: 1, Input: ItemInput{Title: "Should Roll Back", ISBN13: "978-2-87764-246-0"}},
-		{Line: 2, Input: ItemInput{Title: "Bad FK", LocationID: "nonexistent-loc-id"}},
+	// Verify unknown location_id/label_id rows are marked invalid instead of aborting the batch.
+	fkRes, err := st.BulkImportItems(ctx, []ImportItemRow{
+		{Line: 1, Input: ItemInput{Title: "Valid With ISBN", ISBN13: "978-2-87764-246-0"}},
+		{Line: 2, Input: ItemInput{Title: "Bad Loc FK", LocationID: "nonexistent-loc-id"}},
+		{Line: 3, Input: ItemInput{Title: "Bad Label FK", LabelIDs: []string{"nonexistent-lbl-id"}}},
+		{Line: 4, Input: ItemInput{Title: "Bad Cover URL", CoverSourceURL: "javascript:alert(1)"}},
 	})
-	if err == nil {
-		t.Fatal("expected foreign key error for nonexistent location_id")
+	if err != nil {
+		t.Fatalf("expected per-row invalid classification rather than batch abort, got %v", err)
+	}
+	if fkRes.Summary.Created != 1 || fkRes.Summary.Invalid != 3 {
+		t.Fatalf("expected 1 created / 3 invalid, got %+v", fkRes)
 	}
 	items, _, err := st.ListItems(ctx, ItemFilter{Limit: 50})
 	if err != nil {
-		t.Fatalf("ListItems after rollback: %v", err)
+		t.Fatalf("ListItems after FK validation batch: %v", err)
 	}
-	if len(items) != 4 {
-		t.Fatalf("expected rollback to leave 4 items, got %d", len(items))
+	if len(items) != 5 {
+		t.Fatalf("expected 5 items after creating valid row, got %d", len(items))
 	}
 
 	// Pre-canceled context fails cleanly without mutating DB.

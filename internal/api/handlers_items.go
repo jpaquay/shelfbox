@@ -47,12 +47,12 @@ const (
 )
 
 func isValidResourceID(id string) bool {
-	if id == "" || len(id) > maxResourceIDLen || id == "." || id == ".." {
+	if id == "" || len(id) > maxResourceIDLen || id == "." || id == ".." || strings.Contains(id, "..") {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' {
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '%' {
 			return false
 		}
 	}
@@ -81,7 +81,7 @@ func validateCoverSourceURL(raw string) error {
 		return fmt.Errorf("cover_source_url exceeds max length")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
 		return fmt.Errorf("invalid cover_source_url")
 	}
 	return nil
@@ -348,7 +348,9 @@ func (s *Server) handleCreateItem(w http.ResponseWriter, r *http.Request) {
 
 	if item.ReadingStatus != "wishlist" && (item.CoverPath == "" || item.Summary == "") && s.Enrich != nil {
 		if item.CoverSourceURL != "" {
-			if cp, err := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, item.CoverSourceURL); err == nil {
+			if s.CoverFetchLimiter != nil && !s.CoverFetchLimiter.Allow("coverfetch:"+rateLimitKeyForRequest(r)) {
+				s.Enrich.Enqueue(r.Context(), item.ID)
+			} else if cp, err := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, item.CoverSourceURL); err == nil {
 				_ = s.Store.SetItemCover(r.Context(), item.ID, cp, item.CoverSourceURL)
 				if refreshed, err := s.Store.GetItem(r.Context(), item.ID); err == nil {
 					item = refreshed
@@ -674,6 +676,10 @@ func (s *Server) handleEnrichItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "enrichment disabled")
 		return
 	}
+	if s.CoverFetchLimiter != nil && !s.CoverFetchLimiter.Allow("coverfetch:"+rateLimitKeyForRequest(r)) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many enrichment requests. Please wait before trying again.")
+		return
+	}
 	var body struct {
 		CoverSourceURL string `json:"cover_source_url"`
 	}
@@ -854,7 +860,9 @@ func (s *Server) handleWishlistMissing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Enrich != nil {
-		s.Enrich.Enqueue(r.Context(), item.ID)
+		if s.CoverFetchLimiter == nil || s.CoverFetchLimiter.Allow("coverfetch:"+rateLimitKeyForRequest(r)) {
+			s.Enrich.Enqueue(r.Context(), item.ID)
+		}
 	}
 	writeJSON(w, http.StatusCreated, item)
 }

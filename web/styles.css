@@ -20,9 +20,9 @@
   --primary-soft: rgba(29, 78, 216, 0.1);
   --success: #166534;
   --success-soft: rgba(22, 101, 52, 0.1);
-  --danger: #dc2626;
-  --danger-solid: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.1);
+  --danger: #b91c1c;
+  --danger-solid: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.1);
   --warn: #92400e;
   --warn-soft: rgba(146, 64, 14, 0.12);
   --star-color: #b45309;
@@ -296,6 +296,7 @@ body.is-auth-gate .app-main {
   min-width: 0;
   max-width: 1400px;
   width: 100%;
+  min-height: calc(100svh - var(--topbar-h));
   margin: 0 auto;
   padding: 1.25rem 1.25rem 2.25rem;
 }
@@ -490,6 +491,12 @@ textarea:focus {
 textarea {
   resize: vertical;
   min-height: 78px;
+}
+
+input,
+select,
+textarea {
+  font-weight: 400;
 }
 
 label.field {
@@ -1707,9 +1714,12 @@ table.data-table tr:hover td {
     min-height: 44px;
   }
 
+  .brand,
   .sidebar-manage-link,
   .capture-guide-details summary {
     min-height: 44px;
+    display: inline-flex;
+    align-items: center;
   }
 
   /* Compact horizontally scrollable stat chips on tablet/mobile */
@@ -1720,6 +1730,8 @@ table.data-table tr:hover td {
     padding-bottom: 0.2rem;
     scrollbar-width: none;
     margin-bottom: 0.85rem;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
   }
 
   .stats-strip::-webkit-scrollbar {
@@ -1986,6 +1998,10 @@ table.data-table tr:hover td {
 
   .series-title-btn {
     justify-content: flex-start;
+  }
+
+  .vol-pill.missing {
+    min-width: 44px;
   }
 
   .star-btn {
@@ -2530,7 +2546,7 @@ table.data-table tr:hover td {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  min-width: 38px;
+  min-width: 148px;
 }
 
 .topbar-signin-btn .signin-label-compact {
@@ -2567,10 +2583,16 @@ table.data-table tr:hover td {
   .topbar-signin-btn .signin-label-compact {
     display: inline;
   }
+
+  .topbar-user-slot {
+    min-width: 82px;
+  }
 }
 
 .topbar-user-slot[hidden] {
-  display: none;
+  display: inline-flex !important;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .user-avatar-btn {
@@ -2976,7 +2998,7 @@ img.user-avatar {
   z-index: 100;
   padding: 0.5rem 0.9rem;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #fff;
   font-weight: 700;
   font-size: 0.85rem;
@@ -3492,6 +3514,11 @@ dialog.import-modal {
   margin: 0;
 }
 
+#import-file-input {
+  min-height: 44px;
+  padding: 0.45rem 0;
+}
+
 .import-defaults-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3558,6 +3585,8 @@ dialog.import-modal {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface);
+  -webkit-overflow-scrolling: touch;
+  box-shadow: inset -14px 0 12px -12px rgba(15, 23, 42, 0.16);
 }
 
 .import-preview-table {

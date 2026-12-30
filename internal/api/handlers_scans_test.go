@@ -299,15 +299,15 @@ func TestAcquireScanSlotPerUserGlobalAndIdempotentRelease(t *testing.T) {
 	rel1()
 	rel1()
 
-	rel3, status, _, _ := acquireScanSlot(srv, "user-b")
-	if status != 0 || rel3 == nil {
-		t.Fatalf("expected user-b to acquire freed slot, got status=%d", status)
-	}
-
-	// Same user hitting per-user cap (2) -> 429 TOO_MANY_CONCURRENT_SCANS.
+	// Same user hitting per-user cap (1) -> 429 TOO_MANY_CONCURRENT_SCANS.
 	_, status, code, _ = acquireScanSlot(srv, "user-b")
 	if status != http.StatusTooManyRequests || code != "TOO_MANY_CONCURRENT_SCANS" {
 		t.Fatalf("expected 429 TOO_MANY_CONCURRENT_SCANS, got status=%d code=%q", status, code)
+	}
+
+	rel3, status, _, _ := acquireScanSlot(srv, "user-c")
+	if status != 0 || rel3 == nil {
+		t.Fatalf("expected user-c to acquire freed slot, got status=%d", status)
 	}
 
 	rel2()

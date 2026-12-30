@@ -169,7 +169,7 @@ func sanitizeSummaryField(s string, maxRunes int) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.TrimSpace(s) {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == '<' || r == '>' {
 			b.WriteByte(' ')
 			continue
 		}
