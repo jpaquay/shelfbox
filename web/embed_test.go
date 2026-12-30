@@ -265,6 +265,9 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 	if strings.Contains(scan, "selectedCoverUrl") {
 		t.Errorf("views/scan.js should not contain dead selectedCoverUrl variable")
 	}
+	if !strings.Contains(scan, "import { api, applyDynamicVisuals, esc, url,") {
+		t.Errorf("views/scan.js must import url from ../app.js")
+	}
 	if !strings.Contains(scan, `role="button"`) || !strings.Contains(scan, "missed-spine-modal") {
 		t.Errorf("views/scan.js must include SVG role=button and inline missed-spine modal")
 	}
@@ -380,8 +383,8 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 		t.Errorf("i18n.js must guard #btn-locale-toggle against duplicate listener registration")
 	}
 	swJS := readAsset("sw.js")
-	if !strings.Contains(swJS, "'shelfbox-shell-v8'") || !strings.Contains(swJS, "'./voice-worklet.js'") || !strings.Contains(swJS, "'./import_queue.js'") {
-		t.Errorf("sw.js must bump SHELL_CACHE to v8 and precache ./voice-worklet.js and ./import_queue.js")
+	if !strings.Contains(swJS, "'shelfbox-shell-v9'") || !strings.Contains(swJS, "'./voice-worklet.js'") || !strings.Contains(swJS, "'./import_queue.js'") {
+		t.Errorf("sw.js must bump SHELL_CACHE to v9 and precache ./voice-worklet.js and ./import_queue.js")
 	}
 	if strings.Contains(voiceJS, "new Blob([workletCode]") {
 		t.Errorf("voice.js must load ./voice-worklet.js instead of inline Blob URL")

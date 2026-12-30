@@ -67,6 +67,8 @@ jobs:
         run: |
           node --test tests/firestore-rules/firestore.rules.test.mjs
           node --test scripts/audit_live_site.test.mjs
+          node --test tests/import_queue.test.mjs
+          node --test tests/web_modules.test.mjs
 
       - name: Run govulncheck (advisory)
         continue-on-error: true

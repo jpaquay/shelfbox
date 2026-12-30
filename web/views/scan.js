@@ -1,4 +1,4 @@
-import { api, applyDynamicVisuals, esc, safeColor, safeHttpUrl, safeImageUrl, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, esc, url, safeColor, safeHttpUrl, safeImageUrl, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tConfidence, tScanStatus } from '../i18n.js';
@@ -180,7 +180,7 @@ function startElapsedTicker(rootEl, startedAtMs) {
   }, 1000);
 }
 
-async function postScanWithProgress(formData, onProgress, signal) {
+export async function postScanWithProgress(formData, onProgress, signal) {
   if (isDemoMode()) {
     const sess = await api('/api/scans', { method: 'POST', body: formData, signal });
     return { session: sess };
