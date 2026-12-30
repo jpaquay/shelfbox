@@ -305,7 +305,15 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	releaseSlot := func(persist bool) {
 		finalizeOnce.Do(func() {
 			if persist {
+				// Keep uidMu held until inFlightStarter is decremented (lock order: uidMu -> quotaMu)
+				// so a concurrent reservation cannot read the incremented persisted count alongside
+				// the not-yet-decremented in-flight slot and double-count this call (both atomic
+				// and non-atomic stores).
+				uidMu.Lock()
+				defer uidMu.Unlock()
+
 				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
 				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok {
 					if _, allowed, qErr := atomicStore.IncrementQuotaIfUnderLimit(persistCtx, settingKey, limit); qErr != nil {
 						log.Printf("quota increment error (uid=%s key=%s): %v", uid, settingKey, qErr)
@@ -321,7 +329,6 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 						}
 					}
 				} else {
-					uidMu.Lock()
 					cur := s.getIntSetting(persistCtx, settingKey)
 					if cur < math.MaxInt {
 						cur++
@@ -329,9 +336,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 					if err := s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur)); err != nil {
 						log.Printf("quota persist error (uid=%s key=%s): %v", uid, settingKey, err)
 					}
-					uidMu.Unlock()
 				}
-				cancel()
 			}
 			s.quotaMu.Lock()
 			if persist && dailyLimiter != nil {
