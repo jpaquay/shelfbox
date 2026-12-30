@@ -14,6 +14,7 @@ type Store interface {
 	GetStats(ctx context.Context) (Stats, error)
 
 	CreateItem(ctx context.Context, in ItemInput) (*Item, error)
+	BulkImportItems(ctx context.Context, rows []ImportItemRow) (BulkImportResult, error)
 	UpdateItem(ctx context.Context, id string, in ItemInput) (*Item, error)
 	DeleteItem(ctx context.Context, id string) error
 	SetItemEnrichment(ctx context.Context, id, coverPath, coverSourceURL, summary, isbn10, isbn13, publisher string, year, pageCount *int, status, errMsg string) error

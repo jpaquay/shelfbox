@@ -1,4 +1,4 @@
-import { api, esc, url, state, toast, getThemePreference, setTheme, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, esc, url, state, toast, getThemePreference, setTheme, isAbortError, confirmDialog, withSubmitLock, openImportDialog } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { getLocale, setLocale, t } from '../i18n.js';
@@ -179,9 +179,11 @@ export async function renderSettings(container, signal) {
           </p>
           <div class="row-actions">
             ${demo ? `
+              <button type="button" class="btn" disabled title="${esc(t('demo.readOnlyError'))}">${esc(t('import.openBtn'))}</button>
               <button type="button" class="btn" disabled title="${esc(t('demo.readOnlyError'))}">${esc(t('settings.exportJson'))}</button>
               <button type="button" class="btn" disabled title="${esc(t('demo.readOnlyError'))}">${esc(t('settings.exportCsv'))}</button>
             ` : `
+              <button type="button" class="btn btn-secondary import-touch-btn" id="btn-open-import">${esc(t('import.openBtn'))} <span class="badge" data-import-queue-badge hidden>0</span></button>
               <a href="${esc(url('/api/export/json'))}" class="btn" download>${esc(t('settings.exportJson'))}</a>
               <a href="${esc(url('/api/export/csv'))}" class="btn" download>${esc(t('settings.exportCsv'))}</a>
               ${settings.storage_backend === 'firestore' ? '' : `<a href="${esc(url('/api/backup/db'))}" class="btn btn-primary" download>${esc(t('settings.downloadDb'))}</a>`}
@@ -205,6 +207,10 @@ export async function renderSettings(container, signal) {
       reason: quota.user_key_status === 'invalid' ? 'USER_KEY_INVALID' : '',
       onConnected: () => renderSettings(container),
     });
+  });
+
+  document.getElementById('btn-open-import')?.addEventListener('click', () => {
+    openImportDialog();
   });
 
   document.getElementById('btn-test-saved-key')?.addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {

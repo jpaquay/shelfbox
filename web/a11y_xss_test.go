@@ -26,6 +26,7 @@ func TestWebA11yInvariants(t *testing.T) {
 		`data-i18n-aria-label="voice.inputAria"`,
 		`id="voice-dock-close"`,
 		`id="privacy-close-x"`,
+		`id="import-modal" class="sheet-modal import-modal" aria-labelledby="import-modal-title"`,
 	} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("index.html missing required a11y markup %q", want)
@@ -139,6 +140,7 @@ func TestWebSafeEscapingInvariants(t *testing.T) {
 	targets := []string{
 		"app.js",
 		"byok_wizard.js",
+		"import_queue.js",
 		"views/collection.js",
 		"views/item_detail.js",
 		"views/locations.js",
@@ -210,6 +212,23 @@ func TestWebSafeEscapingInvariants(t *testing.T) {
 	} {
 		if !strings.Contains(scan, want) {
 			t.Errorf("views/scan.js missing safe escaping %q", want)
+		}
+	}
+
+	importJS := read("import_queue.js")
+	for _, bad := range []string{"innerHTML", "style="} {
+		if strings.Contains(importJS, bad) {
+			t.Errorf("import_queue.js must avoid %q to prevent XSS/CSP violations", bad)
+		}
+	}
+	for _, want := range []string{
+		"aria-live",
+		"bindDialogA11y",
+		"openerEl.focus()",
+		"MAX_BULK_IMPORT_ROWS = 200",
+	} {
+		if !strings.Contains(importJS, want) {
+			t.Errorf("import_queue.js missing required a11y/safety guard %q", want)
 		}
 	}
 }

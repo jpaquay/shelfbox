@@ -1,5 +1,5 @@
 /* ShelfBox Read-Only Offline Service Worker */
-const SHELL_CACHE = 'shelfbox-shell-v7';
+const SHELL_CACHE = 'shelfbox-shell-v8';
 const DATA_CACHE_PREFIX = 'shelfbox-data-';
 const DATA_CACHE = `${DATA_CACHE_PREFIX}v3`;
 const SHELL_FETCH_TIMEOUT_MS = 2800;
@@ -18,6 +18,7 @@ const SHELL_ASSETS = [
   './auth.js',
   './demo_data.js',
   './byok_wizard.js',
+  './import_queue.js',
   './i18n.js',
   './voice.js',
   './voice-worklet.js',

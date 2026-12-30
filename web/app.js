@@ -12,6 +12,7 @@ let voiceModulePromise = null;
 let demoModulePromise = null;
 let itemDetailModulePromise = null;
 let byokModulePromise = null;
+let importModulePromise = null;
 
 function loadVoiceModule() {
   if (!voiceModulePromise) {
@@ -39,6 +40,13 @@ function loadByokModule() {
     byokModulePromise = import('./byok_wizard.js');
   }
   return byokModulePromise;
+}
+
+function loadImportModule() {
+  if (!importModulePromise) {
+    importModulePromise = import('./import_queue.js');
+  }
+  return importModulePromise;
 }
 
 export function url(path) {
@@ -171,8 +179,6 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
     return Promise.resolve(window.confirm(message || title || ''));
   }
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-  const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   return new Promise((resolve) => {
     let settled = false;
     const onBackdropClick = (e) => {
@@ -182,11 +188,27 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
       e.preventDefault();
       finish(false);
     };
+    const onKeyDown = (e) => {
+      if (e.key !== 'Tab' || !modal.open) return;
+      const focusables = Array.from(modal.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+        .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
     const finish = (val) => {
       if (settled) return;
       settled = true;
       modal.removeEventListener('click', onBackdropClick);
       modal.removeEventListener('cancel', onCancel);
+      modal.removeEventListener('keydown', onKeyDown);
       try {
         if (modal.open) modal.close();
       } catch {
@@ -212,6 +234,7 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
 
     modal.addEventListener('click', onBackdropClick);
     modal.addEventListener('cancel', onCancel);
+    modal.addEventListener('keydown', onKeyDown);
     body.querySelector('#btn-confirm-close')?.addEventListener('click', () => finish(false), { once: true });
     body.querySelector('#btn-confirm-cancel')?.addEventListener('click', () => finish(false), { once: true });
     body.querySelector('#btn-confirm-ok')?.addEventListener('click', () => finish(true), { once: true });
@@ -390,6 +413,63 @@ export async function openQuickAdd(defaults = {}) {
   openAddItemModal(defaults, () => route());
 }
 
+export async function openImportDialog() {
+  if (isDemoMode()) {
+    toast(t('demo.readOnlyError'), true);
+    return;
+  }
+  const mod = await loadImportModule();
+  await mod.openImportModal({
+    apiFn: api,
+    t,
+    toast,
+    onImported: () => route(),
+    onQueueChange: (count) => syncOfflineQueueBadge(count),
+  });
+}
+
+let cachedQueuedImportCount = 0;
+
+function syncOfflineQueueBadge(count) {
+  if (typeof count === 'number') {
+    cachedQueuedImportCount = count;
+  }
+  const banner = document.getElementById('offline-banner');
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (banner && offline) {
+    banner.hidden = false;
+    banner.textContent = cachedQueuedImportCount > 0
+      ? t('app.offlineBannerQueued', { count: cachedQueuedImportCount })
+      : t('app.offlineBanner');
+  }
+  document.querySelectorAll('[data-import-queue-badge]').forEach((el) => {
+    el.hidden = cachedQueuedImportCount <= 0;
+    el.textContent = String(cachedQueuedImportCount);
+  });
+}
+
+async function flushQueuedImportsIfOnline() {
+  if (isDemoMode()) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  try {
+    const mod = await loadImportModule();
+    const pending = await mod.listQueuedBatches();
+    syncOfflineQueueBadge(pending.length);
+    if (pending.length === 0) return;
+    const out = await mod.flushImportQueue({
+      apiFn: api,
+      onBatchResult: () => {},
+    });
+    syncOfflineQueueBadge(out.remaining);
+    if (out.flushed > 0) {
+      toast(t('import.syncCompleteToast', { flushed: out.flushed, remaining: out.remaining }));
+      route();
+    }
+  } catch {
+    // keep queued entries intact on transient error
+  }
+}
+
 async function route() {
   if (activeRouteController) {
     activeRouteController.abort();
@@ -452,6 +532,7 @@ async function route() {
       const { renderSettings } = await import('./views/settings.js');
       if (signal.aborted) return;
       await renderSettings(main, signal);
+      syncOfflineQueueBadge();
     } else {
       const { renderCollection } = await import('./views/collection.js');
       if (signal.aborted) return;
@@ -712,7 +793,14 @@ function initOfflineAndPWA() {
     document.body.classList.toggle('is-offline', offline);
     if (banner) {
       banner.hidden = !offline;
-      banner.textContent = offline ? t('app.offlineBanner') : '';
+      banner.textContent = offline
+        ? (cachedQueuedImportCount > 0
+          ? t('app.offlineBannerQueued', { count: cachedQueuedImportCount })
+          : t('app.offlineBanner'))
+        : '';
+    }
+    if (!offline) {
+      flushQueuedImportsIfOnline().catch(() => {});
     }
   };
   syncOnlineState();
@@ -775,6 +863,22 @@ function initPrivacyDialog() {
       if (e.target === dialog) dialog.close();
     });
   }
+
+  dialog.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || !dialog.open) return;
+    const focusables = Array.from(dialog.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
 
   dialog.addEventListener('close', () => {
     if (lastTrigger && typeof lastTrigger.focus === 'function') {
@@ -883,12 +987,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     resetUserState();
     await clearOfflineUserCache();
+    try {
+      const mod = await loadImportModule();
+      await mod.clearQueuedBatches();
+      syncOfflineQueueBadge(0);
+    } catch {
+      // ignore
+    }
     route();
   });
 
   await initAuth();
   if (!isDemoMode()) {
     ensureVoiceInitialized().catch(() => {});
+    flushQueuedImportsIfOnline().catch(() => {});
   }
   route();
 });

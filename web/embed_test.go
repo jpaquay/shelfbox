@@ -22,6 +22,7 @@ func TestEmbeddedWebAssetsComplete(t *testing.T) {
 		"app.js",
 		"auth.js",
 		"byok_wizard.js",
+		"import_queue.js",
 		"voice.js",
 		"voice-worklet.js",
 		"i18n.js",
@@ -379,8 +380,8 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 		t.Errorf("i18n.js must guard #btn-locale-toggle against duplicate listener registration")
 	}
 	swJS := readAsset("sw.js")
-	if !strings.Contains(swJS, "'shelfbox-shell-v7'") || !strings.Contains(swJS, "'./voice-worklet.js'") {
-		t.Errorf("sw.js must bump SHELL_CACHE to v7 and precache ./voice-worklet.js")
+	if !strings.Contains(swJS, "'shelfbox-shell-v8'") || !strings.Contains(swJS, "'./voice-worklet.js'") || !strings.Contains(swJS, "'./import_queue.js'") {
+		t.Errorf("sw.js must bump SHELL_CACHE to v8 and precache ./voice-worklet.js and ./import_queue.js")
 	}
 	if strings.Contains(voiceJS, "new Blob([workletCode]") {
 		t.Errorf("voice.js must load ./voice-worklet.js instead of inline Blob URL")
