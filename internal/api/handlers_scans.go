@@ -817,6 +817,9 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	_, hasBatchStore := s.Store.(db.BatchScanStore)
 	skippedDuplicates := 0
 	for _, cand := range sess.Candidates {
+		if r.Context().Err() != nil {
+			break
+		}
 		if cand.Status != "pending" {
 			continue
 		}
@@ -999,6 +1002,10 @@ func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 		wantSet[cid] = true
 	}
 	for _, cand := range sess.Candidates {
+		if r.Context().Err() != nil {
+			writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "skip batch canceled")
+			return
+		}
 		if cand.Status != "pending" {
 			continue
 		}

@@ -113,7 +113,10 @@ func (g *GCSStore) Put(ctx context.Context, kind, filename string, data []byte, 
 	if len(data) > maxBlobWriteBytes {
 		return fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobWriteBytes)
 	}
-	if strings.TrimSpace(contentType) == "" {
+	if contentType != "" && !isValidGCSContentType(contentType) {
+		return errors.New("invalid blob content type")
+	}
+	if contentType = strings.TrimSpace(contentType); contentType == "" {
 		contentType = http.DetectContentType(data)
 	}
 	putCtx, cancel := context.WithCancel(ctx)
@@ -146,6 +149,9 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 	}
 	defer r.Close()
 
+	if r.Attrs.Size > maxBlobReadBytes {
+		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
+	}
 	data, err := io.ReadAll(io.LimitReader(r, maxBlobReadBytes+1))
 	if err != nil {
 		return nil, "", err
@@ -209,6 +215,10 @@ func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.Re
 	}
 	ct := r.Attrs.ContentType
 	size := r.Attrs.Size
+	if size > maxBlobReadBytes {
+		_ = r.Close()
+		return nil, BlobMeta{}, fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
+	}
 	if ct != "" {
 		return r, BlobMeta{ContentType: ct, Size: size}, nil
 	}
@@ -256,6 +266,18 @@ func (g *GCSStore) Delete(ctx context.Context, kind, filename string) error {
 		return nil
 	}
 	return err
+}
+
+func isValidGCSContentType(ct string) bool {
+	if ct == "" || len(ct) > 256 || !utf8.ValidString(ct) {
+		return false
+	}
+	for _, r := range ct {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // Close closes the underlying GCS client.

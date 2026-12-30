@@ -142,7 +142,10 @@ func TestAcceptsGzip(t *testing.T) {
 		{"br, GZIP;q=0.8", true},
 		{"gzip;q=0", false},
 		{"gzip;q=0, br", false},
-		{"gzip;q=0.0", true}, // current parser treats "q=0." as non-zero
+		{"gzip;q=0.0", false},
+		{"gzip;q=0.000", false},
+		{"gzip;q=invalid", false},
+		{"gzip;q=-0.5", false},
 		{"gzip;q=0.5", true},
 		{"deflate, br", false},
 		{"gzip;q=0.001, identity", true},

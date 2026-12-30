@@ -59,11 +59,21 @@ func NewLocalStore(dataDir string) *LocalStore {
 	return &LocalStore{dataDir: dataDir}
 }
 
+func checkContext(ctx context.Context) error {
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
 func validateKindAndBase(kind, filename string) (string, string, error) {
 	switch kind {
 	case KindCovers, KindSharedCovers, KindScans:
 	default:
 		return "", "", fmt.Errorf("invalid blob kind %q", kind)
+	}
+	if !utf8.ValidString(filename) {
+		return "", "", errors.New("invalid blob filename")
 	}
 	// Reject control characters on the raw input before TrimSpace can strip \t, \r, \n, \v, or \f.
 	for _, r := range filename {
@@ -75,7 +85,7 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 	if trimmed == "" || strings.ContainsAny(trimmed, `/\`) {
 		return "", "", errors.New("invalid blob filename")
 	}
-	if trimmed == "." || trimmed == ".." || len(trimmed) > maxBlobFilenameLen || !utf8.ValidString(trimmed) {
+	if trimmed == "." || trimmed == ".." || len(trimmed) > maxBlobFilenameLen {
 		return "", "", errors.New("invalid blob filename")
 	}
 	return kind, trimmed, nil
@@ -137,7 +147,10 @@ func randomTempSuffix() (string, error) {
 }
 
 // Put writes data atomically to <dataDir>/<kind>/<filename> without following symlinks.
-func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, _ string) error {
+func (l *LocalStore) Put(ctx context.Context, kind, filename string, data []byte, _ string) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return err
@@ -159,6 +172,9 @@ func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, 
 	}
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := checkContext(ctx); err != nil {
 		return err
 	}
 	suffix, err := randomTempSuffix()
@@ -187,6 +203,9 @@ func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, 
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
 	if err := root.Rename(tmpRel, rel); err != nil {
 		return err
 	}
@@ -195,7 +214,10 @@ func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, 
 }
 
 // Get reads the blob bytes and detected content type from local disk, bounded by maxBlobReadBytes.
-func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, string, error) {
+func (l *LocalStore) Get(ctx context.Context, kind, filename string) ([]byte, string, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, "", err
+	}
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return nil, "", err
@@ -234,7 +256,10 @@ func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, stri
 }
 
 // Stat returns blob size, sniffed content type, and streaming SHA-256 ETag without buffering the payload.
-func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, error) {
+func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, error) {
+	if err := checkContext(ctx); err != nil {
+		return BlobMeta{}, err
+	}
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return BlobMeta{}, err
@@ -279,7 +304,10 @@ func (l *LocalStore) Stat(_ context.Context, kind, filename string) (BlobMeta, e
 }
 
 // OpenReader opens a streaming reader for the local blob without buffering the entire file.
-func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.ReadCloser, BlobMeta, error) {
+func (l *LocalStore) OpenReader(ctx context.Context, kind, filename string) (io.ReadCloser, BlobMeta, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, BlobMeta{}, err
+	}
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return nil, BlobMeta{}, err
@@ -306,6 +334,10 @@ func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.Re
 		_ = f.Close()
 		return nil, BlobMeta{}, errors.New("blob is not a regular file")
 	}
+	if info.Size() > maxBlobReadBytes {
+		_ = f.Close()
+		return nil, BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
+	}
 	var hdr [512]byte
 	n, err := io.ReadFull(f, hdr[:])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -327,7 +359,10 @@ func (l *LocalStore) OpenReader(_ context.Context, kind, filename string) (io.Re
 }
 
 // Exists checks whether the local blob file exists as a regular file with non-trivial size.
-func (l *LocalStore) Exists(_ context.Context, kind, filename string) bool {
+func (l *LocalStore) Exists(ctx context.Context, kind, filename string) bool {
+	if checkContext(ctx) != nil {
+		return false
+	}
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return false
@@ -346,7 +381,10 @@ func (l *LocalStore) Exists(_ context.Context, kind, filename string) bool {
 }
 
 // Delete removes the local blob file if present.
-func (l *LocalStore) Delete(_ context.Context, kind, filename string) error {
+func (l *LocalStore) Delete(ctx context.Context, kind, filename string) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return err

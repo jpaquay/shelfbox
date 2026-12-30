@@ -716,7 +716,18 @@ func acceptsGzip(header string) bool {
 		if idx := strings.IndexByte(tok, ';'); idx >= 0 {
 			params := strings.TrimSpace(tok[idx+1:])
 			tok = strings.TrimSpace(tok[:idx])
-			if strings.Contains(params, "q=0") && !strings.Contains(params, "q=0.") {
+			qRejected := false
+			for _, p := range strings.Split(params, ";") {
+				kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
+				if len(kv) == 2 && strings.TrimSpace(kv[0]) == "q" {
+					q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
+					if err != nil || q <= 0 {
+						qRejected = true
+						break
+					}
+				}
+			}
+			if qRejected {
 				continue
 			}
 		}
@@ -764,11 +775,12 @@ func (s *Server) handleSecurityTxt(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	normPath := path.Clean("/" + strings.ReplaceAll(r.URL.Path, `\`, `/`))
+	if strings.HasPrefix(normPath, "/api/") {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	cleanPath := strings.TrimPrefix(normPath, "/")
 	if cleanPath == "" || cleanPath == "." {
 		cleanPath = "index.html"
 	}
@@ -1051,6 +1063,9 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 }
 
 func (s *Server) isTrustedOrigin(r *http.Request) bool {
+	if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Sec-Fetch-Site")) > 1 {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
 	if origin == "" {

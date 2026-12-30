@@ -40,6 +40,9 @@ const (
 	maxClientTextCmdRunes    = 4096
 	maxGoAwayReconnects      = 3
 	maxInFlightToolCalls     = 4
+	maxToolCallsPerMessage   = 16
+	maxSetupHandshakeFrames  = 32
+	maxResumeHandleLen       = 4096
 	toolExecTimeout          = 8 * time.Second
 )
 
@@ -447,6 +450,9 @@ func (s *Service) acquireWSConnSlot(uid string) (func(), bool) {
 }
 
 func (s *Service) isTrustedWSOrigin(r *http.Request) bool {
+	if len(r.Header.Values("Origin")) > 1 {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return len(s.cfg.AllowedOriginPatterns) == 0
@@ -701,15 +707,24 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func truncateVoiceText(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
+	s = strings.ToValidUTF8(strings.TrimSpace(s), "")
 	if s == "" || maxRunes <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) > maxRunes {
-		return strings.TrimSpace(string(r[:maxRunes]))
+	var b strings.Builder
+	b.Grow(len(s))
+	count := 0
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
 	}
-	return s
+	return strings.TrimSpace(b.String())
 }
 
 type liveBridge struct {
@@ -1012,6 +1027,10 @@ func (b *liveBridge) dialAndSetup(ctx context.Context, target aiclient.Target, v
 		if err != nil {
 			return nil, fmt.Errorf("vertex AI access token: %w", err)
 		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" || strings.ContainsAny(tok, "\r\n") {
+			return nil, fmt.Errorf("vertex AI access token: invalid token")
+		}
 		headers.Set("Authorization", "Bearer "+tok)
 	} else {
 		headers.Set("x-goog-api-key", target.APIKey)
@@ -1079,7 +1098,13 @@ func (b *liveBridge) dialAndSetup(ctx context.Context, target aiclient.Target, v
 		return nil, fmt.Errorf("send gemini live setup: %w", err)
 	}
 
+	setupFrames := 0
 	for {
+		if setupFrames >= maxSetupHandshakeFrames {
+			_ = conn.Close(websocket.StatusProtocolError, "too many handshake frames")
+			return nil, fmt.Errorf("gemini live setupComplete: exceeded %d handshake frames", maxSetupHandshakeFrames)
+		}
+		setupFrames++
 		_, msgRaw, err := conn.Read(dialCtx)
 		if err != nil {
 			_ = conn.Close(websocket.StatusGoingAway, "setup handshake failed")
@@ -1193,7 +1218,6 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 			case <-ctx.Done():
 				t.Stop()
 				lastErr = ctx.Err()
-				break
 			case <-t.C:
 			}
 			if ctx.Err() != nil {
@@ -1306,15 +1330,20 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessio
 		}
 
 		if sru := msg.SessionResumptionUpdate; sru != nil && sru.NewHandle != "" && (sru.Resumable == nil || *sru.Resumable) {
-			b.mu.Lock()
-			if b.epoch == epoch {
-				b.resumeHandle = sru.NewHandle
+			if isValidResumeHandle(sru.NewHandle) {
+				b.mu.Lock()
+				if b.epoch == epoch {
+					b.resumeHandle = sru.NewHandle
+				}
+				b.mu.Unlock()
 			}
-			b.mu.Unlock()
 		}
 
 		if msg.ToolCall != nil && len(msg.ToolCall.FunctionCalls) > 0 {
 			calls := msg.ToolCall.FunctionCalls
+			if len(calls) > maxToolCallsPerMessage {
+				calls = calls[:maxToolCallsPerMessage]
+			}
 			b.wg.Add(1)
 			go func() {
 				defer b.wg.Done()
@@ -1398,6 +1427,19 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessio
 			b.triggerGoAwayReconnect(epoch, msg.GoAway.TimeLeft)
 		}
 	}
+}
+
+func isValidResumeHandle(h string) bool {
+	if h == "" || len(h) > maxResumeHandleLen {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 type geminiServerMessage struct {
