@@ -32,6 +32,7 @@ const (
 	DefaultSessionTTL       = 7 * 24 * time.Hour
 	MinSessionSecretBytes   = 32
 	maxIDTokenLen           = 16 << 10
+	maxSessionTokenLen      = 16 << 10
 	maxJWTKidLen            = 256
 	maxCertCacheAge         = 24 * time.Hour
 )
@@ -557,7 +558,11 @@ func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, erro
 	if len(m.secret) < MinSessionSecretBytes {
 		return nil, 0, ErrInvalidSessionSecret
 	}
-	parts := strings.Split(strings.TrimSpace(tok), ".")
+	trimmed := strings.TrimSpace(tok)
+	if len(trimmed) > maxSessionTokenLen {
+		return nil, 0, errors.New("session token exceeds maximum length")
+	}
+	parts := strings.Split(trimmed, ".")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(parts[0], "\r\n") || strings.ContainsAny(parts[1], "\r\n") {
 		return nil, 0, errors.New("malformed session token")
 	}
@@ -661,7 +666,7 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 	if m == nil || m.configErr != nil || (m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes) {
 		return nil, 0, false, false
 	}
-	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
+	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" && len(c.Value) <= maxSessionTokenLen {
 		if u, iatNano, vErr := m.VerifyTokenWithIssuedAt(c.Value); vErr == nil {
 			if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNano) {
 				// Revoked cookie; fall through in case a fresh Bearer token was supplied.
@@ -670,18 +675,21 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 			}
 		}
 	}
-	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
-		raw := strings.TrimSpace(authHdr[7:])
-		if raw != "" && m.Verifier != nil {
-			if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
-				iatNs := u.IssuedAt*1_000_000_000 + 999_999_999
-				if u.IssuedAt <= 0 {
-					iatNs = 0
+	if authValues := r.Header.Values("Authorization"); len(authValues) == 1 {
+		authHdr := strings.TrimSpace(authValues[0])
+		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "bearer ") {
+			raw := strings.TrimSpace(authHdr[7:])
+			if raw != "" && len(raw) <= maxIDTokenLen && m.Verifier != nil {
+				if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
+					iatNs := u.IssuedAt*1_000_000_000 + 999_999_999
+					if u.IssuedAt <= 0 {
+						iatNs = 0
+					}
+					if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNs) {
+						return nil, 0, false, false
+					}
+					return u, iatNs, true, true
 				}
-				if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNs) {
-					return nil, 0, false, false
-				}
-				return u, iatNs, true, true
 			}
 		}
 	}

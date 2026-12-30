@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -74,8 +75,24 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		IDToken string `json:"id_token"`
 	}
 	limited := http.MaxBytesReader(w, r.Body, 64<<10)
-	if err := json.NewDecoder(io.LimitReader(limited, 64<<10)).Decode(&body); err != nil {
+	dec := json.NewDecoder(limited)
+	if err := dec.Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "id_token is required")
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "unexpected trailing JSON data")
 		return
 	}
 	idToken := strings.TrimSpace(body.IDToken)
