@@ -592,3 +592,103 @@ func TestKeyVaultConcurrentEncryptDecrypt(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestKeyVaultPrefixConfusionAndSingleByteCiphertext(t *testing.T) {
+	v, err := NewKeyVault(strings.Repeat("p", MinVaultSecretBytes), true)
+	if err != nil {
+		t.Fatalf("NewKeyVault: %v", err)
+	}
+
+	// Prefix-only strings must fail length validation across all supported versions.
+	for _, prefix := range []string{EncPrefixV1, EncPrefixV2, EncPrefixV3} {
+		if _, err := v.Decrypt("u", "p", prefix); err == nil || !strings.Contains(err.Error(), "length") {
+			t.Fatalf("expected length error for bare prefix %q, got %v", prefix, err)
+		}
+	}
+
+	// Single-byte plaintext produces 12 (nonce) + 1 (ciphertext) + 16 (tag) = 29 raw bytes and round-trips cleanly.
+	encOne, err := v.Encrypt("uid-one", "purpose-one", "x")
+	if err != nil {
+		t.Fatalf("Encrypt single byte: %v", err)
+	}
+	rawOne, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encOne, EncPrefixV2))
+	if err != nil {
+		t.Fatalf("DecodeString single byte: %v", err)
+	}
+	if len(rawOne) != 29 {
+		t.Fatalf("expected 29 raw bytes for 1-byte plaintext, got %d", len(rawOne))
+	}
+	decOne, err := v.Decrypt("uid-one", "purpose-one", encOne)
+	if err != nil || decOne != "x" {
+		t.Fatalf("Decrypt single byte = (%q, %v), want ('x', nil)", decOne, err)
+	}
+
+	// Swapping any version prefix on a valid ciphertext must fail authentication.
+	v2Body := strings.TrimPrefix(encOne, EncPrefixV2)
+	for _, wrongPrefix := range []string{EncPrefixV1, EncPrefixV3} {
+		if _, err := v.Decrypt("uid-one", "purpose-one", wrongPrefix+v2Body); err == nil {
+			t.Fatalf("expected v2 ciphertext relabeled as %q to fail authentication", wrongPrefix)
+		}
+	}
+
+	// Flipping nonce, ciphertext body, or tag bit on v2 ciphertext must fail authentication.
+	for _, tc := range []struct {
+		name string
+		idx  int
+	}{
+		{"nonce", 0},
+		{"ciphertext", 12},
+		{"tag", len(rawOne) - 1},
+	} {
+		mut := append([]byte(nil), rawOne...)
+		mut[tc.idx] ^= 0x01
+		tok := EncPrefixV2 + base64.RawStdEncoding.EncodeToString(mut)
+		if _, err := v.Decrypt("uid-one", "purpose-one", tok); err == nil {
+			t.Fatalf("expected bit-flip in %s to fail authentication", tc.name)
+		}
+	}
+
+	// Concurrent mixed-version (v1/v2/v3) decrypts and tamper rejections must be race-free.
+	v1Enc := sealLegacyV1(t, v, "uid-mix", "gemini_key", "legacy-mix-val")
+	v2Enc, err := v.Encrypt("uid-mix", "gemini_key", "v2-mix-val")
+	if err != nil {
+		t.Fatalf("Encrypt v2: %v", err)
+	}
+	v3Enc, err := v.Encrypt("org:uid-mix", "scope:key", "v3-mix-val")
+	if err != nil {
+		t.Fatalf("Encrypt v3: %v", err)
+	}
+	tamperedV2 := v2Enc[:len(v2Enc)-1] + "!"
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if got, err := v.Decrypt("uid-mix", "gemini_key", v1Enc); err != nil || got != "legacy-mix-val" {
+					errCh <- fmt.Errorf("v1 decrypt = (%q, %v)", got, err)
+					return
+				}
+				if got, err := v.Decrypt("uid-mix", "gemini_key", v2Enc); err != nil || got != "v2-mix-val" {
+					errCh <- fmt.Errorf("v2 decrypt = (%q, %v)", got, err)
+					return
+				}
+				if got, err := v.Decrypt("org:uid-mix", "scope:key", v3Enc); err != nil || got != "v3-mix-val" {
+					errCh <- fmt.Errorf("v3 decrypt = (%q, %v)", got, err)
+					return
+				}
+				if _, err := v.Decrypt("uid-mix", "gemini_key", tamperedV2); err == nil {
+					errCh <- fmt.Errorf("expected tampered v2 decrypt to fail")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -278,25 +279,25 @@ type Config struct {
 
 // Load reads configuration from environment variables with safe defaults.
 func Load() Config {
-	dataDir := getEnv("DATA_DIR", DefaultDataDir)
+	dataDir := getEnvNoControl("DATA_DIR", DefaultDataDir)
 	maxUpload := getEnvInt("MAX_UPLOAD_MB", DefaultMaxUploadMB, 1, 100)
 
-	storageBackend := strings.ToLower(getEnv("STORAGE_BACKEND", "sqlite"))
+	storageBackend := strings.ToLower(getEnvNoControl("STORAGE_BACKEND", "sqlite"))
 	if storageBackend != "firestore" {
 		storageBackend = "sqlite"
 	}
 
-	authMode := strings.ToLower(getEnv("AUTH_MODE", "none"))
+	authMode := strings.ToLower(getEnvNoControl("AUTH_MODE", "none"))
 	if authMode != "firebase" {
 		authMode = "none"
 	}
 
-	firestoreProj := getEnv("FIRESTORE_PROJECT_ID", getEnv("GOOGLE_CLOUD_PROJECT", ""))
-	firebaseProj := getEnv("FIREBASE_PROJECT_ID", firestoreProj)
-	vertexProj := getEnv("VERTEX_PROJECT_ID", getEnv("VERTEX_AI_PROJECT", getEnv("GOOGLE_CLOUD_PROJECT", firestoreProj)))
-	vertexLoc := getEnv("VERTEX_LOCATION", getEnv("VERTEX_AI_LOCATION", getEnv("GOOGLE_CLOUD_LOCATION", getEnv("GOOGLE_CLOUD_REGION", DefaultVertexLocation))))
+	firestoreProj := getEnvNoControl("FIRESTORE_PROJECT_ID", getEnvNoControl("GOOGLE_CLOUD_PROJECT", ""))
+	firebaseProj := getEnvNoControl("FIREBASE_PROJECT_ID", firestoreProj)
+	vertexProj := getEnvNoControl("VERTEX_PROJECT_ID", getEnvNoControl("VERTEX_AI_PROJECT", getEnvNoControl("GOOGLE_CLOUD_PROJECT", firestoreProj)))
+	vertexLoc := getEnvNoControl("VERTEX_LOCATION", getEnvNoControl("VERTEX_AI_LOCATION", getEnvNoControl("GOOGLE_CLOUD_LOCATION", getEnvNoControl("GOOGLE_CLOUD_REGION", DefaultVertexLocation))))
 
-	rawBackend := getEnv("GEMINI_SERVER_BACKEND", os.Getenv("AI_BACKEND"))
+	rawBackend := getEnvNoControl("GEMINI_SERVER_BACKEND", getEnvNoControl("AI_BACKEND", ""))
 	aiBackend := normalizeAIBackend(rawBackend)
 	if strings.TrimSpace(rawBackend) == "" && getEnvBool("GOOGLE_GENAI_USE_VERTEXAI", false) {
 		aiBackend = "vertex"
@@ -343,13 +344,13 @@ func Load() Config {
 		DBPath:                       filepath.Join(dataDir, "shelfbox.db"),
 		StorageBackend:               storageBackend,
 		FirestoreProjectID:           firestoreProj,
-		FirestoreDatabaseID:          getEnv("FIRESTORE_DATABASE_ID", "(default)"),
-		GCSBucket:                    strings.TrimSpace(os.Getenv("GCS_BUCKET")),
+		FirestoreDatabaseID:          getEnvNoControl("FIRESTORE_DATABASE_ID", "(default)"),
+		GCSBucket:                    getEnvNoControl("GCS_BUCKET", ""),
 		AuthMode:                     authMode,
 		FirebaseProjectID:            firebaseProj,
-		FirebaseAPIKey:               strings.TrimSpace(os.Getenv("FIREBASE_API_KEY")),
-		FirebaseAuthDomain:           strings.TrimSpace(os.Getenv("FIREBASE_AUTH_DOMAIN")),
-		FirebaseAppID:                strings.TrimSpace(os.Getenv("FIREBASE_APP_ID")),
+		FirebaseAPIKey:               getEnvNoControl("FIREBASE_API_KEY", ""),
+		FirebaseAuthDomain:           getEnvNoControl("FIREBASE_AUTH_DOMAIN", ""),
+		FirebaseAppID:                getEnvNoControl("FIREBASE_APP_ID", ""),
 		SessionSecret:                strings.TrimSpace(os.Getenv("SESSION_SECRET")),
 		KeyEncryptionSecret:          strings.TrimSpace(os.Getenv("KEY_ENCRYPTION_SECRET")),
 		PublicBaseURL:                normalizePublicBaseURL(os.Getenv("PUBLIC_BASE_URL")),
@@ -601,18 +602,28 @@ func isValidEmailAddr(email string) bool {
 	return at > 0 && at == strings.LastIndexByte(email, '@') && at < len(email)-1
 }
 
+func isValidPort(s string) bool {
+	if s == "" || hasControlChar(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(s)
+	return err == nil && p >= 1 && p <= 65535
+}
+
 func normalizePort(raw string) string {
 	if hasControlChar(raw) {
 		return DefaultPort
 	}
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if !isValidPort(s) {
 		return DefaultPort
 	}
-	p, err := strconv.Atoi(s)
-	if err != nil || p < 1 || p > 65535 {
-		return DefaultPort
-	}
+	p, _ := strconv.Atoi(s)
 	return strconv.Itoa(p)
 }
 
@@ -621,11 +632,18 @@ func normalizePublicBaseURL(raw string) string {
 		return ""
 	}
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if s == "" {
+	if s == "" || strings.ContainsAny(s, " \t") {
 		return ""
 	}
-	lower := strings.ToLower(s)
-	if !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "http://") {
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return ""
+	}
+	if port := u.Port(); port != "" && !isValidPort(port) {
 		return ""
 	}
 	return s
@@ -641,11 +659,4 @@ func getEnvNoControl(key, fallback string) string {
 		return fallback
 	}
 	return val
-}
-
-func getEnv(key, fallback string) string {
-	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
-		return val
-	}
-	return fallback
 }
