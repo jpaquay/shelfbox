@@ -198,7 +198,7 @@ func (s *scanStreamBlobStore) Delete(_ context.Context, kind, name string) error
 	return nil
 }
 func (s *scanStreamBlobStore) Exists(context.Context, string, string) bool { return len(s.data) > 0 }
-func (s *scanStreamBlobStore) Close() error                                 { return nil }
+func (s *scanStreamBlobStore) Close() error                                { return nil }
 func (s *scanStreamBlobStore) Stat(context.Context, string, string) (blob.BlobMeta, error) {
 	if s.statErr != nil {
 		return blob.BlobMeta{}, s.statErr
