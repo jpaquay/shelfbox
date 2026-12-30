@@ -33,6 +33,7 @@ import (
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/db"
+	"github.com/jpaquay/shelfbox/internal/vision"
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -868,10 +869,10 @@ func isBlockedIP(ip net.IP) bool {
 
 func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate {
 	qISBN := cleanISBN(q.ISBN)
-	qTitle := strings.ToLower(cleanSearchTitle(q.Title))
-	qSeries := strings.ToLower(strings.TrimSpace(q.SeriesName))
+	qTitle := vision.NormalizeText(cleanSearchTitle(q.Title))
+	qSeries := vision.NormalizeText(q.SeriesName)
 	qVol := strings.ToLower(strings.TrimSpace(q.VolumeNumber))
-	qAuthor := strings.ToLower(primaryAuthor(q.Author))
+	qAuthor := vision.NormalizeText(primaryAuthor(q.Author))
 	qLang := strings.ToLower(strings.TrimSpace(q.Language))
 
 	seen := make(map[string]bool)
@@ -879,7 +880,9 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 
 	for i := range cands {
 		c := cands[i]
-		key := strings.ToLower(c.Title) + "|" + c.ISBN13 + "|" + c.Source
+		c.ISBN10 = vision.SanitizeISBN(c.ISBN10)
+		c.ISBN13 = vision.SanitizeISBN(c.ISBN13)
+		key := vision.NormalizeText(c.Title) + "|" + c.ISBN13 + "|" + c.Source
 		if seen[key] {
 			continue
 		}
@@ -890,7 +893,7 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		if isbnMatch {
 			score += 100
 		}
-		cTitle := strings.ToLower(c.Title)
+		cTitle := vision.NormalizeText(c.Title)
 		titleOverlap := 0
 		if qTitle != "" {
 			if cTitle == qTitle {
@@ -906,12 +909,12 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		volMatch := false
 		if seriesMatch {
 			score += 18
-			if qVol != "" && titleMatchesVolume(cTitle, qVol) {
+			if qVol != "" && titleMatchesVolume(strings.ToLower(c.Title), qVol) {
 				volMatch = true
 				score += 18
 			}
 		}
-		authorMatch := qAuthor != "" && strings.Contains(strings.ToLower(c.Authors), qAuthor)
+		authorMatch := qAuthor != "" && strings.Contains(vision.NormalizeText(c.Authors), qAuthor)
 		if authorMatch {
 			score += 16
 		}
@@ -963,13 +966,7 @@ func tokenOverlapScore(a, b string) int {
 }
 
 func cleanISBN(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToUpper(strings.TrimSpace(s)) {
-		if (r >= '0' && r <= '9') || r == 'X' {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return vision.SanitizeISBN(s)
 }
 
 // titleMatchesVolume reports whether candidate title cTitle (already lowercased) contains

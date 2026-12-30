@@ -1,0 +1,215 @@
+{
+  "name": "bt6_synthetic_vision_eval",
+  "description": "Synthetic offline evaluation fixtures covering blurred spines, rotated/tilted spines, overlapping multi-spine deduplication, low-light noisy markdown-fenced responses, hallucinated ISBNs, and partial-failure batches. Zero personal photos, zero PII.",
+  "cases": [
+    {
+      "id": "blurred_spines",
+      "category": "blurred",
+      "raw_json": "{\"items\":[{\"box_2d\":[100,20,880,95],\"raw_spine_text\":\"LES MISERABL..\",\"title\":\"Les Misérables\",\"authors\":\"Victor Hugo\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"medium\",\"confidence_score\":0.6999},{\"box_2d\":[100,110,880,185],\"raw_spine_text\":\"M..B. D..K\",\"title\":\"Moby-Dick\",\"authors\":\"Herman Melville\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"low\",\"confidence_score\":0.42},{\"box_2d\":[100,200,880,275],\"raw_spine_text\":\"PRIDE AND PREJUDICE\",\"title\":\"Pride and Prejudice\",\"authors\":\"Jane Austen\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.70}]}",
+      "expected": [
+        {
+          "box_2d": [100, 20, 880, 95],
+          "title": "Les Misérables",
+          "authors": "Victor Hugo",
+          "item_type": "book",
+          "language": "fr",
+          "confidence": "medium"
+        },
+        {
+          "box_2d": [100, 110, 880, 185],
+          "title": "Moby-Dick",
+          "authors": "Herman Melville",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "low"
+        },
+        {
+          "box_2d": [100, 200, 880, 275],
+          "title": "Pride and Prejudice",
+          "authors": "Jane Austen",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        }
+      ],
+      "expected_accepted": 1,
+      "expected_needs_review": 2,
+      "expected_warning_codes": []
+    },
+    {
+      "id": "rotated_tilted_spines",
+      "category": "rotated_tilted",
+      "raw_json": "{\"items\":[{\"box_2d\":[120,30,860,115],\"raw_spine_text\":\"TWENTY THOUSAND LEAGUES\",\"title\":\"Twenty Thousand Leagues Under the Seas\",\"authors\":\"Jules Verne\",\"item_type\":\"book\",\"language\":\"en\",\"isbn\":\"978-0-14-044913-6\",\"confidence\":\"high\",\"confidence_score\":0.88},{\"box_2d\":[150,130,890,210],\"raw_spine_text\":\"LA CHARTREUSE DE PARME\",\"title\":\"La Chartreuse de Parme\",\"authors\":\"Stendhal\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"high\",\"confidence_score\":0.81},{\"box_2d\":[135,230,875,305],\"raw_spine_text\":\"DON QUIXOTE\",\"title\":\"Don Quixote\",\"authors\":\"Miguel de Cervantes\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"medium\",\"confidence_score\":0.65}]}",
+      "expected": [
+        {
+          "box_2d": [120, 30, 860, 115],
+          "title": "Twenty Thousand Leagues Under the Seas",
+          "authors": "Jules Verne",
+          "isbn": "9780140449136",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [150, 130, 890, 210],
+          "title": "La Chartreuse de Parme",
+          "authors": "Stendhal",
+          "item_type": "book",
+          "language": "fr",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [135, 230, 875, 305],
+          "title": "Don Quixote",
+          "authors": "Miguel de Cervantes",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "medium"
+        }
+      ],
+      "expected_accepted": 2,
+      "expected_needs_review": 1,
+      "expected_warning_codes": []
+    },
+    {
+      "id": "overlapping_multispine_dedup",
+      "category": "multispine_overlap",
+      "raw_json": "{\"items\":[{\"box_2d\":[110,40,860,120],\"title\":\"Le Comte de Monte-Cristo\",\"authors\":\"Alexandre Dumas\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"low\",\"confidence_score\":0.45},{\"box_2d\":[112,45,862,124],\"title\":\"Le Comte de Monte Cristo!\",\"authors\":\"Alexandre Dumas\",\"publisher\":\"Gallimard\",\"isbn\":\"978-2-203-00101-5\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"high\",\"confidence_score\":0.94},{\"box_2d\":[115,150,865,225],\"title\":\"Madame Bovary\",\"authors\":\"Gustave Flaubert\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"medium\",\"confidence_score\":0.62},{\"box_2d\":[115,152,865,227],\"title\":\"Madame Bovary\",\"authors\":\"Gustave Flaubert\",\"isbn\":\"0-306-40615-2\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"high\",\"confidence_score\":0.89},{\"box_2d\":[110,260,860,340],\"title\":\"L'E\u0301tranger\",\"authors\":\"Albert Camus\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"high\",\"confidence_score\":0.83},{\"box_2d\":[112,262,861,341],\"title\":\"L'Étranger\",\"authors\":\"Albert Camus\",\"publisher\":\"Folio\",\"item_type\":\"book\",\"language\":\"fr\",\"confidence\":\"high\",\"confidence_score\":0.83}]}",
+      "expected": [
+        {
+          "box_2d": [112, 45, 862, 124],
+          "title": "Le Comte de Monte Cristo!",
+          "authors": "Alexandre Dumas",
+          "publisher": "Gallimard",
+          "isbn": "9782203001015",
+          "item_type": "book",
+          "language": "fr",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [115, 152, 865, 227],
+          "title": "Madame Bovary",
+          "authors": "Gustave Flaubert",
+          "isbn": "0306406152",
+          "item_type": "book",
+          "language": "fr",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [112, 262, 861, 341],
+          "title": "L'Étranger",
+          "authors": "Albert Camus",
+          "publisher": "Folio",
+          "item_type": "book",
+          "language": "fr",
+          "confidence": "high"
+        }
+      ],
+      "expected_accepted": 3,
+      "expected_needs_review": 0,
+      "expected_warning_codes": []
+    },
+    {
+      "id": "low_light_noisy_fenced",
+      "category": "low_light_noisy",
+      "raw_json": "```JSON\r\n{\"items\":[{\"box_2d\":[90,25,840,105],\"title\":\"The Time Machine\",\"authors\":\"H. G. Wells\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.76},{\"box_2d\":[90,120,840,190],\"raw_spine_text\":\"WAR OF THE WORLDS\",\"title\":\"\",\"item_type\":\"book\",\"confidence\":\"medium\",\"confidence_score\":0.55},{\"box_2d\":[90,200,840,250],\"title\":\"Unknown\",\"item_type\":\"book\",\"confidence\":\"low\",\"confidence_score\":0.12},{\"box_2d\":[90,260,840,310],\"title\":\"Blurred dark spine\",\"item_type\":\"book\",\"confidence\":\"low\",\"confidence_score\":0.10}]}\r\n```",
+      "expected": [
+        {
+          "box_2d": [90, 25, 840, 105],
+          "title": "The Time Machine",
+          "authors": "H. G. Wells",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [90, 120, 840, 190],
+          "title": "WAR OF THE WORLDS",
+          "item_type": "book",
+          "confidence": "medium"
+        }
+      ],
+      "expected_accepted": 1,
+      "expected_needs_review": 1,
+      "expected_warning_codes": ["placeholder_filtered"]
+    },
+    {
+      "id": "hallucinated_isbns",
+      "category": "hallucinated_isbn",
+      "raw_json": "{\"items\":[{\"box_2d\":[100,20,870,95],\"title\":\"Frankenstein\",\"authors\":\"Mary Shelley\",\"isbn\":\"978-2-203-00101-9\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.91},{\"box_2d\":[100,110,870,185],\"title\":\"Dracula\",\"authors\":\"Bram Stoker\",\"isbn\":\"0-306-40615-9\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.87},{\"box_2d\":[100,200,870,275],\"title\":\"The Odyssey\",\"authors\":\"Homer\",\"isbn\":\"0-8044-2957-X\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.93},{\"box_2d\":[100,290,870,365],\"title\":\"The Iliad\",\"authors\":\"Homer\",\"isbn\":\"979-10-327-0123-2\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.90}]}",
+      "expected": [
+        {
+          "box_2d": [100, 20, 870, 95],
+          "title": "Frankenstein",
+          "authors": "Mary Shelley",
+          "isbn": "",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [100, 110, 870, 185],
+          "title": "Dracula",
+          "authors": "Bram Stoker",
+          "isbn": "",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [100, 200, 870, 275],
+          "title": "The Odyssey",
+          "authors": "Homer",
+          "isbn": "080442957X",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        },
+        {
+          "box_2d": [100, 290, 870, 365],
+          "title": "The Iliad",
+          "authors": "Homer",
+          "isbn": "9791032701232",
+          "item_type": "book",
+          "language": "en",
+          "confidence": "high"
+        }
+      ],
+      "expected_accepted": 4,
+      "expected_needs_review": 0,
+      "expected_warning_codes": ["invalid_isbn"]
+    }
+  ],
+  "batch_case": {
+    "id": "partial_failure_batch",
+    "items": [
+      {
+        "id": "tile-ok-retry",
+        "transient_failures": 2,
+        "status_code": 429,
+        "raw_json": "{\"items\":[{\"box_2d\":[100,20,880,100],\"title\":\"Great Expectations\",\"authors\":\"Charles Dickens\",\"isbn\":\"978-0-14-044913-6\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.92},{\"box_2d\":[100,120,880,200],\"title\":\"Jane Eyre\",\"authors\":\"Charlotte Bronte\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"medium\",\"confidence_score\":0.63}]}"
+      },
+      {
+        "id": "tile-permanent-400",
+        "transient_failures": 0,
+        "permanent_error": "status 400 invalid image payload"
+      },
+      {
+        "id": "tile-exhausted-503",
+        "transient_failures": 5,
+        "status_code": 503
+      },
+      {
+        "id": "tile-ok-overlap",
+        "transient_failures": 0,
+        "raw_json": "```json\n{\"items\":[{\"box_2d\":[100,22,880,102],\"title\":\"Great Expectations\",\"authors\":\"Charles Dickens\",\"publisher\":\"Penguin Classics\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"low\",\"confidence_score\":0.48},{\"box_2d\":[100,240,880,320],\"title\":\"Wuthering Heights\",\"authors\":\"Emily Bronte\",\"isbn\":\"978-2-203-00103-9\",\"item_type\":\"book\",\"language\":\"en\",\"confidence\":\"high\",\"confidence_score\":0.89}]}\n```"
+      }
+    ],
+    "expected_succeeded": 2,
+    "expected_failed": 2,
+    "expected_total_retries": 4,
+    "expected_dedup_count": 3,
+    "expected_accepted_count": 2,
+    "expected_needs_review_count": 1
+  }
+}

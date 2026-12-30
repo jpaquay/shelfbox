@@ -84,6 +84,7 @@ type GeminiAnalyzer struct {
 	clientFactory func(ctx context.Context, target aiclient.Target, opts ...genai.HTTPOptions) (*genai.Client, error)
 
 	// Optional test hooks for deterministic offline unit tests.
+	SleepFunc           func(ctx context.Context, d time.Duration) error
 	runTileFunc         func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string) (string, error)
 	runTileWithResFunc  func(ctx context.Context, prompt string, cropBytes []byte, apiKey, model string, res interactions.MediaResolution) (string, error)
 	runSingleTriageFunc func(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*SingleItemTriage, error)
@@ -624,10 +625,53 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 
 func cleanJSONFence(raw string) string {
 	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.TrimPrefix(cleaned, "```json")
-	cleaned = strings.TrimPrefix(cleaned, "```")
-	cleaned = strings.TrimSuffix(cleaned, "```")
-	return strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+	if strings.HasPrefix(cleaned, "```") {
+		rest := cleaned[3:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			header := strings.TrimSpace(strings.TrimSuffix(rest[:nl], "\r"))
+			// Only treat the first line as a fence header when it is empty or a simple language tag.
+			if isSimpleFenceLang(header) {
+				rest = rest[nl+1:]
+			}
+		} else {
+			trimmed := strings.TrimSpace(rest)
+			if trimmed == "" || strings.EqualFold(trimmed, "json") {
+				return ""
+			}
+			// Handle inline ```json{...} or ```{...} without panic.
+			if len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "json") {
+				after := strings.TrimSpace(trimmed[4:])
+				if after == "" || strings.HasPrefix(after, "{") || strings.HasPrefix(after, "[") {
+					rest = after
+				}
+			}
+		}
+		cleaned = strings.TrimSpace(rest)
+		if strings.HasSuffix(cleaned, "```") {
+			cleaned = strings.TrimSuffix(cleaned, "```")
+		}
+		return strings.TrimSpace(cleaned)
+	}
+	return cleaned
+}
+
+func isSimpleFenceLang(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // recoverTruncatedItems salvages complete JSON item objects from a truncated {"items": [...]} payload.
@@ -732,7 +776,12 @@ func ParseAndSortShelfResponse(rawJSON string) ([]DetectedBook, error) {
 				continue
 			}
 		}
-		if isDuplicateDetection(valid, b) {
+		if idx := findDuplicateDetectionIndex(valid, b); idx >= 0 {
+			if bookCompletenessScore(b) > bookCompletenessScore(valid[idx]) {
+				valid[idx] = mergeDetectedBookFields(b, valid[idx])
+			} else {
+				valid[idx] = mergeDetectedBookFields(valid[idx], b)
+			}
 			continue
 		}
 		valid = append(valid, b)
@@ -910,14 +959,14 @@ func isPlaceholderTitle(b DetectedBook) bool {
 	return false
 }
 
-func isDuplicateDetection(existing []DetectedBook, cand DetectedBook) bool {
+func findDuplicateDetectionIndex(existing []DetectedBook, cand DetectedBook) int {
 	candKey := normalizedBookKey(cand)
-	for _, prev := range existing {
+	for i, prev := range existing {
 		if boxIoU(prev.Box2D, cand.Box2D) > 0.75 && (normalizedBookKey(prev) == candKey || SameBookMetadata(prev, cand)) {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
 func normalizedBookKey(b DetectedBook) string {

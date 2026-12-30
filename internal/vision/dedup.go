@@ -2,7 +2,9 @@ package vision
 
 import (
 	"regexp"
+	"sort"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -30,6 +32,9 @@ func FoldLatin(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.ToLower(s) {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
 		switch r {
 		case 'à', 'á', 'â', 'ã', 'ä', 'å':
 			b.WriteByte('a')
@@ -306,27 +311,246 @@ func tokenOverlapRatio(a, b string) float64 {
 	return float64(inter) / float64(union)
 }
 
-// DeduplicateAcrossScans removes duplicate entries across multiple scan batches while preserving order.
+// bookCompletenessScore ranks duplicate detections deterministically by confidence
+// and metadata completeness so the highest-quality entry wins deduplication.
+func bookCompletenessScore(b DetectedBook) int {
+	score := 0
+	switch strings.ToLower(strings.TrimSpace(b.Confidence)) {
+	case "high":
+		score += 300
+	case "medium":
+		score += 150
+	case "low":
+		score += 20
+	}
+	if SanitizeISBN(b.ISBN) != "" {
+		score += 60
+	}
+	if strings.TrimSpace(b.SeriesName) != "" {
+		score += 30
+	}
+	if strings.TrimSpace(b.VolumeNumber) != "" {
+		score += 30
+	}
+	if strings.TrimSpace(b.Authors) != "" {
+		score += 25
+	}
+	if strings.TrimSpace(b.Illustrators) != "" {
+		score += 10
+	}
+	if strings.TrimSpace(b.Publisher) != "" {
+		score += 15
+	}
+	if strings.TrimSpace(b.Language) != "" {
+		score += 10
+	}
+	if strings.TrimSpace(b.Subtitle) != "" {
+		score += 5
+	}
+	if strings.TrimSpace(b.RawSpineText) != "" {
+		score += 5
+	}
+	score += min(len(strings.TrimSpace(b.Title)), 40)
+	return score
+}
+
+// mergeDetectedBookFields keeps primary's values and fills any empty fields from secondary.
+func mergeDetectedBookFields(primary, secondary DetectedBook) DetectedBook {
+	out := primary
+	out.ISBN = SanitizeISBN(out.ISBN)
+	if out.ISBN == "" {
+		out.ISBN = SanitizeISBN(secondary.ISBN)
+	}
+	if strings.TrimSpace(out.Title) == "" {
+		out.Title = secondary.Title
+	}
+	if strings.TrimSpace(out.Subtitle) == "" {
+		out.Subtitle = secondary.Subtitle
+	}
+	if strings.TrimSpace(out.SeriesName) == "" {
+		out.SeriesName = secondary.SeriesName
+	}
+	if strings.TrimSpace(out.VolumeNumber) == "" {
+		out.VolumeNumber = secondary.VolumeNumber
+	}
+	if strings.TrimSpace(out.Authors) == "" {
+		out.Authors = secondary.Authors
+	}
+	if strings.TrimSpace(out.Illustrators) == "" {
+		out.Illustrators = secondary.Illustrators
+	}
+	if strings.TrimSpace(out.Publisher) == "" {
+		out.Publisher = secondary.Publisher
+	}
+	if strings.TrimSpace(out.ItemType) == "" {
+		out.ItemType = secondary.ItemType
+	}
+	if strings.TrimSpace(out.Language) == "" {
+		out.Language = secondary.Language
+	}
+	if strings.TrimSpace(out.RawSpineText) == "" {
+		out.RawSpineText = secondary.RawSpineText
+	}
+	return out
+}
+
+// DeduplicateAcrossScans removes duplicate entries across multiple scan batches while
+// preserving first-seen slot order, enforcing valid ISBN checksums, keeping the
+// highest-confidence/most-complete entry, and merging complementary fields.
 func DeduplicateAcrossScans(books []DetectedBook) []DetectedBook {
-	seen := make(map[string]bool, len(books)*2)
+	keyToIdx := make(map[string]int, len(books)*2)
 	out := make([]DetectedBook, 0, len(books))
 	for _, b := range books {
 		b.ISBN = SanitizeISBN(b.ISBN)
 		keys := BookMatchKeys(b.SeriesName, b.VolumeNumber, b.Title, b.Authors, b.ISBN)
-		dup := false
+		matchIdx := -1
 		for _, k := range keys {
-			if seen[k] {
-				dup = true
+			if idx, ok := keyToIdx[k]; ok {
+				matchIdx = idx
 				break
 			}
 		}
-		if dup {
+		if matchIdx < 0 {
+			for i := range out {
+				if SameBookMetadata(out[i], b) {
+					matchIdx = i
+					break
+				}
+			}
+		}
+		if matchIdx >= 0 {
+			if bookCompletenessScore(b) > bookCompletenessScore(out[matchIdx]) {
+				out[matchIdx] = mergeDetectedBookFields(b, out[matchIdx])
+			} else {
+				out[matchIdx] = mergeDetectedBookFields(out[matchIdx], b)
+			}
+			for _, k := range keys {
+				keyToIdx[k] = matchIdx
+			}
+			for _, k := range BookMatchKeys(out[matchIdx].SeriesName, out[matchIdx].VolumeNumber, out[matchIdx].Title, out[matchIdx].Authors, out[matchIdx].ISBN) {
+				keyToIdx[k] = matchIdx
+			}
 			continue
 		}
+		idx := len(out)
 		for _, k := range keys {
-			seen[k] = true
+			keyToIdx[k] = idx
 		}
 		out = append(out, b)
 	}
 	return out
+}
+
+// DeduplicateRoutedDetections collapses duplicate or heavily overlapping detections
+// across spines/batches, keeping the highest-confidence/most-complete entry deterministically
+// and merging complementary fields and warnings.
+func DeduplicateRoutedDetections(items []RoutedDetection) []RoutedDetection {
+	keyToIdx := make(map[string]int, len(items)*2)
+	out := make([]RoutedDetection, 0, len(items))
+	for _, item := range items {
+		item.Book.ISBN = SanitizeISBN(item.Book.ISBN)
+		keys := BookMatchKeys(item.Book.SeriesName, item.Book.VolumeNumber, item.Book.Title, item.Book.Authors, item.Book.ISBN)
+		matchIdx := -1
+		for _, k := range keys {
+			if idx, ok := keyToIdx[k]; ok {
+				matchIdx = idx
+				break
+			}
+		}
+		if matchIdx < 0 {
+			for i := range out {
+				if SameBookMetadata(out[i].Book, item.Book) ||
+					(boxIoU(out[i].Book.Box2D, item.Book.Box2D) > 0.75 && normalizedBookKey(out[i].Book) == normalizedBookKey(item.Book)) {
+					matchIdx = i
+					break
+				}
+			}
+		}
+		if matchIdx >= 0 {
+			prev := out[matchIdx]
+			var merged RoutedDetection
+			if routedBeats(item, prev) {
+				merged = item
+				merged.Book = mergeDetectedBookFields(item.Book, prev.Book)
+			} else {
+				merged = prev
+				merged.Book = mergeDetectedBookFields(prev.Book, item.Book)
+			}
+			merged.Warnings = mergeStringSets(merged.Warnings, prev.Warnings, item.Warnings)
+			out[matchIdx] = merged
+			for _, k := range keys {
+				keyToIdx[k] = matchIdx
+			}
+			for _, k := range BookMatchKeys(merged.Book.SeriesName, merged.Book.VolumeNumber, merged.Book.Title, merged.Book.Authors, merged.Book.ISBN) {
+				keyToIdx[k] = matchIdx
+			}
+			continue
+		}
+		idx := len(out)
+		for _, k := range keys {
+			keyToIdx[k] = idx
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func routedBeats(cand, existing RoutedDetection) bool {
+	if cand.ReviewStatus != existing.ReviewStatus {
+		return cand.ReviewStatus == ReviewStatusAccepted
+	}
+	if cand.ConfidenceScore != existing.ConfidenceScore {
+		return cand.ConfidenceScore > existing.ConfidenceScore
+	}
+	return bookCompletenessScore(cand.Book) > bookCompletenessScore(existing.Book)
+}
+
+func mergeStringSets(groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, g := range groups {
+		for _, s := range g {
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// SortRoutedDetectionsByShelf orders routed detections top-to-bottom by shelf row, then left-to-right.
+func SortRoutedDetectionsByShelf(items []RoutedDetection) {
+	if len(items) <= 1 {
+		return
+	}
+	books := make([]DetectedBook, len(items))
+	for i := range items {
+		books[i] = items[i].Book
+	}
+	SortBooksByShelf(books)
+
+	type indexedDetection struct {
+		item RoutedDetection
+		rank int
+	}
+	indexed := make([]indexedDetection, len(items))
+	used := make([]bool, len(items))
+	for i := range items {
+		r := len(items)
+		for pos, b := range books {
+			if !used[pos] && items[i].Book == b {
+				used[pos] = true
+				r = pos
+				break
+			}
+		}
+		indexed[i] = indexedDetection{item: items[i], rank: r}
+	}
+	sort.SliceStable(indexed, func(i, j int) bool {
+		return indexed[i].rank < indexed[j].rank
+	})
+	for i := range indexed {
+		items[i] = indexed[i].item
+	}
 }

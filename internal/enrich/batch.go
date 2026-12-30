@@ -1,0 +1,205 @@
+package enrich
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+)
+
+const (
+	defaultEnrichMaxAttempts = 3
+	defaultEnrichBaseDelay   = 100 * time.Millisecond
+	defaultEnrichMaxDelay    = 5 * time.Second
+)
+
+// BatchEnrichOptions configures bounded retries and injected sleep hooks for batch enrichment.
+type BatchEnrichOptions struct {
+	MaxAttempts int
+	BaseDelay   time.Duration
+	MaxDelay    time.Duration
+	Sleep       func(ctx context.Context, d time.Duration) error
+	IsRetryable func(ctx context.Context, err error) bool
+	OnRetry     func(index int, attempt int, err error, delay time.Duration)
+}
+
+// BatchEnrichResult captures the isolated enrichment outcome for a single query.
+type BatchEnrichResult struct {
+	Index      int                 `json:"index"`
+	Query      SearchQuery         `json:"query"`
+	Candidates []MetadataCandidate `json:"candidates,omitempty"`
+	Attempts   int                 `json:"attempts"`
+	Retries    int                 `json:"retries"`
+	Err        error               `json:"-"`
+	Error      string              `json:"error,omitempty"`
+}
+
+// BatchEnrichSummary aggregates isolated batch enrichment outcomes.
+type BatchEnrichSummary struct {
+	TotalItems     int                 `json:"total_items"`
+	SucceededItems int                 `json:"succeeded_items"`
+	FailedItems    int                 `json:"failed_items"`
+	TotalRetries   int                 `json:"total_retries"`
+	PartialFailure bool                `json:"partial_failure"`
+	Results        []BatchEnrichResult `json:"results"`
+}
+
+// ErrTransientEnrich marks a transient enrichment failure eligible for bounded retry.
+var ErrTransientEnrich = errors.New("transient enrichment error")
+
+func (o BatchEnrichOptions) normalized() BatchEnrichOptions {
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = defaultEnrichMaxAttempts
+	}
+	if o.BaseDelay <= 0 {
+		o.BaseDelay = defaultEnrichBaseDelay
+	}
+	if o.MaxDelay <= 0 {
+		o.MaxDelay = defaultEnrichMaxDelay
+	}
+	if o.MaxDelay < o.BaseDelay {
+		o.MaxDelay = o.BaseDelay
+	}
+	if o.IsRetryable == nil {
+		o.IsRetryable = isRetryableEnrichError
+	}
+	return o
+}
+
+func isRetryableEnrichError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTransientEnrich) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "http 429") ||
+		strings.Contains(lower, "http 500") ||
+		strings.Contains(lower, "http 502") ||
+		strings.Contains(lower, "http 503") ||
+		strings.Contains(lower, "http 504") ||
+		strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "temporary") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "service unavailable")
+}
+
+func enrichBackoff(attempt int, baseDelay, maxDelay time.Duration) time.Duration {
+	if attempt <= 0 {
+		return min(baseDelay, maxDelay)
+	}
+	delay := baseDelay
+	for i := 0; i < attempt; i++ {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return min(delay, maxDelay)
+}
+
+func sleepEnrichWithContext(ctx context.Context, delay time.Duration, sleepFn func(context.Context, time.Duration) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sleepFn != nil {
+		return sleepFn(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// RunBatchSearch executes fn across queries with bounded retries, injected sleep hooks,
+// context cancellation, and per-item error isolation.
+func RunBatchSearch(
+	ctx context.Context,
+	queries []SearchQuery,
+	fn func(ctx context.Context, q SearchQuery) ([]MetadataCandidate, error),
+	opts BatchEnrichOptions,
+) BatchEnrichSummary {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := opts.normalized()
+	summary := BatchEnrichSummary{
+		TotalItems: len(queries),
+		Results:    make([]BatchEnrichResult, len(queries)),
+	}
+
+	for i, q := range queries {
+		res := BatchEnrichResult{Index: i, Query: q}
+		if fn == nil {
+			res.Err = errors.New("batch search function is nil")
+			res.Error = res.Err.Error()
+			summary.Results[i] = res
+			summary.FailedItems++
+			continue
+		}
+
+		var (
+			cands []MetadataCandidate
+			err   error
+		)
+		for attempt := 0; attempt < cfg.MaxAttempts; attempt++ {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+				break
+			}
+			res.Attempts = attempt + 1
+			cands, err = fn(ctx, q)
+			if err == nil {
+				break
+			}
+			if attempt+1 >= cfg.MaxAttempts || !cfg.IsRetryable(ctx, err) {
+				break
+			}
+			delay := enrichBackoff(attempt, cfg.BaseDelay, cfg.MaxDelay)
+			res.Retries++
+			if cfg.OnRetry != nil {
+				cfg.OnRetry(i, attempt+1, err, delay)
+			}
+			if sleepErr := sleepEnrichWithContext(ctx, delay, cfg.Sleep); sleepErr != nil {
+				err = sleepErr
+				break
+			}
+		}
+
+		summary.TotalRetries += res.Retries
+		if err != nil {
+			res.Err = err
+			res.Error = err.Error()
+			summary.Results[i] = res
+			summary.FailedItems++
+			continue
+		}
+
+		res.Candidates = rankAndDedup(q, cands)
+		summary.Results[i] = res
+		summary.SucceededItems++
+	}
+
+	summary.PartialFailure = summary.FailedItems > 0 && summary.SucceededItems > 0
+	return summary
+}
+
+// BatchSearchMatches enriches multiple queries with bounded retry on transient upstream
+// errors and isolates failures per query so healthy items still return candidates.
+func (s *Service) BatchSearchMatches(ctx context.Context, queries []SearchQuery, opts BatchEnrichOptions) BatchEnrichSummary {
+	return RunBatchSearch(ctx, queries, func(callCtx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+		cands, hadTransient := s.searchMatchesWithStatus(callCtx, q)
+		if len(cands) == 0 && hadTransient {
+			return nil, ErrTransientEnrich
+		}
+		return cands, nil
+	}, opts)
+}

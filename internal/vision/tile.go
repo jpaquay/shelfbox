@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -151,9 +150,8 @@ func (g *GeminiAnalyzer) detectShelfBands(ctx context.Context, imageBytes []byte
 	if err != nil {
 		return nil, err
 	}
-	cleaned := cleanJSONFence(outText)
 	var parsed layoutResponse
-	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+	if err := decodeStrictObject(outText, &parsed); err != nil {
 		return nil, fmt.Errorf("parse layout json: %w", err)
 	}
 	var out []shelfBand
@@ -403,15 +401,28 @@ func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt 
 			onRetry()
 		}
 		delay := computeRetryDelay(err, attempt, baseDelay)
-		timer := time.NewTimer(delay)
-		select {
-		case <-parentCtx.Done():
-			timer.Stop()
-			return "", retries, parentCtx.Err()
-		case <-timer.C:
+		if sleepErr := sleepWithContext(parentCtx, delay, g.SleepFunc); sleepErr != nil {
+			return "", retries, sleepErr
 		}
 	}
 	return "", retries, err
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration, sleepFn func(context.Context, time.Duration) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sleepFn != nil {
+		return sleepFn(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func isRetryableTileError(parentCtx context.Context, err error) bool {
