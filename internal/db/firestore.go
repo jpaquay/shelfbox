@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
 	"golang.org/x/sync/singleflight"
@@ -1219,9 +1221,9 @@ func (s *FirestoreStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, i
 	}
 
 	lblFilter := strings.TrimSpace(f.LabelID)
-	typeFilter := strings.TrimSpace(f.ItemType)
-	statusFilter := strings.TrimSpace(f.ReadingStatus)
-	coverFilter := strings.TrimSpace(f.CoverStatus)
+	typeFilter := strings.ToLower(strings.TrimSpace(f.ItemType))
+	statusFilter := strings.ToLower(strings.TrimSpace(f.ReadingStatus))
+	coverFilter := strings.ToLower(strings.TrimSpace(f.CoverStatus))
 	seriesFilter := strings.TrimSpace(f.SeriesID)
 
 	var matched []fsItemDoc
@@ -1241,10 +1243,10 @@ func (s *FirestoreStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, i
 				continue
 			}
 		}
-		if typeFilter != "" && d.ItemType != typeFilter {
+		if typeFilter != "" && strings.ToLower(d.ItemType) != typeFilter {
 			continue
 		}
-		if statusFilter != "" && d.ReadingStatus != statusFilter {
+		if statusFilter != "" && strings.ToLower(d.ReadingStatus) != statusFilter {
 			continue
 		}
 		switch coverFilter {
@@ -1277,14 +1279,8 @@ func (s *FirestoreStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, i
 	sortItems(items, f.Sort)
 
 	total := len(items)
-	limit := f.Limit
-	if limit <= 0 || limit > 2000 {
-		limit = 200
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	limit := normalizeListLimit(f.Limit)
+	offset := normalizeListOffset(f.Offset)
 	if offset >= total {
 		return []Item{}, total, nil
 	}
@@ -1296,8 +1292,8 @@ func (s *FirestoreStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, i
 }
 
 func (s *FirestoreStore) ListItemsNeedingEnrichment(ctx context.Context, limit int) ([]string, error) {
-	if limit <= 0 {
-		limit = 2000
+	if limit <= 0 || limit > MaxListItemsLimit {
+		limit = MaxListItemsLimit
 	}
 	snap, err := s.getUserSnapshot(ctx)
 	if err != nil {
@@ -1630,6 +1626,14 @@ func (s *FirestoreStore) ListLabels(ctx context.Context) ([]Label, error) {
 			CreatedAt: d.CreatedAt,
 		})
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ni := strings.ToLower(out[i].Name)
+		nj := strings.ToLower(out[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -1650,6 +1654,9 @@ func (s *FirestoreStore) CreateLabel(ctx context.Context, name, color string) (*
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
+	}
+	if utf8.RuneCountInString(name) > maxLabelNameRunes {
+		return nil, fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
 	}
 	c, err := s.col(ctx, "labels")
 	if err != nil {
@@ -1689,6 +1696,9 @@ func (s *FirestoreStore) UpdateLabel(ctx context.Context, id, name, color string
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
+	}
+	if utf8.RuneCountInString(name) > maxLabelNameRunes {
+		return nil, fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
 	}
 	c, err := s.col(ctx, "labels")
 	if err != nil {
@@ -1990,6 +2000,8 @@ func fsSessionDocToScanSession(d fsScanSessionDoc) ScanSession {
 func (s *FirestoreStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSession, error) {
 	if limit <= 0 {
 		limit = 20
+	} else if limit > MaxListScanSessionsLimit {
+		limit = MaxListScanSessionsLimit
 	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {

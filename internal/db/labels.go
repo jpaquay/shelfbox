@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // ListLabels returns all labels with attached item counts.
@@ -57,6 +58,9 @@ func (s *SQLiteStore) CreateLabel(ctx context.Context, name, color string) (*Lab
 	if name == "" {
 		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
 	}
+	if utf8.RuneCountInString(name) > maxLabelNameRunes {
+		return nil, fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
+	}
 	color = normalizeHexColor(color)
 	id := newID()
 	now := nowRFC3339()
@@ -78,6 +82,9 @@ func (s *SQLiteStore) UpdateLabel(ctx context.Context, id, name, color string) (
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
+	}
+	if utf8.RuneCountInString(name) > maxLabelNameRunes {
+		return nil, fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
 	}
 	color = normalizeHexColor(color)
 

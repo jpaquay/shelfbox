@@ -376,6 +376,10 @@ func (s *Server) handleCreateLabel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	if len(body.Name) > maxResourceIDLen || len(body.Color) > maxItemCodeLen {
+		writeError(w, http.StatusBadRequest, "label field exceeds max length")
+		return
+	}
 	lb, err := s.Store.CreateLabel(r.Context(), body.Name, body.Color)
 	if err != nil {
 		writeStoreError(w, err)
@@ -386,12 +390,20 @@ func (s *Server) handleCreateLabel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateLabel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid label id")
+		return
+	}
 	var body struct {
 		Name  string `json:"name"`
 		Color string `json:"color"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.Name) > maxResourceIDLen || len(body.Color) > maxItemCodeLen {
+		writeError(w, http.StatusBadRequest, "label field exceeds max length")
 		return
 	}
 	lb, err := s.Store.UpdateLabel(r.Context(), id, body.Name, body.Color)
@@ -404,6 +416,10 @@ func (s *Server) handleUpdateLabel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteLabel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid label id")
+		return
+	}
 	if err := s.Store.DeleteLabel(r.Context(), id); err != nil {
 		writeStoreError(w, err)
 		return

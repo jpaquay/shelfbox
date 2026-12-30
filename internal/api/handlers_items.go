@@ -281,26 +281,37 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	}
 	filter := db.ItemFilter{
 		Query:         queryStr,
-		LocationID:    locationID,
-		LabelID:       labelID,
-		ItemType:      itemType,
-		ReadingStatus: readingStatus,
-		CoverStatus:   coverStatus,
-		SeriesID:      seriesID,
-		Sort:          sortParam,
+		LocationID:    strings.TrimSpace(locationID),
+		LabelID:       strings.TrimSpace(labelID),
+		ItemType:      strings.ToLower(strings.TrimSpace(itemType)),
+		ReadingStatus: strings.ToLower(strings.TrimSpace(readingStatus)),
+		CoverStatus:   strings.ToLower(strings.TrimSpace(coverStatus)),
+		SeriesID:      strings.TrimSpace(seriesID),
+		Sort:          strings.ToLower(strings.TrimSpace(sortParam)),
 	}
-	if v := q.Get("loaned"); v == "true" || v == "1" {
+	if v := strings.ToLower(strings.TrimSpace(q.Get("loaned"))); v == "true" || v == "1" {
 		b := true
 		filter.Loaned = &b
 	} else if v == "false" || v == "0" {
 		b := false
 		filter.Loaned = &b
 	}
-	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
-		filter.Limit = v
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if v, err := strconv.Atoi(rawLimit); err == nil && v > 0 {
+			if v > db.MaxListItemsLimit {
+				v = db.MaxListItemsLimit
+			}
+			filter.Limit = v
+		} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(rawLimit, "-") {
+			filter.Limit = db.MaxListItemsLimit
+		}
 	}
-	if v, err := strconv.Atoi(q.Get("offset")); err == nil && v >= 0 {
-		filter.Offset = v
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		if v, err := strconv.Atoi(rawOffset); err == nil && v >= 0 {
+			filter.Offset = v
+		} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(rawOffset, "-") {
+			filter.Offset = math.MaxInt
+		}
 	}
 
 	items, total, err := s.Store.ListItems(r.Context(), filter)

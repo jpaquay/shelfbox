@@ -229,6 +229,8 @@ func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c 
 func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSession, error) {
 	if limit <= 0 {
 		limit = 20
+	} else if limit > MaxListScanSessionsLimit {
+		limit = MaxListScanSessionsLimit
 	}
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT
