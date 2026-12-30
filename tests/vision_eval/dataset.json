@@ -1,0 +1,120 @@
+{
+  "schema_version": "1.0",
+  "dataset_name": "shelfbox-bt6-spine-vision-offline",
+  "description": "Deterministic offline evaluation dataset for ShelfBox BT-6 spine-vision batch extraction, schema validation, ISBN checksum enforcement, confidence routing (<0.70 -> needs_review), deduplication, and partial-failure isolation. Zero live API calls, zero personal images, zero PII.",
+  "offline": true,
+  "model_policy": {
+    "live_calls_required": false,
+    "allow_legacy_models": false
+  },
+  "metrics": {
+    "f1_title_match_min": 0.85,
+    "invalid_isbn_rate_max": 0.0,
+    "overlap_duplicate_rate_max": 0.0,
+    "schema_compliance_min": 1.0,
+    "confidence_accept_threshold": 0.70
+  },
+  "eval_cases": [
+    {
+      "id": "blurred_spines",
+      "category": "blurred",
+      "tags": ["confidence_routing", "low_confidence", "offline"],
+      "input": {
+        "fixture_ref": "internal/vision/testdata/synthetic_eval_cases.json#cases[0]",
+        "scenario": "Blurred spines with scores 0.6999 (boundary needs_review), 0.42 (needs_review), and 0.70 (boundary accepted)."
+      },
+      "expected_output": {
+        "total_items": 3,
+        "accepted_count": 1,
+        "needs_review_count": 2,
+        "invalid_isbn_count": 0
+      },
+      "rubric": "Verify strict threshold routing: score < 0.70 routes to needs_review and score >= 0.70 routes to accepted."
+    },
+    {
+      "id": "rotated_tilted_spines",
+      "category": "rotated_tilted",
+      "tags": ["geometry", "isbn_valid", "offline"],
+      "input": {
+        "fixture_ref": "internal/vision/testdata/synthetic_eval_cases.json#cases[1]",
+        "scenario": "Rotated/tilted classic public-domain book spines with valid ISBN-13."
+      },
+      "expected_output": {
+        "total_items": 3,
+        "accepted_count": 2,
+        "needs_review_count": 1,
+        "valid_isbns": ["9780140449136"]
+      },
+      "rubric": "All bounding boxes remain clamped to [0,1000] with positive area; valid ISBN-13 is normalized and retained."
+    },
+    {
+      "id": "overlapping_multispine_dedup",
+      "category": "multispine_overlap",
+      "tags": ["deduplication", "diacritics", "nfd", "offline"],
+      "input": {
+        "fixture_ref": "internal/vision/testdata/synthetic_eval_cases.json#cases[2]",
+        "scenario": "Three pairs of overlapping detections differing by confidence, punctuation, completeness, and NFD vs NFC diacritics."
+      },
+      "expected_output": {
+        "total_items": 3,
+        "accepted_count": 3,
+        "needs_review_count": 0,
+        "overlap_duplicates": 0
+      },
+      "rubric": "Collapse overlapping detections to 3 canonical items keeping the highest-confidence and most-complete entry with merged metadata."
+    },
+    {
+      "id": "low_light_noisy_fenced",
+      "category": "low_light_noisy",
+      "tags": ["markdown_fence", "placeholders", "offline"],
+      "input": {
+        "fixture_ref": "internal/vision/testdata/synthetic_eval_cases.json#cases[3]",
+        "scenario": "Uppercase JSON markdown fence with CRLF line endings, missing title fallback to raw_spine_text, and placeholder noise entries."
+      },
+      "expected_output": {
+        "total_items": 2,
+        "accepted_count": 1,
+        "needs_review_count": 1,
+        "expected_warning_codes": ["placeholder_filtered"]
+      },
+      "rubric": "Safely strip markdown fences without panicking, fall back empty titles to raw_spine_text, and filter placeholder entries."
+    },
+    {
+      "id": "hallucinated_isbns",
+      "category": "hallucinated_isbn",
+      "tags": ["isbn_checksum", "hallucination_guard", "offline"],
+      "input": {
+        "fixture_ref": "internal/vision/testdata/synthetic_eval_cases.json#cases[4]",
+        "scenario": "Mix of invalid ISBN-13/ISBN-10 checksums and valid ISBN-10X/ISBN-13 identifiers."
+      },
+      "expected_output": {
+        "total_items": 4,
+        "accepted_count": 4,
+        "needs_review_count": 0,
+        "invalid_isbn_count": 0,
+        "valid_isbns": ["080442957X", "9791032701232"],
+        "expected_warning_codes": ["invalid_isbn"]
+      },
+      "rubric": "Strip hallucinated/invalid-checksum ISBNs with warning code invalid_isbn while preserving checksum-valid identifiers."
+    },
+    {
+      "id": "partial_failure_batch",
+      "category": "partial_failure",
+      "tags": ["retry", "isolation", "batch", "offline"],
+      "input": {
+        "fixture_ref": "internal/vision/testdata/synthetic_eval_cases.json#batch_case",
+        "scenario": "Four-item batch with transient 429 retry success, permanent 400 error, exhausted 503 error, and overlapping healthy item."
+      },
+      "expected_output": {
+        "succeeded_items": 2,
+        "failed_items": 2,
+        "total_retries": 4,
+        "partial_failure": true,
+        "deduplicated_count": 3,
+        "accepted_count": 2,
+        "needs_review_count": 1
+      },
+      "rubric": "Retry transient errors up to MaxAttempts using injected sleep hook, isolate failures per item, and deduplicate overlapping results."
+    }
+  ]
+}

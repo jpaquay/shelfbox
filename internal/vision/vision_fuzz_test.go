@@ -123,3 +123,74 @@ func FuzzTileGeometry(f *testing.F) {
 		}
 	})
 }
+
+func FuzzParseVisionResponse(f *testing.F) {
+	seeds := []string{
+		"",
+		"```",
+		"```json",
+		"```json\n{\"items\":[]}\n```",
+		"```JSON\r\n{\"items\":[{\"box_2d\":[10,20,300,90],\"title\":\"Dune\",\"isbn\":\"978-0-441-17271-9\",\"confidence\":\"high\",\"confidence_score\":0.70}]}\r\n```",
+		"```json\n{\"items\":[{\"box_2d\":[10,20,300,90],\"title\":\"Blurry\",\"isbn\":\"978-2-203-00101-9\",\"confidence\":\"medium\",\"confidence_score\":0.6999}]}",
+		"```json\n{\"items\":[]}\n```\ntrailing",
+		`[{"title":"ArrayRoot","box_2d":[0,0,10,10]}]`,
+		`{"items":null}`,
+		`{"items":[{"box_2d":[1,2,3],"title":"BadBox"}]}`,
+		`{"items":[{"box_2d":[10,10,200,100],"title":"BadConf","confidence_score":1.5}]}`,
+		`{"items":[{"box_2d":[10,10,200,100],"title":"NegConf","confidence_score":-0.5}]}`,
+		"\x00\xff```json\n{\"items\":",
+	}
+	for _, s := range seeds {
+		f.Add(s, 0.70)
+	}
+
+	f.Fuzz(func(t *testing.T, raw string, conf float64) {
+		_ = cleanJSONFence(raw)
+
+		clamped, ok := ClampConfidence(conf)
+		if math.IsNaN(clamped) || math.IsInf(clamped, 0) || clamped < 0 || clamped > 1 {
+			t.Fatalf("ClampConfidence(%v) out of range: %v", conf, clamped)
+		}
+		status := RouteByConfidence(conf)
+		if (!ok || clamped < ConfidenceAcceptThreshold) && status != ReviewStatusNeedsReview {
+			t.Fatalf("RouteByConfidence(%v) = %q, want %q", conf, status, ReviewStatusNeedsReview)
+		}
+		if ok && clamped >= ConfidenceAcceptThreshold && status != ReviewStatusAccepted {
+			t.Fatalf("RouteByConfidence(%v) = %q, want %q", conf, status, ReviewStatusAccepted)
+		}
+
+		res, err := ParseVisionResponseStrict(raw)
+		if err != nil {
+			return
+		}
+		for i, rd := range res.Items {
+			b := rd.Book
+			for j, c := range b.Box2D {
+				if c < 0 || c > 1000 {
+					t.Fatalf("item[%d].Box2D[%d]=%d out of [0,1000]", i, j, c)
+				}
+			}
+			if b.Box2D[2] <= b.Box2D[0] || b.Box2D[3] <= b.Box2D[1] {
+				t.Fatalf("item[%d] degenerate box %v", i, b.Box2D)
+			}
+			if b.ISBN != "" {
+				if len(b.ISBN) == 13 && !IsValidISBN13(b.ISBN) {
+					t.Fatalf("item[%d] invalid ISBN-13 %q", i, b.ISBN)
+				} else if len(b.ISBN) == 10 && !IsValidISBN10(b.ISBN) {
+					t.Fatalf("item[%d] invalid ISBN-10 %q", i, b.ISBN)
+				} else if len(b.ISBN) != 10 && len(b.ISBN) != 13 {
+					t.Fatalf("item[%d] unexpected ISBN length %q", i, b.ISBN)
+				}
+			}
+			if math.IsNaN(rd.ConfidenceScore) || math.IsInf(rd.ConfidenceScore, 0) || rd.ConfidenceScore < 0 || rd.ConfidenceScore > 1 {
+				t.Fatalf("item[%d] invalid confidence score %v", i, rd.ConfidenceScore)
+			}
+			if rd.ReviewStatus != ReviewStatusAccepted && rd.ReviewStatus != ReviewStatusNeedsReview {
+				t.Fatalf("item[%d] invalid review status %q", i, rd.ReviewStatus)
+			}
+			if rd.ConfidenceScore < ConfidenceAcceptThreshold && rd.ReviewStatus != ReviewStatusNeedsReview {
+				t.Fatalf("item[%d] low confidence %.4f auto-accepted", i, rd.ConfidenceScore)
+			}
+		}
+	})
+}
