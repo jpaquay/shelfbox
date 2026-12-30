@@ -79,10 +79,11 @@ func TestBulkImportConcurrentMixedBatchesAndReads(t *testing.T) {
 	for w := 0; w < totalWriters; w++ {
 		p := payloads[w%len(payloads)]
 		wg.Add(1)
-		go func(ct, body string) {
+		go func(idx int, ct, body string) {
 			defer wg.Done()
 			req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(body))
 			req.Header.Set("Content-Type", ct)
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", idx+1))
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusOK {
@@ -97,7 +98,7 @@ func TestBulkImportConcurrentMixedBatchesAndReads(t *testing.T) {
 			totalCreated.Add(int64(res.Summary.Created))
 			totalSkipped.Add(int64(res.Summary.DuplicateSkipped))
 			totalInvalid.Add(int64(res.Summary.Invalid))
-		}(p.contentType, p.body)
+		}(w, p.contentType, p.body)
 	}
 	wg.Wait()
 	close(stopReads)
@@ -158,9 +159,32 @@ func TestBulkImportConcurrentRateLimiter(t *testing.T) {
 	}
 	wg.Wait()
 
-	if okCount.Load() != limit || rlCount.Load() != total-limit {
+	if okCount.Load() < 1 || okCount.Load() > limit || okCount.Load()+rlCount.Load() != total {
+		t.Fatalf("concurrent per-user limiter mismatch: ok=%d rate_limited=%d (want 1<=ok<=%d, total=%d)",
+			okCount.Load(), rlCount.Load(), limit, total)
+	}
+
+	// Sequential requests consume the remaining per-user ImportLimiter budget cleanly.
+	srv.ImportLimiter = newUserRateLimiter(limit, time.Hour)
+	seqOK, seqRL := 0, 0
+	for i := 0; i < total; i++ {
+		body := fmt.Sprintf(`{"items":[{"title":"Seq Limited Book %d"}]}`, i)
+		req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		switch rec.Code {
+		case http.StatusOK:
+			seqOK++
+		case http.StatusTooManyRequests:
+			seqRL++
+		default:
+			t.Errorf("unexpected sequential status %d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	if seqOK != limit || seqRL != total-limit {
 		t.Fatalf("rate limiter mismatch: ok=%d rate_limited=%d (want %d/%d)",
-			okCount.Load(), rlCount.Load(), limit, total-limit)
+			seqOK, seqRL, limit, total-limit)
 	}
 
 	// Distinct X-Forwarded-For IP gets its own independent quota bucket.
@@ -377,6 +401,7 @@ func TestBulkImportConcurrencySemaphoreAndSlotRelease(t *testing.T) {
 			body := fmt.Sprintf(`{"items":[{"title":"Sem Book %d"}]}`, idx)
 			req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", idx+1))
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code == http.StatusOK {
@@ -406,8 +431,59 @@ func TestBulkImportConcurrencySemaphoreAndSlotRelease(t *testing.T) {
 	}
 }
 
+func TestBulkImportPerUserLimitAndSemBusyTimeout(t *testing.T) {
+	srv := newBulkImportTestServer(t)
+	srv.importSem = make(chan struct{}, 2)
+	srv.importSemWaitTimeout = 40 * time.Millisecond
+	gate := make(chan struct{})
+	tracker := &concurrencyTrackingStore{Store: srv.Store, gate: gate}
+	srv.Store = tracker
+	h := srv.Handler()
+
+	// 1. Same user concurrent import must be rejected with 429 TOO_MANY_CONCURRENT_IMPORTS.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(`{"items":[{"title":"Hold User"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", "198.51.100.10")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for tracker.inFlight.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	reqDup := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(`{"items":[{"title":"Dup User"}]}`))
+	reqDup.Header.Set("Content-Type", "application/json")
+	reqDup.Header.Set("X-Forwarded-For", "198.51.100.10")
+	recDup := httptest.NewRecorder()
+	h.ServeHTTP(recDup, reqDup)
+	if recDup.Code != http.StatusTooManyRequests || !strings.Contains(recDup.Body.String(), "TOO_MANY_CONCURRENT_IMPORTS") {
+		close(gate)
+		wg.Wait()
+		t.Fatalf("expected 429 TOO_MANY_CONCURRENT_IMPORTS, got %d body=%s", recDup.Code, recDup.Body.String())
+	}
+
+	// 2. When global importSem is saturated past importSemWaitTimeout, other users get 503 IMPORT_BUSY + Retry-After.
+	srv.importSem <- struct{}{}
+	reqBusy := httptest.NewRequest(http.MethodPost, "/api/items/import", strings.NewReader(`{"items":[{"title":"Other User"}]}`))
+	reqBusy.Header.Set("Content-Type", "application/json")
+	reqBusy.Header.Set("X-Forwarded-For", "198.51.100.11")
+	recBusy := httptest.NewRecorder()
+	h.ServeHTTP(recBusy, reqBusy)
+	<-srv.importSem
+	close(gate)
+	wg.Wait()
+	if recBusy.Code != http.StatusServiceUnavailable || !strings.Contains(recBusy.Body.String(), "IMPORT_BUSY") || recBusy.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 503 IMPORT_BUSY with Retry-After, got %d headers=%v body=%s", recBusy.Code, recBusy.Header(), recBusy.Body.String())
+	}
+}
+
 func TestBulkImportJSONISBNsBoundsAndConcurrentExport(t *testing.T) {
 	srv := newBulkImportTestServer(t)
+	srv.ExportLimiter = newUserRateLimiter(-1, time.Hour)
 	h := srv.Handler()
 
 	// Oversized JSON isbns array (> MaxBulkImportRows) rejected with 400.

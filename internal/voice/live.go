@@ -447,12 +447,9 @@ func (s *Service) acquireWSConnSlot(uid string) (func(), bool) {
 }
 
 func (s *Service) isTrustedWSOrigin(r *http.Request) bool {
-	if len(s.cfg.AllowedOriginPatterns) == 0 {
-		return true
-	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		return false
+		return len(s.cfg.AllowedOriginPatterns) == 0
 	}
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
@@ -466,6 +463,9 @@ func (s *Service) isTrustedWSOrigin(r *http.Request) bool {
 	isTLS := r.TLS != nil || strings.EqualFold(proto, "https")
 	if isTLS && u.Scheme != "https" {
 		return false
+	}
+	if len(s.cfg.AllowedOriginPatterns) == 0 {
+		return strings.EqualFold(u.Host, r.Host)
 	}
 	for _, pat := range s.cfg.AllowedOriginPatterns {
 		if strings.EqualFold(u.Host, pat) {

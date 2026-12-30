@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/db"
 	"github.com/jpaquay/shelfbox/internal/enrich"
@@ -409,7 +410,7 @@ func TestHandleLookupAndQuickIdentify(t *testing.T) {
 	}{
 		{vision.ErrMissingAPIKey, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED"},
 		{vision.ErrNoBooksDetected, http.StatusUnprocessableEntity, "NO_BOOKS_DETECTED"},
-		{errors.New("upstream timeout"), http.StatusBadGateway, "upstream timeout"},
+		{errors.New("upstream timeout"), http.StatusBadGateway, "vision identification failed"},
 	} {
 		srvErr := NewServer(
 			config.Config{AuthMode: "none", MaxUploadMB: 5, AllowServerGeminiKey: true, GeminiAPIKey: "fake-srv-key"},
@@ -824,3 +825,115 @@ func TestExportEscapingQuotesNewlinesUnicodeAndRace(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestPass2MetaSecurityRegressions(t *testing.T) {
+	// 1. P2-M4: pipe, fullwidth pipe, and invalid leading UTF-8 bytes before formula prefixes.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"|cmd|'/C calc'!A0", "'|cmd|'/C calc'!A0"},
+		{"\uff5ccmd", "'\uff5ccmd"},
+		{" \t|calc", "' \t|calc"},
+		{"\xff=1+1", "'\xff=1+1"},
+		{"\xc0\xaf+1", "'\xc0\xaf+1"},
+		{"normal title", "normal title"},
+	} {
+		if got := sanitizeCSVCell(tc.in); got != tc.want {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. P2-M5, P2-M6, P2-L1, P2-L3, P2-L4, P2-L5 on API handlers.
+	store := openTestAPIStore(t)
+	srv := NewServer(config.Config{
+		AuthMode:             "firebase",
+		AllowServerGeminiKey: true,
+		GeminiAPIKey:         "srv-key",
+		DataDir:              t.TempDir(),
+	}, store, failingAnalyzer{err: errors.New("secret upstream internal host:1234")}, nil, nil)
+
+	// P2-L1: location ID and field length bounds.
+	reqBadLoc := httptest.NewRequest(http.MethodPost, "/api/locations", strings.NewReader(`{"name":"`+strings.Repeat("a", maxLocationNameLen+1)+`"}`))
+	recBadLoc := httptest.NewRecorder()
+	srv.handleCreateLocation(recBadLoc, reqBadLoc)
+	if recBadLoc.Code != http.StatusBadRequest {
+		t.Fatalf("oversized location name = %d, want 400", recBadLoc.Code)
+	}
+	reqBadLocID := httptest.NewRequest(http.MethodDelete, "/api/locations/bad%20id", nil)
+	reqBadLocID.SetPathValue("id", "bad id")
+	recBadLocID := httptest.NewRecorder()
+	srv.handleDeleteLocation(recBadLocID, reqBadLocID)
+	if recBadLocID.Code != http.StatusBadRequest {
+		t.Fatalf("invalid location id = %d, want 400", recBadLocID.Code)
+	}
+
+	// P2-L5: preferred_language validation.
+	reqBadLang := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"preferred_language":"not a valid lang tag!!!"}`))
+	recBadLang := httptest.NewRecorder()
+	srv.handlePutSettings(recBadLang, reqBadLang)
+	if recBadLang.Code != http.StatusBadRequest || !strings.Contains(recBadLang.Body.String(), "INVALID_LANGUAGE") {
+		t.Fatalf("invalid preferred_language = %d body=%s", recBadLang.Code, recBadLang.Body.String())
+	}
+
+	// P2-M6: lookup query bounds and rate limiter.
+	reqLongLookup := httptest.NewRequest(http.MethodGet, "/api/lookup?title="+strings.Repeat("x", maxQueryParamLen+1), nil)
+	recLongLookup := httptest.NewRecorder()
+	srv.handleLookup(recLongLookup, reqLongLookup)
+	if recLongLookup.Code != http.StatusBadRequest {
+		t.Fatalf("oversized lookup title = %d, want 400", recLongLookup.Code)
+	}
+	srv.LookupLimiter = newUserRateLimiter(1, time.Minute)
+	recL1 := httptest.NewRecorder()
+	srv.handleLookup(recL1, httptest.NewRequest(http.MethodGet, "/api/lookup?title=ok", nil))
+	recL2 := httptest.NewRecorder()
+	srv.handleLookup(recL2, httptest.NewRequest(http.MethodGet, "/api/lookup?title=ok", nil))
+	if recL1.Code != http.StatusOK || recL2.Code != http.StatusTooManyRequests {
+		t.Fatalf("lookup limiter = (%d,%d), want (200,429)", recL1.Code, recL2.Code)
+	}
+
+	// P2-M6: export rate limiter.
+	srv.ExportLimiter = newUserRateLimiter(1, time.Hour)
+	recE1 := httptest.NewRecorder()
+	srv.handleExportCSV(recE1, httptest.NewRequest(http.MethodGet, "/api/export/csv", nil))
+	recE2 := httptest.NewRecorder()
+	srv.handleExportJSON(recE2, httptest.NewRequest(http.MethodGet, "/api/export/json", nil))
+	if recE1.Code != http.StatusOK || recE2.Code != http.StatusTooManyRequests {
+		t.Fatalf("export limiter = (%d,%d), want (200,429)", recE1.Code, recE2.Code)
+	}
+
+	// P2-M5: handleQuickIdentify does not leak raw vision error text.
+	ct, body := buildMultipartBytes(t, "image", "cover.jpg", makeTinyJPEG(t, 16, 16, 1))
+	reqQI := httptest.NewRequest(http.MethodPost, "/api/quick-identify", bytes.NewReader(body))
+	reqQI.Header.Set("Content-Type", ct)
+	reqQI = reqQI.WithContext(verifiedUserCtx("u-qi", "qi@example.com"))
+	recQI := httptest.NewRecorder()
+	srv.handleQuickIdentify(recQI, reqQI)
+	if recQI.Code != http.StatusBadGateway || strings.Contains(recQI.Body.String(), "secret upstream") {
+		t.Fatalf("quick-identify leaked or wrong status: %d body=%s", recQI.Code, recQI.Body.String())
+	}
+
+	// P2-L3: unverified email rejected on handleEnrichMissing when using server key.
+	srv.Enrich = &enrich.Service{}
+	unverifiedCtx := auth.WithUser(db.WithUserID(context.Background(), "u-unver"), &auth.User{UID: "u-unver", Email: "u@example.com", EmailVerified: false})
+	reqEM := httptest.NewRequest(http.MethodPost, "/api/enrich/missing", nil).WithContext(unverifiedCtx)
+	recEM := httptest.NewRecorder()
+	srv.handleEnrichMissing(recEM, reqEM)
+	if recEM.Code != http.StatusForbidden || !strings.Contains(recEM.Body.String(), "EMAIL_NOT_VERIFIED") {
+		t.Fatalf("unverified enrich/missing = %d body=%s, want 403 EMAIL_NOT_VERIFIED", recEM.Code, recEM.Body.String())
+	}
+
+	// P2-L4: non-sqlite backend returns 501 before creating backup temp dirs.
+	srvNonSQLite := NewServer(config.Config{DataDir: "/nonexistent/readonly/path"}, &nonSQLiteBackendStore{Store: store}, nil, nil, nil)
+	recBk := httptest.NewRecorder()
+	srvNonSQLite.handleBackupDB(recBk, httptest.NewRequest(http.MethodGet, "/api/backup/db", nil))
+	if recBk.Code != http.StatusNotImplemented {
+		t.Fatalf("non-sqlite backup = %d body=%s, want 501", recBk.Code, recBk.Body.String())
+	}
+}
+
+type nonSQLiteBackendStore struct {
+	db.Store
+}
+
+func (n *nonSQLiteBackendStore) Backend() string { return "firestore" }

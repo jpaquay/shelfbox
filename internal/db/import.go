@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
+	"cloud.google.com/go/firestore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -170,6 +172,26 @@ func preferredISBN(isbn10, isbn13 string) string {
 	return isbn10
 }
 
+func validateImportCoverURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 2048 {
+		return "", fmt.Errorf("invalid cover_source_url")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid cover_source_url")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
+		return "", fmt.Errorf("invalid cover_source_url")
+	}
+	return trimmed, nil
+}
+
 func prepareImportItem(row ImportItemRow, fallbackLine int) (line int, in ItemInput, isbn10, isbn13 string, errMsg string) {
 	line = row.Line
 	if line < 1 {
@@ -188,9 +210,23 @@ func prepareImportItem(row ImportItemRow, fallbackLine int) (line int, in ItemIn
 			return line, in, "", "", "isbn or title is required"
 		}
 	}
+	coverURL, coverErr := validateImportCoverURL(in.CoverSourceURL)
+	if coverErr != nil {
+		return line, in, isbn10, isbn13, coverErr.Error()
+	}
 	in.Title = title
+	in.Subtitle = truncateRunes(in.Subtitle, maxItemTitleRunes)
+	in.SeriesName = truncateRunes(in.SeriesName, maxItemMetaRunes)
+	in.VolumeNumber = truncateRunes(in.VolumeNumber, 64)
+	in.Authors = truncateRunes(in.Authors, maxItemMetaRunes)
+	in.Illustrators = truncateRunes(in.Illustrators, maxItemMetaRunes)
+	in.Publisher = truncateRunes(in.Publisher, maxItemMetaRunes)
 	in.ISBN10 = isbn10
 	in.ISBN13 = isbn13
+	in.Language = strings.ToLower(truncateRunes(in.Language, 16))
+	in.Summary = truncateRunes(in.Summary, maxItemSummaryRunes)
+	in.Notes = truncateRunes(in.Notes, maxItemNotesRunes)
+	in.LocationID = strings.TrimSpace(in.LocationID)
 	in.ItemType = normalizeItemType(in.ItemType)
 	in.ReadingStatus = normalizeReadingStatus(in.ReadingStatus)
 	if in.Rating < 0 {
@@ -198,9 +234,16 @@ func prepareImportItem(row ImportItemRow, fallbackLine int) (line int, in ItemIn
 	} else if in.Rating > 5 {
 		in.Rating = 5
 	}
-	if strings.TrimSpace(in.EnrichStatus) == "" {
+	in.LoanedTo = truncateRunes(in.LoanedTo, maxItemMetaRunes)
+	in.LoanedAt = truncateRunes(in.LoanedAt, 64)
+	in.LoanDueAt = truncateRunes(in.LoanDueAt, 64)
+	in.CoverSourceURL = coverURL
+	in.EnrichStatus = truncateRunes(in.EnrichStatus, 32)
+	if in.EnrichStatus == "" {
 		in.EnrichStatus = "pending"
 	}
+	in.ScanCandidateID = truncateRunes(in.ScanCandidateID, 128)
+	in.LabelIDs = dedupCleanLabelIDs(in.LabelIDs)
 	return line, in, isbn10, isbn13, ""
 }
 
@@ -273,8 +316,22 @@ func firestoreImportDocID(isbn10, isbn13 string) string {
 	return newID()
 }
 
+func validateImportRefs(locID string, labelIDs []string, validLocs, validLabels map[string]bool) string {
+	if locID != "" && !validLocs[locID] {
+		return "invalid location_id"
+	}
+	for _, lid := range labelIDs {
+		if !validLabels[lid] {
+			return "invalid label_id"
+		}
+	}
+	return ""
+}
+
 // BulkImportItems validates and inserts a bounded batch of items into SQLite,
 // suppressing duplicate ISBNs (both existing records and earlier rows in the same batch).
+// Rows referencing unknown location_id, label_id, or scan_candidate_id are marked invalid
+// instead of aborting the entire batch on a foreign-key violation.
 func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow) (BulkImportResult, error) {
 	if len(rows) > MaxBulkImportRows {
 		return BulkImportResult{}, fmt.Errorf("%w: import batch exceeds maximum of %d rows", ErrInvalid, MaxBulkImportRows)
@@ -312,6 +369,67 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 	}
 	_ = existingRows.Close()
 
+	validLocs := make(map[string]bool)
+	locRows, err := tx.QueryContext(ctx, `SELECT id FROM locations`)
+	if err != nil {
+		return BulkImportResult{}, err
+	}
+	for locRows.Next() {
+		var id string
+		if err := locRows.Scan(&id); err != nil {
+			_ = locRows.Close()
+			return BulkImportResult{}, err
+		}
+		validLocs[id] = true
+	}
+	if err := locRows.Err(); err != nil {
+		_ = locRows.Close()
+		return BulkImportResult{}, err
+	}
+	_ = locRows.Close()
+
+	validLabels := make(map[string]bool)
+	lblRows, err := tx.QueryContext(ctx, `SELECT id FROM labels`)
+	if err != nil {
+		return BulkImportResult{}, err
+	}
+	for lblRows.Next() {
+		var id string
+		if err := lblRows.Scan(&id); err != nil {
+			_ = lblRows.Close()
+			return BulkImportResult{}, err
+		}
+		validLabels[id] = true
+	}
+	if err := lblRows.Err(); err != nil {
+		_ = lblRows.Close()
+		return BulkImportResult{}, err
+	}
+	_ = lblRows.Close()
+
+	type cachedSeries struct {
+		id        string
+		publisher string
+	}
+	seriesByLower := make(map[string]cachedSeries)
+	serRows, err := tx.QueryContext(ctx, `SELECT id, name, publisher FROM series`)
+	if err != nil {
+		return BulkImportResult{}, err
+	}
+	for serRows.Next() {
+		var id, name, pub string
+		if err := serRows.Scan(&id, &name, &pub); err != nil {
+			_ = serRows.Close()
+			return BulkImportResult{}, err
+		}
+		seriesByLower[strings.ToLower(strings.TrimSpace(name))] = cachedSeries{id: id, publisher: pub}
+	}
+	if err := serRows.Err(); err != nil {
+		_ = serRows.Close()
+		return BulkImportResult{}, err
+	}
+	_ = serRows.Close()
+
 	now := nowRFC3339()
 	createdAny := false
 	for idx, row := range rows {
@@ -322,10 +440,36 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 				Line:   line,
 				Status: ImportStatusInvalid,
 				ISBN:   pref,
-				Title:  strings.TrimSpace(row.Input.Title),
+				Title:  truncateRunes(row.Input.Title, maxItemTitleRunes),
 				Reason: errMsg,
 			})
 			continue
+		}
+		if refErr := validateImportRefs(in.LocationID, in.LabelIDs, validLocs, validLabels); refErr != "" {
+			recordBulkResult(&res, ImportRowResult{
+				Line:   line,
+				Status: ImportStatusInvalid,
+				ISBN:   pref,
+				Title:  in.Title,
+				Reason: refErr,
+			})
+			continue
+		}
+		if in.ScanCandidateID != "" {
+			var found int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_candidates WHERE id = ?`, in.ScanCandidateID).Scan(&found); err != nil {
+				return BulkImportResult{}, err
+			}
+			if found == 0 {
+				recordBulkResult(&res, ImportRowResult{
+					Line:   line,
+					Status: ImportStatusInvalid,
+					ISBN:   pref,
+					Title:  in.Title,
+					Reason: "invalid scan_candidate_id",
+				})
+				continue
+			}
 		}
 		if dupID, dup := findDuplicateISBN(by13, by10, isbn10, isbn13); dup {
 			recordBulkResult(&res, ImportRowResult{
@@ -339,11 +483,30 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 			continue
 		}
 
-		seriesName := truncateRunes(in.SeriesName, maxItemMetaRunes)
-		publisher := truncateRunes(in.Publisher, maxItemMetaRunes)
-		seriesID, err := s.ensureSeriesTx(ctx, tx, seriesName, in.ItemType, publisher)
-		if err != nil {
-			return BulkImportResult{}, err
+		seriesID := ""
+		if in.SeriesName != "" {
+			lower := strings.ToLower(in.SeriesName)
+			if existing, ok := seriesByLower[lower]; ok {
+				seriesID = existing.id
+				if in.Publisher != "" && existing.publisher == "" {
+					if _, uErr := tx.ExecContext(ctx,
+						`UPDATE series SET publisher = ?, updated_at = ? WHERE id = ?`,
+						in.Publisher, now, seriesID,
+					); uErr == nil {
+						existing.publisher = in.Publisher
+						seriesByLower[lower] = existing
+					}
+				}
+			} else {
+				seriesID = newID()
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO series(id, name, item_type, publisher, created_at, updated_at)
+					VALUES (?, ?, ?, ?, ?, ?)
+				`, seriesID, in.SeriesName, in.ItemType, in.Publisher, now, now); err != nil {
+					return BulkImportResult{}, err
+				}
+				seriesByLower[lower] = cachedSeries{id: seriesID, publisher: in.Publisher}
+			}
 		}
 
 		id := newID()
@@ -363,30 +526,30 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 		`,
 			id,
 			in.Title,
-			truncateRunes(in.Subtitle, maxItemTitleRunes),
+			in.Subtitle,
 			in.ItemType,
 			nullIfEmpty(seriesID),
-			seriesName,
-			truncateRunes(in.VolumeNumber, 64),
+			in.SeriesName,
+			in.VolumeNumber,
 			volSortVal,
-			truncateRunes(in.Authors, maxItemMetaRunes),
-			truncateRunes(in.Illustrators, maxItemMetaRunes),
-			publisher,
+			in.Authors,
+			in.Illustrators,
+			in.Publisher,
 			in.PublishedYear,
 			isbn10,
 			isbn13,
-			strings.ToLower(truncateRunes(in.Language, 16)),
+			in.Language,
 			in.PageCount,
-			truncateRunes(in.Summary, maxItemSummaryRunes),
-			truncateRunes(in.Notes, maxItemNotesRunes),
-			nullIfEmpty(strings.TrimSpace(in.LocationID)),
+			in.Summary,
+			in.Notes,
+			nullIfEmpty(in.LocationID),
 			in.ReadingStatus,
 			in.Rating,
-			truncateRunes(in.LoanedTo, maxItemMetaRunes),
-			strings.TrimSpace(in.LoanedAt),
-			strings.TrimSpace(in.LoanDueAt),
-			truncateRunes(in.CoverSourceURL, 2048),
-			strings.TrimSpace(in.EnrichStatus),
+			in.LoanedTo,
+			in.LoanedAt,
+			in.LoanDueAt,
+			in.CoverSourceURL,
+			in.EnrichStatus,
 			nullIfEmpty(in.ScanCandidateID),
 			now,
 			now,
@@ -420,8 +583,14 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 }
 
 // BulkImportItems validates and inserts a bounded batch of items into Firestore,
-// suppressing duplicate ISBNs against existing tenant items, earlier rows in the batch,
-// and concurrent retries via deterministic document IDs with Create().
+// suppressing duplicate ISBNs against a fresh tenant item ISBN scan, earlier rows in the batch,
+// and concurrent retries via deterministic document IDs ("isbn-<isbn>") with Create().
+//
+// Invariants / Tradeoffs:
+//   - Rows without an ISBN receive random UUID document IDs and are NOT idempotent across retries
+//     after a partial mid-batch RPC failure.
+//   - UpdateItem does not rename existing "isbn-*" document IDs; callers editing an imported item's
+//     ISBN should treat the document ID as an immutable import key.
 func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemRow) (BulkImportResult, error) {
 	if len(rows) > MaxBulkImportRows {
 		return BulkImportResult{}, fmt.Errorf("%w: import batch exceeds maximum of %d rows", ErrInvalid, MaxBulkImportRows)
@@ -441,15 +610,118 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 		return res, nil
 	}
 
-	snap, err := s.getUserSnapshot(ctx)
-	if err != nil {
-		return BulkImportResult{}, err
-	}
+	var (
+		by13          map[string]string
+		by10          map[string]string
+		validLocs     map[string]bool
+		validLabels   map[string]bool
+		seriesByLower map[string]string
+		err           error
+	)
+	if s.client != nil && s.snapshotLoader == nil {
+		// Bypass the 60s per-instance snapshot cache so multi-instance imports see fresh ISBNs,
+		// locations, labels, and series.
+		itemsCol, cErr := s.col(ctx, "items")
+		if cErr != nil {
+			return BulkImportResult{}, cErr
+		}
+		itemSnaps, gErr := itemsCol.Select("id", "isbn10", "isbn13").Documents(ctx).GetAll()
+		if gErr != nil {
+			return BulkImportResult{}, gErr
+		}
+		by13 = make(map[string]string, len(itemSnaps))
+		by10 = make(map[string]string, len(itemSnaps))
+		for _, ds := range itemSnaps {
+			var partial struct {
+				ID     string `firestore:"id"`
+				ISBN10 string `firestore:"isbn10"`
+				ISBN13 string `firestore:"isbn13"`
+			}
+			if dErr := ds.DataTo(&partial); dErr != nil {
+				return BulkImportResult{}, dErr
+			}
+			if partial.ID == "" {
+				partial.ID = ds.Ref.ID
+			}
+			indexExistingISBNs(by13, by10, partial.ID, partial.ISBN10, partial.ISBN13)
+		}
 
-	by13 := make(map[string]string, len(snap.items))
-	by10 := make(map[string]string, len(snap.items))
-	for _, d := range snap.items {
-		indexExistingISBNs(by13, by10, d.ID, d.ISBN10, d.ISBN13)
+		locs, lErr := s.loadLocations(ctx)
+		if lErr != nil {
+			return BulkImportResult{}, lErr
+		}
+		validLocs = make(map[string]bool, len(locs))
+		for _, l := range locs {
+			validLocs[l.ID] = true
+		}
+
+		labels, lbErr := s.loadLabels(ctx)
+		if lbErr != nil {
+			return BulkImportResult{}, lbErr
+		}
+		validLabels = make(map[string]bool, len(labels))
+		for _, lb := range labels {
+			validLabels[lb.ID] = true
+		}
+
+		serCol, sErr := s.col(ctx, "series")
+		if sErr != nil {
+			return BulkImportResult{}, sErr
+		}
+		serSnaps, ssErr := serCol.Select("id", "name", "name_lower").Documents(ctx).GetAll()
+		if ssErr != nil {
+			return BulkImportResult{}, ssErr
+		}
+		seriesByLower = make(map[string]string, len(serSnaps))
+		for _, ds := range serSnaps {
+			var sd struct {
+				ID        string `firestore:"id"`
+				Name      string `firestore:"name"`
+				NameLower string `firestore:"name_lower"`
+			}
+			if dErr := ds.DataTo(&sd); dErr != nil {
+				return BulkImportResult{}, dErr
+			}
+			sid := sd.ID
+			if sid == "" {
+				sid = ds.Ref.ID
+			}
+			key := strings.ToLower(strings.TrimSpace(sd.NameLower))
+			if key == "" {
+				key = strings.ToLower(strings.TrimSpace(sd.Name))
+			}
+			if key != "" {
+				seriesByLower[key] = sid
+			}
+		}
+	} else {
+		snap, sErr := s.getUserSnapshot(ctx)
+		if sErr != nil {
+			return BulkImportResult{}, sErr
+		}
+		by13 = make(map[string]string, len(snap.items))
+		by10 = make(map[string]string, len(snap.items))
+		for _, d := range snap.items {
+			indexExistingISBNs(by13, by10, d.ID, d.ISBN10, d.ISBN13)
+		}
+		validLocs = make(map[string]bool, len(snap.locations))
+		for _, l := range snap.locations {
+			validLocs[l.ID] = true
+		}
+		validLabels = make(map[string]bool, len(snap.labels))
+		for _, lb := range snap.labels {
+			validLabels[lb.ID] = true
+		}
+		seriesByLower = make(map[string]string, len(snap.series))
+		for _, sr := range snap.series {
+			key := strings.ToLower(strings.TrimSpace(sr.NameLower))
+			if key == "" {
+				key = strings.ToLower(strings.TrimSpace(sr.Name))
+			}
+			if key != "" {
+				seriesByLower[key] = sr.ID
+			}
+		}
 	}
 
 	now := nowRFC3339()
@@ -459,6 +731,15 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 			s.invalidateUser(ctx)
 		}
 	}()
+
+	type pendingWrite struct {
+		resultIdx int
+		line      int
+		pref      string
+		doc       fsItemDoc
+	}
+	var writes []pendingWrite
+
 	for idx, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return BulkImportResult{}, err
@@ -470,8 +751,18 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 				Line:   line,
 				Status: ImportStatusInvalid,
 				ISBN:   pref,
-				Title:  strings.TrimSpace(row.Input.Title),
+				Title:  truncateRunes(row.Input.Title, maxItemTitleRunes),
 				Reason: errMsg,
+			})
+			continue
+		}
+		if refErr := validateImportRefs(in.LocationID, in.LabelIDs, validLocs, validLabels); refErr != "" {
+			recordBulkResult(&res, ImportRowResult{
+				Line:   line,
+				Status: ImportStatusInvalid,
+				ISBN:   pref,
+				Title:  in.Title,
+				Reason: refErr,
 			})
 			continue
 		}
@@ -489,86 +780,55 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 
 		id := firestoreImportDocID(isbn10, isbn13)
 		seriesID := ""
-		if s.bulkImportWriter == nil {
-			seriesID, err = s.ensureSeries(ctx, in.SeriesName, in.ItemType, in.Publisher)
-			if err != nil {
-				return BulkImportResult{}, err
+		if s.bulkImportWriter == nil && in.SeriesName != "" {
+			lower := strings.ToLower(in.SeriesName)
+			if existingID, ok := seriesByLower[lower]; ok {
+				seriesID = existingID
+			} else {
+				seriesID, err = s.ensureSeries(ctx, in.SeriesName, in.ItemType, in.Publisher)
+				if err != nil {
+					return BulkImportResult{}, err
+				}
+				seriesByLower[lower] = seriesID
+				createdAny = true
 			}
 		}
 
 		doc := fsItemDoc{
 			ID:              id,
 			Title:           in.Title,
-			Subtitle:        truncateRunes(in.Subtitle, maxItemTitleRunes),
+			Subtitle:        in.Subtitle,
 			ItemType:        in.ItemType,
 			SeriesID:        seriesID,
-			SeriesName:      truncateRunes(in.SeriesName, maxItemMetaRunes),
-			VolumeNumber:    truncateRunes(in.VolumeNumber, 64),
+			SeriesName:      in.SeriesName,
+			VolumeNumber:    in.VolumeNumber,
 			VolumeNumSort:   parseVolumeSort(in.VolumeNumber),
-			Authors:         truncateRunes(in.Authors, maxItemMetaRunes),
-			Illustrators:    truncateRunes(in.Illustrators, maxItemMetaRunes),
-			Publisher:       truncateRunes(in.Publisher, maxItemMetaRunes),
+			Authors:         in.Authors,
+			Illustrators:    in.Illustrators,
+			Publisher:       in.Publisher,
 			PublishedYear:   in.PublishedYear,
 			ISBN10:          isbn10,
 			ISBN13:          isbn13,
-			Language:        strings.ToLower(truncateRunes(in.Language, 16)),
+			Language:        in.Language,
 			PageCount:       in.PageCount,
-			Summary:         truncateRunes(in.Summary, maxItemSummaryRunes),
-			Notes:           truncateRunes(in.Notes, maxItemNotesRunes),
-			LocationID:      strings.TrimSpace(in.LocationID),
+			Summary:         in.Summary,
+			Notes:           in.Notes,
+			LocationID:      in.LocationID,
 			ReadingStatus:   in.ReadingStatus,
 			Rating:          in.Rating,
-			LoanedTo:        truncateRunes(in.LoanedTo, maxItemMetaRunes),
-			LoanedAt:        strings.TrimSpace(in.LoanedAt),
-			LoanDueAt:       strings.TrimSpace(in.LoanDueAt),
-			CoverSourceURL:  truncateRunes(in.CoverSourceURL, 2048),
-			EnrichStatus:    strings.TrimSpace(in.EnrichStatus),
-			ScanCandidateID: strings.TrimSpace(in.ScanCandidateID),
-			LabelIDs:        dedupCleanLabelIDs(in.LabelIDs),
+			LoanedTo:        in.LoanedTo,
+			LoanedAt:        in.LoanedAt,
+			LoanDueAt:       in.LoanDueAt,
+			CoverSourceURL:  in.CoverSourceURL,
+			EnrichStatus:    in.EnrichStatus,
+			ScanCandidateID: in.ScanCandidateID,
+			LabelIDs:        in.LabelIDs,
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
 
-		if s.bulkImportWriter != nil {
-			if err := s.bulkImportWriter(ctx, uid, doc); err != nil {
-				if errors.Is(err, ErrConflict) {
-					indexExistingISBNs(by13, by10, id, isbn10, isbn13)
-					recordBulkResult(&res, ImportRowResult{
-						Line:   line,
-						Status: ImportStatusDuplicateSkipped,
-						ISBN:   pref,
-						Title:  in.Title,
-						ItemID: id,
-						Reason: "duplicate ISBN",
-					})
-					continue
-				}
-				return BulkImportResult{}, err
-			}
-		} else {
-			c, err := s.col(ctx, "items")
-			if err != nil {
-				return BulkImportResult{}, err
-			}
-			if _, err := c.Doc(id).Create(ctx, doc); err != nil {
-				if status.Code(err) == codes.AlreadyExists {
-					indexExistingISBNs(by13, by10, id, isbn10, isbn13)
-					recordBulkResult(&res, ImportRowResult{
-						Line:   line,
-						Status: ImportStatusDuplicateSkipped,
-						ISBN:   pref,
-						Title:  in.Title,
-						ItemID: id,
-						Reason: "duplicate ISBN",
-					})
-					continue
-				}
-				return BulkImportResult{}, err
-			}
-		}
-
 		indexExistingISBNs(by13, by10, id, isbn10, isbn13)
-		createdAny = true
+		resIdx := len(res.Results)
 		recordBulkResult(&res, ImportRowResult{
 			Line:   line,
 			Status: ImportStatusCreated,
@@ -576,7 +836,73 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 			Title:  in.Title,
 			ItemID: id,
 		})
+		writes = append(writes, pendingWrite{
+			resultIdx: resIdx,
+			line:      line,
+			pref:      pref,
+			doc:       doc,
+		})
 	}
 
+	if len(writes) == 0 {
+		return res, nil
+	}
+
+	if s.bulkImportWriter != nil {
+		for _, pw := range writes {
+			if err := ctx.Err(); err != nil {
+				return BulkImportResult{}, err
+			}
+			if err := s.bulkImportWriter(ctx, uid, pw.doc); err != nil {
+				if errors.Is(err, ErrConflict) {
+					res.Results[pw.resultIdx].Status = ImportStatusDuplicateSkipped
+					res.Results[pw.resultIdx].Reason = "duplicate ISBN"
+					res.Summary.Created--
+					res.Summary.DuplicateSkipped++
+					continue
+				}
+				return BulkImportResult{}, err
+			}
+			createdAny = true
+		}
+		return res, nil
+	}
+
+	itemsCol, err := s.col(ctx, "items")
+	if err != nil {
+		return BulkImportResult{}, err
+	}
+	bw := s.client.BulkWriter(ctx)
+	jobs := make([]*firestore.BulkWriterJob, len(writes))
+	for i, pw := range writes {
+		job, jErr := bw.Create(itemsCol.Doc(pw.doc.ID), pw.doc)
+		if jErr != nil {
+			bw.End()
+			return BulkImportResult{}, fmt.Errorf("enqueue bulk import item: %w", jErr)
+		}
+		jobs[i] = job
+	}
+	bw.End()
+
+	var firstErr error
+	for i, job := range jobs {
+		if _, jErr := job.Results(); jErr != nil {
+			if status.Code(jErr) == codes.AlreadyExists {
+				res.Results[writes[i].resultIdx].Status = ImportStatusDuplicateSkipped
+				res.Results[writes[i].resultIdx].Reason = "duplicate ISBN"
+				res.Summary.Created--
+				res.Summary.DuplicateSkipped++
+				continue
+			}
+			if firstErr == nil {
+				firstErr = jErr
+			}
+			continue
+		}
+		createdAny = true
+	}
+	if firstErr != nil {
+		return BulkImportResult{}, firstErr
+	}
 	return res, nil
 }

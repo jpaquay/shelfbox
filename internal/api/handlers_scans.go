@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	maxConcurrentScansPerUser = 2
+	maxConcurrentScansPerUser = 1
 	maxConcurrentScansGlobal  = 2
 	maxRecentScans            = 5000
 	maxBatchCandidateIDs      = 500
@@ -633,6 +633,10 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if loc := strings.TrimSpace(in.LocationID); loc != "" && !isValidResourceID(loc) {
+		writeError(w, http.StatusBadRequest, "invalid location_id")
+		return
+	}
 	if strings.TrimSpace(in.LocationID) == "" {
 		in.LocationID = sess.DefaultLocationID
 	}
@@ -769,11 +773,14 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	skipDupes := body.SkipDuplicates == nil || *body.SkipDuplicates
 	existingCounts := make(map[string]int)
 	if skipDupes {
-		if sigs, err := s.Store.ListItemSignatures(r.Context()); err == nil {
-			for _, sig := range sigs {
-				for _, k := range itemDuplicateMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, sig.ISBN10, sig.ISBN13) {
-					existingCounts[k]++
-				}
+		sigs, sigErr := s.Store.ListItemSignatures(r.Context())
+		if sigErr != nil {
+			writeStoreError(w, sigErr)
+			return
+		}
+		for _, sig := range sigs {
+			for _, k := range itemDuplicateMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, sig.ISBN10, sig.ISBN13) {
+				existingCounts[k]++
 			}
 		}
 	}
@@ -1035,8 +1042,13 @@ func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid scan id")
 		return
 	}
-	if _, err := s.Store.GetScanSession(r.Context(), sid); err != nil {
+	sess, err := s.Store.GetScanSession(r.Context(), sid)
+	if err != nil {
 		writeStoreError(w, err)
+		return
+	}
+	if sess.Status == "failed" {
+		writeCodeError(w, http.StatusConflict, "SCAN_SESSION_FAILED", "cannot add candidates to a failed scan session")
 		return
 	}
 	var body struct {
@@ -1087,7 +1099,7 @@ func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) 
 		writeStoreError(w, err)
 		return
 	}
-	sess, _ := s.Store.GetScanSession(r.Context(), sid)
+	sess, _ = s.Store.GetScanSession(r.Context(), sid)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"candidate": cand,
 		"session":   sess,

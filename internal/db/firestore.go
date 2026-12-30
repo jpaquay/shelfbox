@@ -99,15 +99,15 @@ func (s *FirestoreStore) BackupTo(_ context.Context, _ string) error {
 }
 
 func isValidTenantUID(uid string) bool {
-	if uid == "" || len(uid) > 128 || uid == "." || uid == ".." {
+	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
-	if strings.Contains(uid, "..") || strings.ContainsAny(uid, `/\`) {
+	if strings.ContainsAny(uid, "/\\ \t\r\n?#@%") {
 		return false
 	}
 	for i := 0; i < len(uid); i++ {
 		c := uid[i]
-		if c < 0x20 || c == 0x7f || c == ' ' || c == '\t' {
+		if c < 0x20 || c == 0x7f {
 			return false
 		}
 	}
@@ -725,41 +725,54 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 		if err != nil {
 			return "", err
 		}
-		docs, err := c.Where("name_lower", "==", lower).Limit(1).Documents(ctx).GetAll()
-		if err != nil {
-			return "", err
-		}
-		if len(docs) > 0 {
-			var existing fsSeriesDoc
-			if err := docs[0].DataTo(&existing); err == nil {
-				if publisher != "" && existing.Publisher == "" {
-					if _, uErr := docs[0].Ref.Update(ctx, []firestore.Update{
-						{Path: "publisher", Value: strings.TrimSpace(publisher)},
-						{Path: "updated_at", Value: nowRFC3339()},
-					}); uErr == nil {
-						s.invalidateUser(ctx)
-					}
-				}
-				return docs[0].Ref.ID, nil
+		var seriesID string
+		var invalidated bool
+		err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+			docs, qErr := tx.Documents(c.Where("name_lower", "==", lower).Limit(1)).GetAll()
+			if qErr != nil {
+				return qErr
 			}
-		}
+			if len(docs) > 0 {
+				var existing fsSeriesDoc
+				if dErr := docs[0].DataTo(&existing); dErr == nil {
+					if publisher != "" && existing.Publisher == "" {
+						if uErr := tx.Update(docs[0].Ref, []firestore.Update{
+							{Path: "publisher", Value: strings.TrimSpace(publisher)},
+							{Path: "updated_at", Value: nowRFC3339()},
+						}); uErr != nil {
+							return uErr
+						}
+						invalidated = true
+					}
+					seriesID = docs[0].Ref.ID
+					return nil
+				}
+			}
 
-		id := newID()
-		now := nowRFC3339()
-		_, err = c.Doc(id).Set(ctx, fsSeriesDoc{
-			ID:        id,
-			Name:      seriesName,
-			NameLower: lower,
-			ItemType:  normalizeItemType(itemType),
-			Publisher: strings.TrimSpace(publisher),
-			CreatedAt: now,
-			UpdatedAt: now,
+			id := newID()
+			now := nowRFC3339()
+			if sErr := tx.Create(c.Doc(id), fsSeriesDoc{
+				ID:        id,
+				Name:      seriesName,
+				NameLower: lower,
+				ItemType:  normalizeItemType(itemType),
+				Publisher: strings.TrimSpace(publisher),
+				CreatedAt: now,
+				UpdatedAt: now,
+			}); sErr != nil {
+				return sErr
+			}
+			seriesID = id
+			invalidated = true
+			return nil
 		})
 		if err != nil {
 			return "", err
 		}
-		s.invalidateUser(ctx)
-		return id, nil
+		if invalidated {
+			s.invalidateUser(ctx)
+		}
+		return seriesID, nil
 	})
 	if err != nil {
 		return "", err
@@ -1326,6 +1339,72 @@ func (s *FirestoreStore) ListItemsNeedingEnrichment(ctx context.Context, limit i
 }
 
 func (s *FirestoreStore) ListItemSignatures(ctx context.Context) ([]ItemSignature, error) {
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return nil, ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return nil, ErrInvalid
+	}
+
+	// Fast path: serve from warm in-memory snapshot without any Firestore reads.
+	s.cacheMu.RLock()
+	var cached *fsUserSnapshot
+	if s.cache != nil {
+		if snap := s.cache[uid]; snap != nil && time.Since(snap.fetchedAt) < userCacheTTL {
+			cached = snap
+		}
+	}
+	s.cacheMu.RUnlock()
+	if cached != nil {
+		out := make([]ItemSignature, 0, len(cached.items))
+		for _, d := range cached.items {
+			if d.ReadingStatus == "wishlist" {
+				continue
+			}
+			out = append(out, ItemSignature{
+				Title:        d.Title,
+				SeriesName:   d.SeriesName,
+				VolumeNumber: d.VolumeNumber,
+				Authors:      d.Authors,
+				ISBN10:       d.ISBN10,
+				ISBN13:       d.ISBN13,
+			})
+		}
+		return out, nil
+	}
+
+	// On cold cache against real Firestore, project only identity fields instead of hydrating all 5 collections.
+	if s.client != nil && s.snapshotLoader == nil {
+		c, err := s.col(ctx, "items")
+		if err != nil {
+			return nil, err
+		}
+		snaps, err := c.Select("title", "series_name", "volume_number", "authors", "isbn10", "isbn13", "reading_status").Documents(ctx).GetAll()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ItemSignature, 0, len(snaps))
+		for _, ds := range snaps {
+			var d fsItemDoc
+			if err := ds.DataTo(&d); err != nil {
+				return nil, err
+			}
+			if d.ReadingStatus == "wishlist" {
+				continue
+			}
+			out = append(out, ItemSignature{
+				Title:        d.Title,
+				SeriesName:   d.SeriesName,
+				VolumeNumber: d.VolumeNumber,
+				Authors:      d.Authors,
+				ISBN10:       d.ISBN10,
+				ISBN13:       d.ISBN13,
+			})
+		}
+		return out, nil
+	}
+
 	snap, err := s.getUserSnapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -1528,6 +1607,27 @@ func (s *FirestoreStore) CreateLocation(ctx context.Context, name, description, 
 	return s.GetLocation(ctx, id)
 }
 
+func validateLocationParent(locs []Location, id, parentID string) error {
+	if parentID == "" {
+		return nil
+	}
+	descendants, ok := collectSubtreeIDs(locs, id)
+	if !ok {
+		return ErrNotFound
+	}
+	for _, d := range descendants {
+		if d == parentID {
+			return fmt.Errorf("%w: circular parent location", ErrInvalid)
+		}
+	}
+	for _, l := range locs {
+		if l.ID == parentID {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: parent location not found", ErrInvalid)
+}
+
 func (s *FirestoreStore) UpdateLocation(ctx context.Context, id, name, description, parentID string) (*Location, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1537,41 +1637,45 @@ func (s *FirestoreStore) UpdateLocation(ctx context.Context, id, name, descripti
 	if parentID == id {
 		return nil, fmt.Errorf("%w: location cannot be its own parent", ErrInvalid)
 	}
-	locs, err := s.ListLocations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if parentID != "" {
-		descendants, ok := collectSubtreeIDs(locs, id)
-		if !ok {
-			return nil, ErrNotFound
-		}
-		for _, d := range descendants {
-			if d == parentID {
-				return nil, fmt.Errorf("%w: circular parent location", ErrInvalid)
-			}
-		}
-		parentExists := false
-		for _, l := range locs {
-			if l.ID == parentID {
-				parentExists = true
-				break
-			}
-		}
-		if !parentExists {
-			return nil, fmt.Errorf("%w: parent location not found", ErrInvalid)
-		}
-	}
-
 	c, err := s.col(ctx, "locations")
 	if err != nil {
 		return nil, err
 	}
-	_, err = c.Doc(id).Update(ctx, []firestore.Update{
-		{Path: "name", Value: name},
-		{Path: "description", Value: strings.TrimSpace(description)},
-		{Path: "parent_id", Value: parentID},
-		{Path: "updated_at", Value: nowRFC3339()},
+	err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		ref := c.Doc(id)
+		if _, gErr := tx.Get(ref); gErr != nil {
+			if status.Code(gErr) == codes.NotFound {
+				return ErrNotFound
+			}
+			return gErr
+		}
+		if parentID != "" {
+			snaps, qErr := tx.Documents(c).GetAll()
+			if qErr != nil {
+				return qErr
+			}
+			locs := make([]Location, 0, len(snaps))
+			for _, ds := range snaps {
+				var d fsLocationDoc
+				if dErr := ds.DataTo(&d); dErr != nil {
+					return dErr
+				}
+				lid := d.ID
+				if lid == "" {
+					lid = ds.Ref.ID
+				}
+				locs = append(locs, Location{ID: lid, Name: d.Name, ParentID: d.ParentID})
+			}
+			if vErr := validateLocationParent(locs, id, parentID); vErr != nil {
+				return vErr
+			}
+		}
+		return tx.Update(ref, []firestore.Update{
+			{Path: "name", Value: name},
+			{Path: "description", Value: strings.TrimSpace(description)},
+			{Path: "parent_id", Value: parentID},
+			{Path: "updated_at", Value: nowRFC3339()},
+		})
 	})
 	if status.Code(err) == codes.NotFound {
 		return nil, ErrNotFound
@@ -1594,36 +1698,51 @@ func (s *FirestoreStore) DeleteLocation(ctx context.Context, id string) error {
 		}
 		return err
 	}
+	children, err := c.Where("parent_id", "==", id).Documents(ctx).GetAll()
+	if err != nil {
+		return err
+	}
+	itemCol, err := s.col(ctx, "items")
+	if err != nil {
+		return err
+	}
+	items, err := itemCol.Where("location_id", "==", id).Documents(ctx).GetAll()
+	if err != nil {
+		return err
+	}
 	if _, err := c.Doc(id).Delete(ctx); err != nil {
 		return err
 	}
+	defer s.invalidateUser(ctx)
+
+	if len(children) == 0 && len(items) == 0 {
+		return nil
+	}
 	// Detach children and items referencing this location in bulk.
 	bw := s.client.BulkWriter(ctx)
-	var jobs []*firestore.BulkWriterJob
-	if children, err := c.Where("parent_id", "==", id).Documents(ctx).GetAll(); err == nil {
-		for _, ch := range children {
-			if job, jErr := bw.Update(ch.Ref, []firestore.Update{{Path: "parent_id", Value: ""}}); jErr == nil {
-				jobs = append(jobs, job)
-			}
+	jobs := make([]*firestore.BulkWriterJob, 0, len(children)+len(items))
+	for _, ch := range children {
+		job, jErr := bw.Update(ch.Ref, []firestore.Update{{Path: "parent_id", Value: ""}})
+		if jErr != nil {
+			bw.End()
+			return jErr
 		}
+		jobs = append(jobs, job)
 	}
-	if itemCol, err := s.col(ctx, "items"); err == nil {
-		if items, err := itemCol.Where("location_id", "==", id).Documents(ctx).GetAll(); err == nil {
-			for _, it := range items {
-				if job, jErr := bw.Update(it.Ref, []firestore.Update{{Path: "location_id", Value: ""}}); jErr == nil {
-					jobs = append(jobs, job)
-				}
-			}
+	for _, it := range items {
+		job, jErr := bw.Update(it.Ref, []firestore.Update{{Path: "location_id", Value: ""}})
+		if jErr != nil {
+			bw.End()
+			return jErr
 		}
+		jobs = append(jobs, job)
 	}
 	bw.End()
 	for _, job := range jobs {
 		if _, jErr := job.Results(); jErr != nil {
-			s.invalidateUser(ctx)
 			return jErr
 		}
 	}
-	s.invalidateUser(ctx)
 	return nil
 }
 
@@ -1685,21 +1804,24 @@ func (s *FirestoreStore) CreateLabel(ctx context.Context, name, color string) (*
 		return nil, err
 	}
 	lower := strings.ToLower(name)
-	existing, err := c.Where("name_lower", "==", lower).Limit(1).Documents(ctx).GetAll()
-	if err != nil {
-		return nil, err
-	}
-	if len(existing) > 0 {
-		return nil, fmt.Errorf("%w: label already exists", ErrConflict)
-	}
+	normColor := normalizeHexColor(color)
 	id := newID()
 	now := nowRFC3339()
-	_, err = c.Doc(id).Set(ctx, fsLabelDoc{
-		ID:        id,
-		Name:      name,
-		NameLower: lower,
-		Color:     normalizeHexColor(color),
-		CreatedAt: now,
+	err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		existing, qErr := tx.Documents(c.Where("name_lower", "==", lower).Limit(1)).GetAll()
+		if qErr != nil {
+			return qErr
+		}
+		if len(existing) > 0 {
+			return fmt.Errorf("%w: label already exists", ErrConflict)
+		}
+		return tx.Create(c.Doc(id), fsLabelDoc{
+			ID:        id,
+			Name:      name,
+			NameLower: lower,
+			Color:     normColor,
+			CreatedAt: now,
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -1708,7 +1830,7 @@ func (s *FirestoreStore) CreateLabel(ctx context.Context, name, color string) (*
 	return &Label{
 		ID:        id,
 		Name:      name,
-		Color:     normalizeHexColor(color),
+		Color:     normColor,
 		ItemCount: 0,
 		CreatedAt: now,
 	}, nil
@@ -1727,19 +1849,29 @@ func (s *FirestoreStore) UpdateLabel(ctx context.Context, id, name, color string
 		return nil, err
 	}
 	lower := strings.ToLower(name)
-	existing, err := c.Where("name_lower", "==", lower).Documents(ctx).GetAll()
-	if err != nil {
-		return nil, err
-	}
-	for _, snap := range existing {
-		if snap.Ref.ID != id {
-			return nil, fmt.Errorf("%w: label already exists", ErrConflict)
+	normColor := normalizeHexColor(color)
+	err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		ref := c.Doc(id)
+		if _, gErr := tx.Get(ref); gErr != nil {
+			if status.Code(gErr) == codes.NotFound {
+				return ErrNotFound
+			}
+			return gErr
 		}
-	}
-	_, err = c.Doc(id).Update(ctx, []firestore.Update{
-		{Path: "name", Value: name},
-		{Path: "name_lower", Value: lower},
-		{Path: "color", Value: normalizeHexColor(color)},
+		existing, qErr := tx.Documents(c.Where("name_lower", "==", lower)).GetAll()
+		if qErr != nil {
+			return qErr
+		}
+		for _, snap := range existing {
+			if snap.Ref.ID != id {
+				return fmt.Errorf("%w: label already exists", ErrConflict)
+			}
+		}
+		return tx.Update(ref, []firestore.Update{
+			{Path: "name", Value: name},
+			{Path: "name_lower", Value: lower},
+			{Path: "color", Value: normColor},
+		})
 	})
 	if status.Code(err) == codes.NotFound {
 		return nil, ErrNotFound
@@ -1762,30 +1894,39 @@ func (s *FirestoreStore) DeleteLabel(ctx context.Context, id string) error {
 		}
 		return err
 	}
+	itemCol, err := s.col(ctx, "items")
+	if err != nil {
+		return err
+	}
+	items, err := itemCol.Where("label_ids", "array-contains", id).Documents(ctx).GetAll()
+	if err != nil {
+		return err
+	}
 	if _, err := c.Doc(id).Delete(ctx); err != nil {
 		return err
 	}
-	if itemCol, err := s.col(ctx, "items"); err == nil {
-		if items, err := itemCol.Where("label_ids", "array-contains", id).Documents(ctx).GetAll(); err == nil && len(items) > 0 {
-			bw := s.client.BulkWriter(ctx)
-			jobs := make([]*firestore.BulkWriterJob, 0, len(items))
-			for _, snap := range items {
-				if job, jErr := bw.Update(snap.Ref, []firestore.Update{
-					{Path: "label_ids", Value: firestore.ArrayRemove(id)},
-				}); jErr == nil {
-					jobs = append(jobs, job)
-				}
+	defer s.invalidateUser(ctx)
+
+	if len(items) > 0 {
+		bw := s.client.BulkWriter(ctx)
+		jobs := make([]*firestore.BulkWriterJob, 0, len(items))
+		for _, snap := range items {
+			job, jErr := bw.Update(snap.Ref, []firestore.Update{
+				{Path: "label_ids", Value: firestore.ArrayRemove(id)},
+			})
+			if jErr != nil {
+				bw.End()
+				return jErr
 			}
-			bw.End()
-			for _, job := range jobs {
-				if _, jErr := job.Results(); jErr != nil {
-					s.invalidateUser(ctx)
-					return jErr
-				}
+			jobs = append(jobs, job)
+		}
+		bw.End()
+		for _, job := range jobs {
+			if _, jErr := job.Results(); jErr != nil {
+				return jErr
 			}
 		}
 	}
-	s.invalidateUser(ctx)
 	return nil
 }
 
@@ -1868,6 +2009,24 @@ func (s *FirestoreStore) SetScanProgress(ctx context.Context, sessionID, progres
 	return err
 }
 
+func (s *FirestoreStore) checkScanSessionTransition(curStatus, nextStatus string) error {
+	if (curStatus == "failed" || curStatus == "completed") && nextStatus != curStatus {
+		return fmt.Errorf("%w: cannot transition scan session from %s to %s", ErrConflict, curStatus, nextStatus)
+	}
+	return nil
+}
+
+func (s *FirestoreStore) deleteScanCandidateRefs(ctx context.Context, refs []*firestore.DocumentRef) {
+	if s == nil || s.client == nil || len(refs) == 0 {
+		return
+	}
+	bw := s.client.BulkWriter(context.WithoutCancel(ctx))
+	for _, ref := range refs {
+		_, _ = bw.Delete(ref)
+	}
+	bw.End()
+}
+
 func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusStr, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error) {
 	if !isValidScanSessionStatus(statusStr) {
 		return nil, fmt.Errorf("%w: invalid scan session status", ErrInvalid)
@@ -1877,11 +2036,29 @@ func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusS
 		return nil, err
 	}
 	sessRef := c.Doc(sessionID)
+
+	// Guard existence and terminal state BEFORE writing any candidate subcollection docs.
+	preSnap, err := sessRef.Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var preDoc fsScanSessionDoc
+	if err := preSnap.DataTo(&preDoc); err != nil {
+		return nil, err
+	}
+	if err := s.checkScanSessionTransition(preDoc.Status, statusStr); err != nil {
+		return nil, err
+	}
+
 	candCol := sessRef.Collection("candidates")
 	now := nowRFC3339()
 
 	bw := s.client.BulkWriter(ctx)
 	jobs := make([]*firestore.BulkWriterJob, 0, len(candidates))
+	writtenRefs := make([]*firestore.DocumentRef, 0, len(candidates))
 	for idx, cand := range candidates {
 		pos := cand.Position
 		if pos <= 0 {
@@ -1892,7 +2069,8 @@ func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusS
 			conf = "medium"
 		}
 		cid := newID()
-		job, err := bw.Set(candCol.Doc(cid), fsScanCandidateDoc{
+		ref := candCol.Doc(cid)
+		job, err := bw.Set(ref, fsScanCandidateDoc{
 			ID:           cid,
 			SessionID:    sessionID,
 			Position:     pos,
@@ -1918,29 +2096,47 @@ func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusS
 		})
 		if err != nil {
 			bw.End()
+			s.deleteScanCandidateRefs(ctx, writtenRefs)
 			return nil, fmt.Errorf("enqueue scan candidate write: %w", err)
 		}
+		writtenRefs = append(writtenRefs, ref)
 		jobs = append(jobs, job)
 	}
 	bw.End()
 	for _, job := range jobs {
 		if _, err := job.Results(); err != nil {
+			s.deleteScanCandidateRefs(ctx, writtenRefs)
 			return nil, fmt.Errorf("write scan candidate: %w", err)
 		}
 	}
 
-	if _, err := sessRef.Update(ctx, []firestore.Update{
-		{Path: "status", Value: statusStr},
-		{Path: "error_message", Value: errMsg},
-		{Path: "total_candidates", Value: len(candidates)},
-		{Path: "pending_count", Value: len(candidates)},
-		{Path: "confirmed_count", Value: 0},
-		{Path: "skipped_count", Value: 0},
-		{Path: "updated_at", Value: now},
-	}); err != nil {
-		if status.Code(err) == codes.NotFound {
-			return nil, ErrNotFound
+	err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		snap, gErr := tx.Get(sessRef)
+		if gErr != nil {
+			if status.Code(gErr) == codes.NotFound {
+				return ErrNotFound
+			}
+			return gErr
 		}
+		var cur fsScanSessionDoc
+		if dErr := snap.DataTo(&cur); dErr != nil {
+			return dErr
+		}
+		if tErr := s.checkScanSessionTransition(cur.Status, statusStr); tErr != nil {
+			return tErr
+		}
+		return tx.Update(sessRef, []firestore.Update{
+			{Path: "status", Value: statusStr},
+			{Path: "error_message", Value: errMsg},
+			{Path: "total_candidates", Value: len(candidates)},
+			{Path: "pending_count", Value: len(candidates)},
+			{Path: "confirmed_count", Value: 0},
+			{Path: "skipped_count", Value: 0},
+			{Path: "updated_at", Value: now},
+		})
+	})
+	if err != nil {
+		s.deleteScanCandidateRefs(ctx, writtenRefs)
 		return nil, err
 	}
 	s.invalidateUser(ctx)
@@ -2336,13 +2532,26 @@ func (s *FirestoreStore) refreshScanSessionStatus(ctx context.Context, sessionID
 	return err
 }
 
+func isSafeCacheLang(s string) bool {
+	if len(s) == 0 || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func catalogCacheDocID(isbn13, lang string) string {
 	isbn := cleanISBN(isbn13)
 	if isbn == "" {
 		return ""
 	}
 	l := strings.ToLower(strings.TrimSpace(lang))
-	if l == "" {
+	if !isSafeCacheLang(l) {
 		l = "any"
 	}
 	return isbn + "_" + l
@@ -2431,6 +2640,30 @@ func (s *FirestoreStore) PutCatalogCache(ctx context.Context, entry CatalogCache
 
 // IncrementQuotaIfUnderLimit atomically increments a per-user quota setting in Firestore
 // if current count < limit. A limit <= 0 fails closed.
+func parseQuotaSettingValue(key, raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	parsed, err := strconv.Atoi(trimmed)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("corrupt quota value for %q", key)
+	}
+	return parsed, nil
+}
+
+func parseDailyCapValue(key, expectedDay, storedDay string, count int) (int, error) {
+	if storedDay != expectedDay {
+		return 0, nil
+	}
+	if count < 0 {
+		return 0, fmt.Errorf("corrupt daily counter value for %q", key)
+	}
+	return count, nil
+}
+
+// IncrementQuotaIfUnderLimit atomically increments a per-user quota setting in Firestore
+// if current count < limit. A limit <= 0 or a corrupt/negative stored value fails closed.
 func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
 	if s.client == nil {
 		return 0, false, errors.New("firestore client is nil")
@@ -2440,9 +2673,9 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 		if err != nil {
 			return 0, false, err
 		}
-		cur, _ := strconv.Atoi(strings.TrimSpace(curStr))
-		if cur < 0 {
-			cur = 0
+		cur, parseErr := parseQuotaSettingValue(key, curStr)
+		if parseErr != nil {
+			return limit, false, parseErr
 		}
 		return cur, false, nil
 	}
@@ -2465,17 +2698,17 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 				Value string `firestore:"value"`
 			}
 			if dErr := snap.DataTo(&doc); dErr != nil {
+				newVal = limit
+				allowed = false
 				return fmt.Errorf("corrupt quota value for %q: %w", key, dErr)
 			}
-			if trimmed := strings.TrimSpace(doc.Value); trimmed != "" {
-				parsed, cErr := strconv.Atoi(trimmed)
-				if cErr != nil || parsed < 0 {
-					newVal = limit
-					allowed = false
-					return fmt.Errorf("corrupt quota value for %q", key)
-				}
-				cur = parsed
+			parsed, cErr := parseQuotaSettingValue(key, doc.Value)
+			if cErr != nil {
+				newVal = limit
+				allowed = false
+				return cErr
 			}
+			cur = parsed
 		}
 		if cur >= limit {
 			newVal = cur
@@ -2489,11 +2722,14 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 			"updated_at": nowRFC3339(),
 		})
 	})
-	return newVal, allowed, err
+	if err != nil {
+		return newVal, false, err
+	}
+	return newVal, allowed, nil
 }
 
 // ReserveGlobalDailyCap atomically increments a global daily cap document in Firestore
-// if count for day < capLimit. A capLimit <= 0 fails closed.
+// if count for day < capLimit. A capLimit <= 0 or a corrupt/negative stored counter fails closed.
 func (s *FirestoreStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
 	if s.client == nil {
 		return false, errors.New("firestore client is nil")
@@ -2516,14 +2752,15 @@ func (s *FirestoreStore) ReserveGlobalDailyCap(ctx context.Context, key, day str
 				Count int    `firestore:"count"`
 			}
 			if dErr := snap.DataTo(&doc); dErr != nil {
+				allowed = false
 				return fmt.Errorf("corrupt daily counter value for %q: %w", key, dErr)
 			}
-			if doc.Day == day {
-				if doc.Count < 0 {
-					return fmt.Errorf("corrupt daily counter value for %q", key)
-				}
-				cur = doc.Count
+			parsed, cErr := parseDailyCapValue(key, day, doc.Day, doc.Count)
+			if cErr != nil {
+				allowed = false
+				return cErr
 			}
+			cur = parsed
 		}
 		if cur >= capLimit {
 			allowed = false
@@ -2536,5 +2773,8 @@ func (s *FirestoreStore) ReserveGlobalDailyCap(ctx context.Context, key, day str
 			"updated_at": nowRFC3339(),
 		})
 	})
-	return allowed, err
+	if err != nil {
+		return false, err
+	}
+	return allowed, nil
 }

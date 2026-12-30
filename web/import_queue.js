@@ -3,10 +3,39 @@
 // Note: Core parser and queue exports are DOM-free so they can be unit tested directly in Node.
 
 export const MAX_BULK_IMPORT_ROWS = 200;
+export const MAX_IMPORT_BYTES = 512 * 1024;
+export const MAX_QUEUED_BATCHES = 10;
+export const QUEUE_PENDING_FLAG_KEY = 'shelfbox-import-queue-has-pending';
 const IDB_NAME = 'shelfbox-offline-queue';
 const IDB_VERSION = 1;
 const IDB_STORE = 'batches';
 const LS_FALLBACK_KEY = 'shelfbox-import-queue-v1';
+const VALID_ROW_STATUSES = new Set(['ready', 'created', 'duplicate_skipped', 'invalid']);
+
+function utf8ByteLength(str) {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(String(str || '')).byteLength;
+  }
+  return String(str || '').length;
+}
+
+function isValidQueueEntry(it) {
+  return Boolean(
+    it
+    && typeof it === 'object'
+    && typeof it.id === 'string'
+    && it.id.length > 0
+    && it.payload
+    && typeof it.payload === 'object'
+    && typeof it.payload.csv === 'string'
+  );
+}
+
+function formatQueueTimestamp(raw) {
+  if (!raw) return '';
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+}
 
 const HEADER_ALIASES = new Map([
   ['id', 'id'],
@@ -505,6 +534,16 @@ export function createOfflineQueue({
 
   let dbPromise = null;
   let flushing = null;
+  let queueGeneration = 0;
+
+  function syncPendingFlag(count) {
+    try {
+      if (count > 0) fallbackStorage.setItem(QUEUE_PENDING_FLAG_KEY, '1');
+      else fallbackStorage.removeItem(QUEUE_PENDING_FLAG_KEY);
+    } catch {
+      // ignore storage errors on flag hint
+    }
+  }
 
   async function getDb() {
     if (!idbFactory) return null;
@@ -519,7 +558,7 @@ export function createOfflineQueue({
       const raw = fallbackStorage.getItem(LS_FALLBACK_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed) ? parsed.filter(isValidQueueEntry) : [];
     } catch {
       return [];
     }
@@ -528,22 +567,29 @@ export function createOfflineQueue({
   function writeLS(items) {
     try {
       fallbackStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(items));
-    } catch {
-      // ignore quota errors
+    } catch (err) {
+      const quotaErr = new Error('Offline queue storage is full. Remove a queued batch or import while online.');
+      quotaErr.code = 'QUEUE_STORAGE_FULL';
+      quotaErr.cause = err;
+      throw quotaErr;
     }
   }
 
-  async function list() {
+  async function list(expectedOwnerUid) {
     const db = await getDb();
     let items;
     if (db) {
       try {
-        items = (await idbTx(db, 'readonly', (store) => store.getAll())) || [];
+        const raw = (await idbTx(db, 'readonly', (store) => store.getAll())) || [];
+        items = Array.isArray(raw) ? raw.filter(isValidQueueEntry) : [];
       } catch {
         items = readLS();
       }
     } else {
       items = readLS();
+    }
+    if (expectedOwnerUid) {
+      items = items.filter((it) => String(it.ownerUid || '') === String(expectedOwnerUid));
     }
     return items.slice().sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   }
@@ -553,6 +599,7 @@ export function createOfflineQueue({
     if (db) {
       try {
         await idbTx(db, 'readwrite', (store) => store.put(entry));
+        syncPendingFlag(1);
         return entry;
       } catch {
         // fall through to localStorage
@@ -561,6 +608,7 @@ export function createOfflineQueue({
     const items = readLS().filter((it) => it.id !== entry.id);
     items.push(entry);
     writeLS(items);
+    syncPendingFlag(items.length);
     return entry;
   }
 
@@ -569,15 +617,20 @@ export function createOfflineQueue({
     if (db) {
       try {
         await idbTx(db, 'readwrite', (store) => store.delete(id));
+        const rem = await list();
+        syncPendingFlag(rem.length);
         return;
       } catch {
         // fall through to localStorage
       }
     }
-    writeLS(readLS().filter((it) => it.id !== id));
+    const next = readLS().filter((it) => it.id !== id);
+    writeLS(next);
+    syncPendingFlag(next.length);
   }
 
   async function clear() {
+    queueGeneration += 1;
     const db = await getDb();
     if (db) {
       try {
@@ -591,18 +644,33 @@ export function createOfflineQueue({
     } catch {
       // ignore
     }
+    syncPendingFlag(0);
   }
 
-  async function enqueue(payload, previewCount = 0) {
+  async function enqueue(payload, previewCount = 0, ownerUid = '') {
+    const csv = String(payload?.csv || '');
+    if (utf8ByteLength(csv) > MAX_IMPORT_BYTES) {
+      const sizeErr = new Error(`Batch exceeds the ${MAX_IMPORT_BYTES / 1024} KB limit.`);
+      sizeErr.code = 'IMPORT_TOO_LARGE';
+      throw sizeErr;
+    }
+    const uid = String(ownerUid || '');
     const signature = stableSignature(payload);
-    const existing = await list();
+    const allExisting = await list();
+    const existing = uid ? allExisting.filter((it) => String(it.ownerUid || '') === uid) : allExisting;
     const dup = existing.find((it) => it.signature === signature && it.status !== 'failed');
     if (dup) {
       return { entry: dup, duplicate: true };
     }
+    if (existing.length >= MAX_QUEUED_BATCHES) {
+      const capErr = new Error(`Offline queue is full (max ${MAX_QUEUED_BATCHES} batches). Remove or sync existing batches first.`);
+      capErr.code = 'QUEUE_FULL';
+      throw capErr;
+    }
     const entry = {
       id: makeBatchId(),
       signature,
+      ownerUid: uid,
       createdAt: new Date().toISOString(),
       payload,
       previewCount: Number(previewCount) || 0,
@@ -614,19 +682,31 @@ export function createOfflineQueue({
     return { entry, duplicate: false };
   }
 
-  async function flush({ apiFn, isOnline, onBatchResult } = {}) {
+  async function flush({ apiFn, isOnline, onBatchResult, expectedOwnerUid = '' } = {}) {
     if (flushing) return flushing;
     flushing = (async () => {
+      const gen = queueGeneration;
       const online = typeof isOnline === 'function'
         ? isOnline()
         : (typeof navigator === 'undefined' || navigator.onLine !== false);
       const snapshot = await list();
-      const pending = snapshot.filter((it) => it.status !== 'failed');
-      if (!online || pending.length === 0) {
+      const targetUid = String(expectedOwnerUid || '');
+      const scoped = [];
+      for (const entry of snapshot) {
+        if (targetUid && String(entry.ownerUid || '') !== targetUid) {
+          if (gen === queueGeneration) {
+            await remove(entry.id);
+          }
+          continue;
+        }
+        scoped.push(entry);
+      }
+      const pending = scoped.filter((it) => it.status !== 'failed');
+      if (!online || pending.length === 0 || gen !== queueGeneration) {
         return {
           flushed: 0,
-          remaining: snapshot.length,
-          failed: snapshot.filter((it) => it.status === 'failed').length,
+          remaining: scoped.length,
+          failed: scoped.filter((it) => it.status === 'failed').length,
           results: [],
         };
       }
@@ -634,12 +714,14 @@ export function createOfflineQueue({
       let flushed = 0;
       const results = [];
       for (const entry of pending) {
+        if (gen !== queueGeneration) break;
         try {
           const res = await apiFn('/api/items/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(entry.payload),
           });
+          if (gen !== queueGeneration) break;
           await remove(entry.id);
           flushed += 1;
           results.push({ id: entry.id, result: res });
@@ -648,7 +730,11 @@ export function createOfflineQueue({
           const status = Number(err?.status || 0);
           const code = String(err?.code || '');
           const msg = String(err?.message || 'sync failed');
-          if (status === 401) {
+          // On 401 or concurrent clear() (e.g. sign-out), never re-persist the batch.
+          if (status === 401 || gen !== queueGeneration) {
+            break;
+          }
+          if (status === 403) {
             await put({ ...entry, attempts: (entry.attempts || 0) + 1, lastError: msg, status: 'queued' });
             break;
           }
@@ -663,7 +749,11 @@ export function createOfflineQueue({
         }
       }
 
-      const after = await list();
+      if (gen !== queueGeneration) {
+        return { flushed, remaining: 0, failed: 0, results };
+      }
+      const after = await list(targetUid || undefined);
+      syncPendingFlag(after.length);
       return {
         flushed,
         remaining: after.length,
@@ -681,12 +771,12 @@ export function createOfflineQueue({
 
 export const defaultImportQueue = createOfflineQueue();
 
-export function enqueueImportBatch(payload, previewCount) {
-  return defaultImportQueue.enqueue(payload, previewCount);
+export function enqueueImportBatch(payload, previewCount, ownerUid = '') {
+  return defaultImportQueue.enqueue(payload, previewCount, ownerUid);
 }
 
-export function listQueuedBatches() {
-  return defaultImportQueue.list();
+export function listQueuedBatches(ownerUid) {
+  return defaultImportQueue.list(ownerUid);
 }
 
 export function removeQueuedBatch(id) {
@@ -763,7 +853,7 @@ export function bindDialogA11y(modal, onClose) {
 
 let activeImportCleanup = null;
 
-export async function openImportModal({ apiFn, t, toast, onImported, onQueueChange } = {}) {
+export async function openImportModal({ apiFn, t, toast, onImported, onQueueChange, ownerUid = '' } = {}) {
   const modal = document.getElementById('import-modal');
   const body = document.getElementById('import-modal-body');
   if (!modal || !body) return;
@@ -775,13 +865,22 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
 
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   body.replaceChildren();
+  let previewDebounceTimer = null;
 
-  const closeModal = () => {
+  const runCleanup = () => {
+    if (previewDebounceTimer) {
+      clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = null;
+    }
     if (typeof activeImportCleanup === 'function') {
       const cleanup = activeImportCleanup;
       activeImportCleanup = null;
       cleanup();
     }
+  };
+
+  const closeModal = () => {
+    runCleanup();
     try {
       if (modal.open) modal.close();
     } catch {
@@ -928,7 +1027,8 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
       const tr = makeEl('tr');
       tr.append(makeEl('td', {}, String(r.line || '')));
       const statusCell = makeEl('td');
-      statusCell.append(makeEl('span', { class: `import-status-badge is-${r.status}` }, statusLabelText(r.status)));
+      const safeStatus = VALID_ROW_STATUSES.has(r.status) ? r.status : 'invalid';
+      statusCell.append(makeEl('span', { class: `import-status-badge is-${safeStatus}` }, statusLabelText(safeStatus)));
       tr.append(statusCell);
       tr.append(makeEl('td', { class: 'mono' }, r.isbn || '—'));
       tr.append(makeEl('td', {}, r.title || '—'));
@@ -944,7 +1044,16 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   };
 
   const updatePreview = () => {
-    const parsed = parseImportInput(textarea.value);
+    const rawVal = textarea.value;
+    if (utf8ByteLength(rawVal) > MAX_IMPORT_BYTES) {
+      previewBox.replaceChildren();
+      previewBox.hidden = true;
+      submitBtn.disabled = true;
+      queueBtn.disabled = true;
+      setLive(t('import.fileTooLarge'), true);
+      return;
+    }
+    const parsed = parseImportInput(rawVal);
     previewBox.replaceChildren();
     const hasText = parsed.totalCount > 0;
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -998,8 +1107,16 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
     }
   };
 
+  const schedulePreview = () => {
+    if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
+    previewDebounceTimer = setTimeout(() => {
+      previewDebounceTimer = null;
+      updatePreview();
+    }, 150);
+  };
+
   const renderQueue = async () => {
-    const items = await listQueuedBatches();
+    const items = await listQueuedBatches(ownerUid || undefined);
     if (typeof onQueueChange === 'function') onQueueChange(items.length);
     queueList.replaceChildren();
     retrySyncBtn.disabled = items.length === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false);
@@ -1013,7 +1130,7 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
       const statusTxt = item.status === 'failed' ? t('import.queueStatusFailed') : t('import.queueStatusPending');
       meta.append(
         makeEl('strong', {}, t('import.queueItemLabel', { count: item.previewCount || 0, status: statusTxt })),
-        makeEl('div', { class: 'muted import-queue-sub' }, item.lastError || new Date(item.createdAt).toLocaleString()),
+        makeEl('div', { class: 'muted import-queue-sub' }, item.lastError || formatQueueTimestamp(item.createdAt)),
       );
       const rmBtn = makeEl('button', {
         type: 'button',
@@ -1039,7 +1156,7 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   const onFileChange = async () => {
     const file = fileInput.files?.[0];
     if (!file) return;
-    if (file.size > 512 * 1024) {
+    if (file.size > MAX_IMPORT_BYTES) {
       setLive(t('import.fileTooLarge'), true);
       fileInput.value = '';
       return;
@@ -1054,17 +1171,30 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   };
 
   const onQueueSubmit = async () => {
+    if (utf8ByteLength(textarea.value) > MAX_IMPORT_BYTES) {
+      setLive(t('import.fileTooLarge'), true);
+      return;
+    }
     const parsed = parseImportInput(textarea.value);
     if (parsed.totalCount === 0 || parsed.overLimit) return;
-    const { duplicate } = await enqueueImportBatch(buildPayload(), parsed.totalCount);
-    await renderQueue();
-    setLive(duplicate ? t('import.alreadyQueuedMsg') : t('import.queuedMsg', { count: parsed.totalCount }));
-    if (typeof toast === 'function') {
-      toast(duplicate ? t('import.alreadyQueuedMsg') : t('import.queuedMsg', { count: parsed.totalCount }));
+    try {
+      const { duplicate } = await enqueueImportBatch(buildPayload(), parsed.totalCount, ownerUid);
+      await renderQueue();
+      const msg = duplicate ? t('import.alreadyQueuedMsg') : t('import.queuedMsg', { count: parsed.totalCount });
+      setLive(msg);
+      if (typeof toast === 'function') toast(msg);
+    } catch (err) {
+      const msg = err?.message || t('app.requestFailed');
+      setLive(msg, true);
+      if (typeof toast === 'function') toast(msg, true);
     }
   };
 
   const onSubmitNow = async () => {
+    if (utf8ByteLength(textarea.value) > MAX_IMPORT_BYTES) {
+      setLive(t('import.fileTooLarge'), true);
+      return;
+    }
     const parsed = parseImportInput(textarea.value);
     if (parsed.totalCount === 0 || parsed.overLimit) return;
     submitBtn.disabled = true;
@@ -1092,11 +1222,17 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
     } catch (err) {
       const isOfflineErr = err?.code === 'OFFLINE' || err?.status === 503 || err?.status === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false);
       if (isOfflineErr) {
-        await enqueueImportBatch(buildPayload(), parsed.totalCount);
-        await renderQueue();
-        const msg = t('import.offlineFallbackQueued', { count: parsed.totalCount });
-        setLive(msg);
-        if (typeof toast === 'function') toast(msg);
+        try {
+          await enqueueImportBatch(buildPayload(), parsed.totalCount, ownerUid);
+          await renderQueue();
+          const msg = t('import.offlineFallbackQueued', { count: parsed.totalCount });
+          setLive(msg);
+          if (typeof toast === 'function') toast(msg);
+        } catch (qErr) {
+          const msg = qErr?.message || t('app.requestFailed');
+          setLive(msg, true);
+          if (typeof toast === 'function') toast(msg, true);
+        }
       } else {
         setLive(err?.message || t('app.requestFailed'), true);
       }
@@ -1111,6 +1247,7 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
     setLive(t('import.syncingQueueMsg'));
     const out = await flushImportQueue({
       apiFn,
+      expectedOwnerUid: ownerUid,
       onBatchResult: (_entry, res) => {
         renderResults(res);
         if (typeof onImported === 'function' && (res?.summary?.created || 0) > 0) {
@@ -1134,7 +1271,7 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   };
 
   fileInput.addEventListener('change', onFileChange);
-  textarea.addEventListener('input', updatePreview);
+  textarea.addEventListener('input', schedulePreview);
   submitBtn.addEventListener('click', onSubmitNow);
   queueBtn.addEventListener('click', onQueueSubmit);
   retrySyncBtn.addEventListener('click', onRetrySync);
@@ -1143,10 +1280,17 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   window.addEventListener('online', onOnlineStatus);
   window.addEventListener('offline', onOnlineStatus);
 
+  const onExternalClose = () => {
+    runCleanup();
+    if (openerEl && openerEl.isConnected) openerEl.focus();
+  };
+  modal.addEventListener('close', onExternalClose, { once: true });
+
   const unbindA11y = bindDialogA11y(modal, closeModal);
   activeImportCleanup = () => {
+    modal.removeEventListener('close', onExternalClose);
     fileInput.removeEventListener('change', onFileChange);
-    textarea.removeEventListener('input', updatePreview);
+    textarea.removeEventListener('input', schedulePreview);
     submitBtn.removeEventListener('click', onSubmitNow);
     queueBtn.removeEventListener('click', onQueueSubmit);
     retrySyncBtn.removeEventListener('click', onRetrySync);

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -11,14 +12,77 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/db"
 )
 
 const (
-	maxBulkImportBodyBytes = 512 << 10 // 512 KiB
-	maxCSVParseErrors      = 50
+	maxBulkImportBodyBytes      = 512 << 10 // 512 KiB
+	maxCSVParseErrors           = 50
+	maxCSVColumns               = 64
+	maxCSVEmptyLines            = 2000
+	maxConcurrentImportsPerUser = 1
+	bulkImportStoreTimeout      = 30 * time.Second
 )
+
+type importConcurrencyTracker struct {
+	mu     sync.Mutex
+	byUser map[string]int
+}
+
+func (tr *importConcurrencyTracker) acquire(key string) (release func(), ok bool) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.byUser == nil {
+		tr.byUser = make(map[string]int)
+	}
+	if tr.byUser[key] >= maxConcurrentImportsPerUser {
+		return nil, false
+	}
+	tr.byUser[key]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			tr.mu.Lock()
+			if n := tr.byUser[key]; n <= 1 {
+				delete(tr.byUser, key)
+			} else {
+				tr.byUser[key] = n - 1
+			}
+			tr.mu.Unlock()
+		})
+	}, true
+}
+
+func hasInvalidUTF8OrNUL(s string) bool {
+	return strings.IndexByte(s, 0) >= 0 || !utf8.ValidString(s)
+}
+
+func validateImportItemScalars(in *db.ItemInput) error {
+	if in.PublishedYear != nil && (*in.PublishedYear < 0 || *in.PublishedYear > 9999) {
+		return errors.New("invalid published_year")
+	}
+	if in.PageCount != nil && (*in.PageCount < 0 || *in.PageCount > 100000) {
+		return errors.New("invalid page_count")
+	}
+	if in.Rating < 0 || in.Rating > 5 {
+		return errors.New("invalid rating")
+	}
+	fields := []string{
+		in.Title, in.Subtitle, in.ItemType, in.SeriesName, in.VolumeNumber,
+		in.Authors, in.Illustrators, in.Publisher, in.ISBN10, in.ISBN13,
+		in.Language, in.Summary, in.Notes, in.LocationID, in.ReadingStatus,
+	}
+	for _, f := range fields {
+		if hasInvalidUTF8OrNUL(f) {
+			return errors.New("invalid text encoding or NUL byte")
+		}
+	}
+	return nil
+}
 
 type bulkImportEntry struct {
 	ISBN          string `json:"isbn"`
@@ -179,6 +243,7 @@ func parseImportCSV(raw string, defs bulkImportDefaults) parsedImportBatch {
 	var headers []string
 	decidedHeader := false
 	parseErrs := 0
+	emptyLines := 0
 
 	for {
 		rec, err := cr.Read()
@@ -211,6 +276,23 @@ func parseImportCSV(raw string, defs bulkImportDefaults) parsedImportBatch {
 			continue
 		}
 
+		if len(rec) > maxCSVColumns {
+			line, _ := cr.FieldPos(0)
+			if line < 1 {
+				line = batch.totalCount + 1
+			}
+			batch.totalCount++
+			batch.invalid = append(batch.invalid, db.ImportRowResult{
+				Line:   line,
+				Status: db.ImportStatusInvalid,
+				Reason: "too many CSV columns",
+			})
+			if !decidedHeader {
+				break
+			}
+			continue
+		}
+
 		// Skip blank lines while keeping accurate 1-indexed line numbers via FieldPos.
 		allEmpty := true
 		for _, c := range rec {
@@ -220,6 +302,10 @@ func parseImportCSV(raw string, defs bulkImportDefaults) parsedImportBatch {
 			}
 		}
 		if allEmpty {
+			emptyLines++
+			if emptyLines > maxCSVEmptyLines {
+				break
+			}
 			continue
 		}
 
@@ -356,6 +442,20 @@ func parseImportCSV(raw string, defs bulkImportDefaults) parsedImportBatch {
 		}
 
 		applyImportDefaults(&in, defs)
+		if err := validateImportItemScalars(&in); err != nil {
+			pref := db.NormalizeISBN(in.ISBN13)
+			if pref == "" {
+				pref = db.NormalizeISBN(in.ISBN10)
+			}
+			batch.invalid = append(batch.invalid, db.ImportRowResult{
+				Line:   line,
+				Status: db.ImportStatusInvalid,
+				ISBN:   pref,
+				Title:  in.Title,
+				Reason: err.Error(),
+			})
+			continue
+		}
 		if err := validateItemInputBounds(&in); err != nil {
 			pref := db.NormalizeISBN(in.ISBN13)
 			if pref == "" {
@@ -407,6 +507,20 @@ func parseImportEntries(entries []bulkImportEntry, defs bulkImportDefaults) pars
 			assignSingleISBN(&in, e.ISBN)
 		}
 		applyImportDefaults(&in, defs)
+		if err := validateImportItemScalars(&in); err != nil {
+			pref := db.NormalizeISBN(in.ISBN13)
+			if pref == "" {
+				pref = db.NormalizeISBN(in.ISBN10)
+			}
+			batch.invalid = append(batch.invalid, db.ImportRowResult{
+				Line:   line,
+				Status: db.ImportStatusInvalid,
+				ISBN:   pref,
+				Title:  in.Title,
+				Reason: err.Error(),
+			})
+			continue
+		}
 		if err := validateItemInputBounds(&in); err != nil {
 			pref := db.NormalizeISBN(in.ISBN13)
 			if pref == "" {
@@ -427,11 +541,11 @@ func parseImportEntries(entries []bulkImportEntry, defs bulkImportDefaults) pars
 }
 
 func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
+	keyID := db.UserIDFromContext(r.Context())
+	if keyID == "" || keyID == db.DefaultUserID {
+		keyID = "ip:" + clientIPFromRequest(r)
+	}
 	if s.ImportLimiter != nil {
-		keyID := db.UserIDFromContext(r.Context())
-		if keyID == "" || keyID == db.DefaultUserID {
-			keyID = "ip:" + clientIPFromRequest(r)
-		}
 		if !s.ImportLimiter.Allow("import:" + keyID) {
 			writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many bulk import requests. Please wait before trying again.")
 			return
@@ -485,6 +599,14 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid default_location_id")
 			return
 		}
+		if len(defs.ReadingStatus) > maxItemShortFieldLen || hasInvalidUTF8OrNUL(defs.ReadingStatus) {
+			writeError(w, http.StatusBadRequest, "invalid default_reading_status")
+			return
+		}
+		if len(defs.ItemType) > maxItemShortFieldLen || hasInvalidUTF8OrNUL(defs.ItemType) {
+			writeError(w, http.StatusBadRequest, "invalid default_item_type")
+			return
+		}
 		switch {
 		case strings.TrimSpace(req.CSV) != "":
 			batch = parseImportCSV(req.CSV, defs)
@@ -519,17 +641,36 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "Import request canceled before processing.")
 		return
 	}
+	releaseUser, ok := s.importTracker.acquire(keyID)
+	if !ok {
+		writeCodeError(w, http.StatusTooManyRequests, "TOO_MANY_CONCURRENT_IMPORTS", "A bulk import is already in progress for your account. Please wait for it to finish.")
+		return
+	}
+	defer releaseUser()
+
 	if s.importSem != nil {
+		wait := s.importSemWaitTimeout
+		if wait <= 0 {
+			wait = 2 * time.Second
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
 		select {
 		case s.importSem <- struct{}{}:
 			defer func() { <-s.importSem }()
 		case <-r.Context().Done():
 			writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "Import request canceled while waiting for capacity.")
 			return
+		case <-timer.C:
+			w.Header().Set("Retry-After", "2")
+			writeCodeError(w, http.StatusServiceUnavailable, "IMPORT_BUSY", "Bulk import service is busy. Please try again shortly.")
+			return
 		}
 	}
 
-	storeRes, err := s.Store.BulkImportItems(r.Context(), batch.rows)
+	importCtx, cancelImport := context.WithTimeout(r.Context(), bulkImportStoreTimeout)
+	defer cancelImport()
+	storeRes, err := s.Store.BulkImportItems(importCtx, batch.rows)
 	if err != nil {
 		writeStoreError(w, err)
 		return

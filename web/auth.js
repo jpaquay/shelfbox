@@ -1,4 +1,4 @@
-import { api, clearOfflineUserCache, esc, resetUserState, safeHttpUrl, toast, setTheme, getThemeBadgeText } from './app.js';
+import { api, clearOfflineImportQueue, clearOfflineUserCache, esc, resetUserState, safeHttpUrl, toast, setTheme, getThemeBadgeText } from './app.js';
 import { setLocale, t } from './i18n.js';
 
 const STORAGE_LAST_UID = 'shelfbox-last-uid';
@@ -87,6 +87,7 @@ export async function initAuth() {
       return authState;
     }
     await clearOfflineUserCache();
+    await clearOfflineImportQueue();
     clearSignedInMetadata();
     resetUserState();
     authState = {
@@ -144,17 +145,22 @@ export async function initAuth() {
       const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
       if (!authState.authenticated) {
         await clearOfflineUserCache();
+        await clearOfflineImportQueue();
         resetUserState();
         clearSignedInMetadata();
       } else if (uid && prevUid && prevUid !== uid) {
         await clearOfflineUserCache();
+        await clearOfflineImportQueue();
         resetUserState();
         recordSignedInMetadata(authState.user);
       } else if (uid) {
         recordSignedInMetadata(authState.user);
       }
     } catch {
-      if (!authState.authenticated) await clearOfflineUserCache();
+      if (!authState.authenticated) {
+        await clearOfflineUserCache();
+        await clearOfflineImportQueue();
+      }
     }
   }
 
@@ -199,6 +205,7 @@ export async function signInWithGoogle() {
       const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
       if (prevUid && uid && prevUid !== uid) {
         await clearOfflineUserCache();
+        await clearOfflineImportQueue();
         resetUserState();
       }
       if (uid) recordSignedInMetadata(authState.user);
@@ -239,6 +246,7 @@ export async function signOutUser() {
   clearSignedInMetadata();
   resetUserState();
   await clearOfflineUserCache();
+  await clearOfflineImportQueue();
   renderUserChrome();
 }
 

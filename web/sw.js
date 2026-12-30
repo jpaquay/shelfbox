@@ -1,5 +1,5 @@
 /* ShelfBox Read-Only Offline Service Worker */
-const SHELL_CACHE = 'shelfbox-shell-v9';
+const SHELL_CACHE = 'shelfbox-shell-v10';
 const DATA_CACHE_PREFIX = 'shelfbox-data-';
 const DATA_CACHE = `${DATA_CACHE_PREFIX}v3`;
 const SHELL_FETCH_TIMEOUT_MS = 2800;
@@ -18,7 +18,6 @@ const SHELL_ASSETS = [
   './auth.js',
   './demo_data.js',
   './byok_wizard.js',
-  './import_queue.js',
   './i18n.js',
   './voice.js',
   './voice-worklet.js',
@@ -155,10 +154,14 @@ self.addEventListener('fetch', (event) => {
         return res;
       })
       .catch(async () => {
-        const cached = await caches.match(request);
+        const shellCache = await caches.open(SHELL_CACHE);
+        const cached = (await shellCache.match(request))
+          || (await shellCache.match(request, { ignoreSearch: true }));
         if (cached) return cached;
         if (request.mode === 'navigate') {
-          const fallback = await caches.match('./index.html') || await caches.match('./');
+          const fallback = (await shellCache.match('./index.html'))
+            || (await shellCache.match('./'))
+            || (await shellCache.match('./index.html', { ignoreSearch: true }));
           if (fallback) return fallback;
         }
         return new Response('Offline', { status: 503, statusText: 'Service Unavailable' });

@@ -383,8 +383,23 @@ func TestFrontendUXAndA11yInvariants(t *testing.T) {
 		t.Errorf("i18n.js must guard #btn-locale-toggle against duplicate listener registration")
 	}
 	swJS := readAsset("sw.js")
-	if !strings.Contains(swJS, "'shelfbox-shell-v9'") || !strings.Contains(swJS, "'./voice-worklet.js'") || !strings.Contains(swJS, "'./import_queue.js'") {
-		t.Errorf("sw.js must bump SHELL_CACHE to v9 and precache ./voice-worklet.js and ./import_queue.js")
+	if !strings.Contains(swJS, "'shelfbox-shell-v10'") || !strings.Contains(swJS, "'./voice-worklet.js'") {
+		t.Errorf("sw.js must bump SHELL_CACHE to v10 and precache ./voice-worklet.js")
+	}
+	if strings.Contains(swJS, "'./import_queue.js'") {
+		t.Errorf("sw.js must not eagerly precache lazy ./import_queue.js in SHELL_ASSETS")
+	}
+	if !strings.Contains(swJS, "shellCache.match(request, { ignoreSearch: true })") {
+		t.Errorf("sw.js must fall back with ignoreSearch: true strictly on SHELL_CACHE")
+	}
+	if dataIdx := strings.Index(swJS, "DATA_CACHE"); dataIdx >= 0 {
+		shellIdx := strings.Index(swJS, "const shellCache = await caches.open(SHELL_CACHE);")
+		if shellIdx > dataIdx && strings.Contains(swJS[dataIdx:shellIdx], "ignoreSearch") {
+			t.Errorf("sw.js must NEVER use ignoreSearch on DATA_CACHE responses")
+		}
+	}
+	if !strings.Contains(styles, "background: var(--accent-solid);") || !strings.Contains(styles, "--danger: #b91c1c;") {
+		t.Errorf("styles.css must preserve WCAG 1.4.3 fixes (--accent-solid skip-link and #b91c1c light --danger)")
 	}
 	if strings.Contains(voiceJS, "new Blob([workletCode]") {
 		t.Errorf("voice.js must load ./voice-worklet.js instead of inline Blob URL")

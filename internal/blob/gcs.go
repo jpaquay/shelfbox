@@ -19,8 +19,9 @@ import (
 
 // GCSStore persists tenant-scoped covers and scan photos in a Google Cloud Storage bucket.
 type GCSStore struct {
-	client *storage.Client
-	bucket string
+	client           *storage.Client
+	bucket           string
+	RequireTenantUID bool
 }
 
 func isValidBucketName(name string) bool {
@@ -85,6 +86,9 @@ func (g *GCSStore) objectKey(ctx context.Context, kind, filename string) (string
 	}
 	uid := db.UserIDFromContext(ctx)
 	if uid == "" || uid == db.DefaultUserID {
+		if g.RequireTenantUID {
+			return "", errors.New("tenant user id is required")
+		}
 		return k + "/" + base, nil
 	}
 	if !isValidTenantUID(uid) {

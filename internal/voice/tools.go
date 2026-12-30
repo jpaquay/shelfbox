@@ -4,12 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 )
+
+func safeToolError(toolName string, err error) map[string]any {
+	if err != nil {
+		log.Printf("voice tool %s failed: %s", toolName, crypto.RedactSecrets(err.Error()))
+	}
+	return map[string]any{"error": "unable to complete library operation right now"}
+}
 
 const (
 	maxToolMetaRunes    = 250
@@ -245,7 +254,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		if locName := strArg(args, "location_name"); locName != "" {
 			locs, err := store.ListLocations(ctx)
 			if err != nil {
-				return map[string]any{"error": err.Error()}, nil
+				return safeToolError(name, err), nil
 			}
 			lower := foldLatin(locName)
 			var exactMatches, partialMatches []db.Location
@@ -287,7 +296,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		}
 		items, total, err := store.ListItems(ctx, filter)
 		if err != nil {
-			return map[string]any{"error": err.Error()}, nil
+			return safeToolError(name, err), nil
 		}
 		summaries := make([]map[string]any, 0, len(items))
 		for _, it := range items {
@@ -346,7 +355,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 			items, total, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 5})
 			if err != nil {
-				return map[string]any{"error": err.Error()}, nil
+				return safeToolError(name, err), nil
 			}
 			if len(items) == 0 {
 				return map[string]any{"found": false, "message": "No matching book or comic found."}, nil
@@ -387,7 +396,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	case "get_library_stats":
 		st, err := store.GetStats(ctx)
 		if err != nil {
-			return map[string]any{"error": err.Error()}, nil
+			return safeToolError(name, err), nil
 		}
 		return map[string]any{
 			"total_items":       st.TotalItems,
@@ -405,7 +414,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	case "get_series_gaps":
 		allSeries, err := store.ListSeries(ctx)
 		if err != nil {
-			return map[string]any{"error": err.Error()}, nil
+			return safeToolError(name, err), nil
 		}
 		rawQ := strArg(args, "series_name")
 		q := foldLatin(rawQ)
@@ -477,7 +486,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	case "list_locations":
 		locs, err := store.ListLocations(ctx)
 		if err != nil {
-			return map[string]any{"error": err.Error()}, nil
+			return safeToolError(name, err), nil
 		}
 		out := make([]map[string]any, 0, len(locs))
 		for _, l := range locs {
@@ -541,7 +550,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			}
 			items, total, err := store.ListItems(ctx, db.ItemFilter{Query: q, Limit: 5})
 			if err != nil {
-				return map[string]any{"error": err.Error()}, nil
+				return safeToolError(name, err), nil
 			}
 			if len(items) == 0 {
 				return map[string]any{"updated": false, "message": "No matching book found."}, nil
@@ -593,7 +602,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			LabelIDs:       labelIDs,
 		})
 		if err != nil {
-			return map[string]any{"error": err.Error()}, nil
+			return safeToolError(name, err), nil
 		}
 		return map[string]any{
 				"updated":        true,

@@ -1,7 +1,7 @@
 import { api, esc, url, state, toast, getThemePreference, setTheme, isAbortError, confirmDialog, withSubmitLock, openImportDialog } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
-import { getLocale, setLocale, t } from '../i18n.js';
+import { getLocale, setLocale, t, tHtml } from '../i18n.js';
 
 function getModelOptions() {
   return [
@@ -167,7 +167,7 @@ export async function renderSettings(container, signal) {
         <section class="panel">
           <h2 class="panel-heading-top">${esc(t('settings.enrichSectionTitle'))}</h2>
           <p class="muted">
-            ${t('settings.missingStatsHtml', { covers: st.missing_covers || 0, summaries: st.missing_summaries || 0 })}
+            ${tHtml('settings.missingStatsHtml', { covers: st.missing_covers || 0, summaries: st.missing_summaries || 0 })}
           </p>
           <div class="settings-enrich-actions">
             <button type="button" class="btn btn-blue" id="btn-enrich-all" ${demo ? 'disabled' : ''}>${esc(t('settings.fetchMissingBtn'))}</button>

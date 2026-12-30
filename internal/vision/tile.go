@@ -1202,10 +1202,22 @@ func encodeJPEGNormalizedCrop(src image.Image, box [4]int, minWidthPx int) ([]by
 	draw.Draw(cropped, cropRect, src, image.Point{X: x0, Y: y0}, draw.Src)
 
 	var outImg image.Image = cropped
+	const (
+		maxCropUpscaleHeightPx = 4096
+		maxCropUpscalePixels   = 4_000_000
+	)
 	if minWidthPx > 0 && cropW < minWidthPx {
 		scale := float64(minWidthPx) / float64(cropW)
 		if scale > 3.0 {
 			scale = 3.0
+		}
+		if cropH > 0 {
+			if hCap := float64(maxCropUpscaleHeightPx) / float64(cropH); hCap < scale {
+				scale = hCap
+			}
+			if pCap := math.Sqrt(float64(maxCropUpscalePixels) / (float64(cropW) * float64(cropH))); pCap < scale {
+				scale = pCap
+			}
 		}
 		if scale > 1.05 {
 			dstW := max(1, int(math.Round(float64(cropW)*scale)))

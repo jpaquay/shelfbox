@@ -65,7 +65,9 @@ func FuzzSanitizeCSVCell(f *testing.F) {
 	f.Add("+1+1")
 	f.Add("-2+3")
 	f.Add("@HYPERLINK(\"http://evil.example\")")
+	f.Add("|cmd|'/C calc'!A0")
 	f.Add(" \t=cmd|' /C calc'!A0")
+	f.Add("\xff=1+1")
 	f.Add("\r\n=1")
 	f.Add("Normal Book Title")
 	f.Add("")
@@ -76,7 +78,7 @@ func FuzzSanitizeCSVCell(f *testing.F) {
 			return
 		}
 		switch out[0] {
-		case '=', '+', '-', '@', '\t', '\r':
+		case '=', '+', '-', '@', '|', '\t', '\r':
 			t.Fatalf("sanitizeCSVCell(%q) left dangerous leading byte %q in %q", cell, out[0], out)
 		}
 	})

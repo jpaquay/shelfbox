@@ -72,14 +72,13 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 		}
 	}
 	trimmed := strings.TrimSpace(filename)
-	if trimmed == "" || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
+	if trimmed == "" || strings.ContainsAny(trimmed, `/\`) {
 		return "", "", errors.New("invalid blob filename")
 	}
-	base := filepath.Base(trimmed)
-	if base == "" || base == "." || base == ".." || len(base) > maxBlobFilenameLen || !utf8.ValidString(base) || strings.ContainsAny(base, `/\`) {
+	if trimmed == "." || trimmed == ".." || len(trimmed) > maxBlobFilenameLen || !utf8.ValidString(trimmed) {
 		return "", "", errors.New("invalid blob filename")
 	}
-	return kind, base, nil
+	return kind, trimmed, nil
 }
 
 func (l *LocalStore) relPath(kind, filename string) (string, error) {

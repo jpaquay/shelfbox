@@ -54,23 +54,33 @@ type quotaBlockError struct {
 	Message    string
 }
 
-func (s *Server) getIntSetting(ctx context.Context, key string) int {
+var errCorruptQuotaCounter = errors.New("corrupt quota counter")
+
+func (s *Server) getQuotaCounter(ctx context.Context, key string) (int, error) {
 	raw, err := s.Store.GetSetting(ctx, key)
 	if err != nil {
-		return 0
+		return math.MaxInt, err
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return 0
+		return 0, nil
 	}
 	v, err := strconv.Atoi(trimmed)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(trimmed, "-") {
-			return math.MaxInt
+			return math.MaxInt, nil
 		}
-		return 0
+		return math.MaxInt, errCorruptQuotaCounter
 	}
 	if v < 0 {
+		return math.MaxInt, errCorruptQuotaCounter
+	}
+	return v, nil
+}
+
+func (s *Server) getIntSetting(ctx context.Context, key string) int {
+	v, err := s.getQuotaCounter(ctx, key)
+	if err != nil {
 		return 0
 	}
 	return v
@@ -265,7 +275,24 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	// Per-UID striped lock serializes store read+write without blocking unrelated users across Firestore RPCs.
 	uidMu := s.userQuotaLock(uid)
 	uidMu.Lock()
-	used := s.getIntSetting(ctx, settingKey)
+	used, qErr := s.getQuotaCounter(ctx, settingKey)
+	if qErr != nil {
+		uidMu.Unlock()
+		if errors.Is(qErr, errCorruptQuotaCounter) {
+			log.Printf("quota counter corrupt (uid=%s key=%s)", uid, settingKey)
+			return "", "", noop, noop, &quotaBlockError{
+				HTTPStatus: http.StatusPaymentRequired,
+				Code:       "STARTER_QUOTA_EXCEEDED",
+				Message:    exceededMsg,
+			}
+		}
+		log.Printf("quota counter read failed (uid=%s key=%s): %s", uid, settingKey, crypto.RedactSecrets(qErr.Error()))
+		return "", "", noop, noop, &quotaBlockError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       "QUOTA_UNAVAILABLE",
+			Message:    "Quota service temporarily unavailable. Please try again shortly.",
+		}
+	}
 
 	slotKey := uid + ":" + kind
 	s.quotaMu.Lock()
@@ -301,6 +328,49 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	s.quotaMu.Unlock()
 	uidMu.Unlock()
 
+	releaseInFlight := func() {
+		s.quotaMu.Lock()
+		if dailyLimiter != nil {
+			if d := s.inFlightDaily[dailyKey]; d <= 1 {
+				delete(s.inFlightDaily, dailyKey)
+			} else {
+				s.inFlightDaily[dailyKey] = d - 1
+			}
+		}
+		if n := s.inFlightStarter[slotKey]; n <= 1 {
+			delete(s.inFlightStarter, slotKey)
+		} else {
+			s.inFlightStarter[slotKey] = n - 1
+		}
+		s.quotaMu.Unlock()
+	}
+
+	dailyPreReserved := false
+	if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && dailyLimiter != nil && dailyLimiter.limit > 0 {
+		reserveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		day := time.Now().UTC().Format("2006-01-02")
+		allowed, dErr := atomicStore.ReserveGlobalDailyCap(reserveCtx, dailyKey, day, dailyLimiter.limit)
+		cancel()
+		if dErr != nil {
+			releaseInFlight()
+			log.Printf("daily cap reserve error (key=%s): %s", dailyKey, crypto.RedactSecrets(dErr.Error()))
+			return "", "", noop, noop, &quotaBlockError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "QUOTA_UNAVAILABLE",
+				Message:    "Quota service temporarily unavailable. Please try again shortly.",
+			}
+		}
+		if !allowed {
+			releaseInFlight()
+			return "", "", noop, noop, &quotaBlockError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "SERVER_DAILY_CAP_REACHED",
+				Message:    capMsg,
+			}
+		}
+		dailyPreReserved = true
+	}
+
 	var finalizeOnce sync.Once
 	releaseSlot := func(persist bool) {
 		finalizeOnce.Do(func() {
@@ -316,25 +386,29 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 				defer cancel()
 				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok {
 					if _, allowed, qErr := atomicStore.IncrementQuotaIfUnderLimit(persistCtx, settingKey, limit); qErr != nil {
-						log.Printf("quota increment error (uid=%s key=%s): %v", uid, settingKey, qErr)
+						log.Printf("quota increment error (uid=%s key=%s): %s", uid, settingKey, crypto.RedactSecrets(qErr.Error()))
 					} else if !allowed {
 						log.Printf("quota atomic cap reached on commit (uid=%s key=%s limit=%d)", uid, settingKey, limit)
 					}
-					if dailyLimiter != nil && dailyLimiter.limit > 0 {
+					if !dailyPreReserved && dailyLimiter != nil && dailyLimiter.limit > 0 {
 						day := time.Now().UTC().Format("2006-01-02")
 						if allowed, dErr := atomicStore.ReserveGlobalDailyCap(persistCtx, dailyKey, day, dailyLimiter.limit); dErr != nil {
-							log.Printf("daily cap reserve error (key=%s): %v", dailyKey, dErr)
+							log.Printf("daily cap reserve error (key=%s): %s", dailyKey, crypto.RedactSecrets(dErr.Error()))
 						} else if !allowed {
 							log.Printf("daily cap reached on commit (key=%s limit=%d)", dailyKey, dailyLimiter.limit)
 						}
 					}
 				} else {
-					cur := s.getIntSetting(persistCtx, settingKey)
-					if cur < math.MaxInt {
-						cur++
-					}
-					if err := s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur)); err != nil {
-						log.Printf("quota persist error (uid=%s key=%s): %v", uid, settingKey, err)
+					cur, rErr := s.getQuotaCounter(persistCtx, settingKey)
+					if rErr != nil {
+						log.Printf("quota read error on commit (uid=%s key=%s): %s", uid, settingKey, crypto.RedactSecrets(rErr.Error()))
+					} else {
+						if cur < math.MaxInt {
+							cur++
+						}
+						if err := s.Store.SetSetting(persistCtx, settingKey, strconv.Itoa(cur)); err != nil {
+							log.Printf("quota persist error (uid=%s key=%s): %s", uid, settingKey, crypto.RedactSecrets(err.Error()))
+						}
 					}
 				}
 			}

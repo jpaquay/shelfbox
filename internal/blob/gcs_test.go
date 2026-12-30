@@ -448,8 +448,15 @@ func TestGCSObjectKeyEdgeCases(t *testing.T) {
 			name:     "empty uid defaults to scans prefix",
 			ctx:      ctx,
 			kind:     KindScans,
-			filename: "../../etc/scan.png",
+			filename: "scan.png",
 			wantKey:  "scans/scan.png",
+		},
+		{
+			name:     "traversal filename rejected for scans",
+			ctx:      ctx,
+			kind:     KindScans,
+			filename: "../../etc/scan.png",
+			wantErr:  true,
 		},
 		{
 			name:     "default uid uses covers prefix",
@@ -462,8 +469,15 @@ func TestGCSObjectKeyEdgeCases(t *testing.T) {
 			name:     "tenant uid scopes covers under users prefix",
 			ctx:      db.WithUserID(ctx, "tenant-42"),
 			kind:     KindCovers,
-			filename: "../nested/cover.jpg",
+			filename: "cover.jpg",
 			wantKey:  "users/tenant-42/covers/cover.jpg",
+		},
+		{
+			name:     "nested traversal filename rejected for covers",
+			ctx:      db.WithUserID(ctx, "tenant-42"),
+			kind:     KindCovers,
+			filename: "../nested/cover.jpg",
+			wantErr:  true,
 		},
 		{
 			name:     "tenant uid scopes scans under scans prefix",
@@ -526,8 +540,12 @@ func TestGCSStorePutGetDeleteAndContentTypeDetection(t *testing.T) {
 	ctx := db.WithUserID(context.Background(), "uid-abc")
 	pngData := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0}, 80)...)
 
+	// Traversal filename with slashes is rejected outright.
+	if err := g.Put(ctx, KindCovers, "../evil/book.png", pngData, "image/png"); err == nil {
+		t.Fatal("expected Put to reject filename with slashes")
+	}
 	// Explicit content type and tenant scoping on Put.
-	if err := g.Put(ctx, KindCovers, "../evil/book.png", pngData, "image/png"); err != nil {
+	if err := g.Put(ctx, KindCovers, "book.png", pngData, "image/png"); err != nil {
 		t.Fatalf("Put explicit CT: %v", err)
 	}
 	wantKey := "users/uid-abc/covers/book.png"

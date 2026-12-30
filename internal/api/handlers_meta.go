@@ -10,18 +10,33 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jpaquay/shelfbox/internal/auth"
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/crypto"
 	"github.com/jpaquay/shelfbox/internal/db"
 	"github.com/jpaquay/shelfbox/internal/enrich"
 	"github.com/jpaquay/shelfbox/internal/vision"
 )
+
+const maxLocationNameLen = 200
+
+var preferredLangRe = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{2,8})*$`)
+
+func rateLimitKeyForRequest(r *http.Request) string {
+	keyID := db.UserIDFromContext(r.Context())
+	if keyID == "" || keyID == db.DefaultUserID {
+		keyID = "ip:" + clientIPFromRequest(r)
+	}
+	return keyID
+}
 
 func (s *Server) blobBackend() string {
 	if strings.TrimSpace(s.Cfg.GCSBucket) != "" {
@@ -110,6 +125,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.PreferredLanguage != nil {
+		lang := strings.ToLower(strings.TrimSpace(*body.PreferredLanguage))
+		if lang != "" && (len(lang) > 16 || !preferredLangRe.MatchString(lang)) {
+			writeCodeError(w, http.StatusBadRequest, "INVALID_LANGUAGE", "invalid preferred_language")
+			return
+		}
+	}
 	var autoVisionModel string
 	if body.GeminiAPIKey != nil {
 		rawKey := strings.TrimSpace(*body.GeminiAPIKey)
@@ -149,10 +171,19 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 				writeStoreError(w, err)
 				return
 			}
-			_ = s.Store.SetSetting(r.Context(), settingGeminiFingerprint, crypto.Fingerprint(rawKey))
-			_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid")
+			if err := s.Store.SetSetting(r.Context(), settingGeminiFingerprint, crypto.Fingerprint(rawKey)); err != nil {
+				writeStoreError(w, err)
+				return
+			}
+			if err := s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid"); err != nil {
+				writeStoreError(w, err)
+				return
+			}
 			if tier != "" {
-				_ = s.Store.SetSetting(r.Context(), settingGeminiTier, tier)
+				if err := s.Store.SetSetting(r.Context(), settingGeminiTier, tier); err != nil {
+					writeStoreError(w, err)
+					return
+				}
 			}
 		}
 	}
@@ -276,6 +307,10 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, keySource, _, _, _ := s.resolveGeminiConfig(r.Context())
+	if s.Cfg.AuthMode == "firebase" && keySource != "settings" && !auth.IsEmailVerified(r.Context()) {
+		writeCodeError(w, http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Please verify your Google account email or connect your own AI Studio API key.")
+		return
+	}
 	capped := len(ids) >= limit
 	if keySource != "settings" && len(ids) > 0 {
 		if s.Cfg.ServerDailyEnrichCap == 0 {
@@ -322,6 +357,14 @@ func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	if len(body.Name) > maxLocationNameLen || len(body.Description) > maxItemTextLen {
+		writeError(w, http.StatusBadRequest, "location field exceeds max length")
+		return
+	}
+	if pid := strings.TrimSpace(body.ParentID); pid != "" && !isValidResourceID(pid) {
+		writeError(w, http.StatusBadRequest, "invalid parent_id")
+		return
+	}
 	loc, err := s.Store.CreateLocation(r.Context(), body.Name, body.Description, body.ParentID)
 	if err != nil {
 		writeStoreError(w, err)
@@ -332,6 +375,10 @@ func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateLocation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid location id")
+		return
+	}
 	var body struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -339,6 +386,14 @@ func (s *Server) handleUpdateLocation(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.Name) > maxLocationNameLen || len(body.Description) > maxItemTextLen {
+		writeError(w, http.StatusBadRequest, "location field exceeds max length")
+		return
+	}
+	if pid := strings.TrimSpace(body.ParentID); pid != "" && !isValidResourceID(pid) {
+		writeError(w, http.StatusBadRequest, "invalid parent_id")
 		return
 	}
 	loc, err := s.Store.UpdateLocation(r.Context(), id, body.Name, body.Description, body.ParentID)
@@ -351,6 +406,10 @@ func (s *Server) handleUpdateLocation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteLocation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !isValidResourceID(id) {
+		writeError(w, http.StatusBadRequest, "invalid location id")
+		return
+	}
 	if err := s.Store.DeleteLocation(r.Context(), id); err != nil {
 		writeStoreError(w, err)
 		return
@@ -428,18 +487,37 @@ func (s *Server) handleDeleteLabel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
+	if s.LookupLimiter != nil && !s.LookupLimiter.Allow("lookup:"+rateLimitKeyForRequest(r)) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many lookup requests. Please wait before trying again.")
+		return
+	}
+	q := r.URL.Query()
+	isbn := q.Get("isbn")
+	title := q.Get("title")
+	series := q.Get("series")
+	volume := q.Get("volume")
+	author := q.Get("author")
+	lang := q.Get("lang")
+	if len(isbn) > maxItemCodeLen ||
+		len(title) > maxQueryParamLen ||
+		len(series) > maxQueryParamLen ||
+		len(volume) > maxFilterParamLen ||
+		len(author) > maxQueryParamLen ||
+		len(lang) > maxItemCodeLen {
+		writeError(w, http.StatusBadRequest, "query parameter exceeds max length")
+		return
+	}
 	if s.Enrich == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"matches": []any{}})
 		return
 	}
-	q := r.URL.Query()
 	matches := s.Enrich.SearchMatches(r.Context(), enrich.SearchQuery{
-		ISBN:         q.Get("isbn"),
-		Title:        q.Get("title"),
-		SeriesName:   q.Get("series"),
-		VolumeNumber: q.Get("volume"),
-		Author:       q.Get("author"),
-		Language:     q.Get("lang"),
+		ISBN:         isbn,
+		Title:        title,
+		SeriesName:   series,
+		VolumeNumber: volume,
+		Author:       author,
+		Language:     lang,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"matches": matches})
 }
@@ -531,7 +609,12 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			commitUsage()
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		log.Printf("quick identify vision error: %s", crypto.RedactSecrets(err.Error()))
+		writeError(w, http.StatusBadGateway, "vision identification failed")
+		return
+	}
+	if detected == nil {
+		writeError(w, http.StatusBadGateway, "vision identification failed")
 		return
 	}
 	commitUsage()
@@ -666,6 +749,10 @@ func sanitizeExportSeries(sr db.Series) db.Series {
 }
 
 func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
+	if s.ExportLimiter != nil && !s.ExportLimiter.Allow("export:"+rateLimitKeyForRequest(r)) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many export requests. Please wait before trying again.")
+		return
+	}
 	items, err := s.listAllItemsForExport(r.Context())
 	if err != nil {
 		writeStoreError(w, err)
@@ -716,8 +803,8 @@ func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 
 func isCSVFormulaPrefix(r rune) bool {
 	switch r {
-	case '=', '+', '-', '@',
-		'\uff1d', '\uff0b', '\uff0d', '\uff20',
+	case '=', '+', '-', '@', '|',
+		'\uff1d', '\uff0b', '\uff0d', '\uff20', '\uff5c',
 		'\ufe66', '\ufe62', '\ufe63', '\ufe6b',
 		'\u2212':
 		return true
@@ -734,25 +821,31 @@ func sanitizeCSVCell(s string) string {
 		return s
 	}
 	first := s[0]
-	if first < 0x20 || first == 0x7f || first == '=' || first == '+' || first == '-' || first == '@' {
+	if first < 0x20 || first == 0x7f || first == '=' || first == '+' || first == '-' || first == '@' || first == '|' {
 		return "'" + s
 	}
 	if first < 0x80 && first != ' ' {
 		return s
 	}
-	if firstRune, _ := utf8.DecodeRuneInString(s); unicode.IsControl(firstRune) || isCSVFormulaPrefix(firstRune) {
-		return "'" + s
-	}
-	trimmed := strings.TrimLeftFunc(s, isCSVLeadingIgnorable)
-	if trimmed != "" {
-		if r, _ := utf8.DecodeRuneInString(trimmed); isCSVFormulaPrefix(r) {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if isCSVFormulaPrefix(r) {
 			return "'" + s
 		}
+		if (r == utf8.RuneError && size == 1) || isCSVLeadingIgnorable(r) {
+			i += size
+			continue
+		}
+		break
 	}
 	return s
 }
 
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+	if s.ExportLimiter != nil && !s.ExportLimiter.Allow("export:"+rateLimitKeyForRequest(r)) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many export requests. Please wait before trying again.")
+		return
+	}
 	items, err := s.listAllItemsForExport(r.Context())
 	if err != nil {
 		writeStoreError(w, err)
@@ -798,6 +891,10 @@ func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.Store.Backend() != "sqlite" {
+		writeError(w, http.StatusNotImplemented, "SQLite backup is only available on the sqlite storage backend")
+		return
+	}
 	if s.backupSem != nil {
 		select {
 		case s.backupSem <- struct{}{}:
@@ -810,19 +907,19 @@ func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {
 	tmpDir := strings.TrimSpace(s.Cfg.DataDir)
 	if tmpDir != "" {
 		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			log.Printf("backup mkdir failed: %s", crypto.RedactSecrets(err.Error()))
+			writeError(w, http.StatusInternalServerError, "failed to create database backup")
 			return
 		}
 	}
-	f, err := os.CreateTemp(tmpDir, "shelfbox-backup-*.db")
+	subDir, err := os.MkdirTemp(tmpDir, "shelfbox-backup-*")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("backup temp dir failed: %s", crypto.RedactSecrets(err.Error()))
+		writeError(w, http.StatusInternalServerError, "failed to create database backup")
 		return
 	}
-	tmpFile := f.Name()
-	_ = f.Close()
-	_ = os.Remove(tmpFile)
-	defer os.Remove(tmpFile)
+	defer os.RemoveAll(subDir)
+	tmpFile := filepath.Join(subDir, "shelfbox-backup.db")
 
 	if err := s.Store.BackupTo(r.Context(), tmpFile); err != nil {
 		writeStoreError(w, err)

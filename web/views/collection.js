@@ -291,8 +291,7 @@ function wireResultsEvents(container, items, total, f, parentSignal) {
       if (!it) return;
       if (img.dataset.tableCover === '1') {
         const fallback = document.createElement('span');
-        fallback.className = 'muted';
-        fallback.style.fontSize = '0.72rem';
+        fallback.className = 'muted table-cover-empty';
         fallback.textContent = '—';
         img.replaceWith(fallback);
       } else {

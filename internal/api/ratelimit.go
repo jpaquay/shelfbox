@@ -34,7 +34,8 @@ var (
 		}
 		return out
 	}()
-	httpTestClientIP = net.ParseIP("192.0.2.1")
+	httpTestClientIP  = net.ParseIP("192.0.2.1")
+	allowTestClientIP = false
 )
 
 type rateWindow struct {
@@ -213,8 +214,8 @@ func isTrustedProxyRemoteAddr(remoteAddr string) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || (cgnatCIDR != nil && cgnatCIDR.Contains(ip)) {
 		return true
 	}
-	// Allow Go net/http/httptest default RemoteAddr ("192.0.2.1:1234") in unit tests.
-	return httpTestClientIP != nil && ip.Equal(httpTestClientIP)
+	// Allow Go net/http/httptest default RemoteAddr ("192.0.2.1:1234") only in unit tests.
+	return allowTestClientIP && httpTestClientIP != nil && ip.Equal(httpTestClientIP)
 }
 
 func clientIPFromRequest(r *http.Request) string {

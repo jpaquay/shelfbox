@@ -3,6 +3,7 @@ package vision
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 )
 
@@ -11,6 +12,9 @@ const (
 	maxBatchMaxAttempts     = 10
 	defaultBatchBaseDelay   = 100 * time.Millisecond
 	defaultBatchMaxDelay    = 5 * time.Second
+	maxBatchExtractionItems = 100
+	maxBatchExtractionTotal = 2000
+	maxBatchVisionWorkers   = 4
 )
 
 // BatchItemRequest represents one spine-vision extraction unit in a batch.
@@ -28,6 +32,8 @@ type BatchOptions struct {
 	BaseDelay time.Duration
 	// MaxDelay caps the exponential backoff delay. Values <= 0 default to 5s.
 	MaxDelay time.Duration
+	// MaxWorkers bounds optional concurrent extraction (<= 1 runs sequentially, capped at 4).
+	MaxWorkers int
 	// Sleep optionally overrides backoff waiting for deterministic offline tests.
 	Sleep func(ctx context.Context, d time.Duration) error
 	// IsRetryable classifies whether an error warrants another attempt.
@@ -79,6 +85,9 @@ func (o BatchOptions) normalized() BatchOptions {
 	if o.MaxDelay < o.BaseDelay {
 		o.MaxDelay = o.BaseDelay
 	}
+	if o.MaxWorkers > maxBatchVisionWorkers {
+		o.MaxWorkers = maxBatchVisionWorkers
+	}
 	if o.IsRetryable == nil {
 		o.IsRetryable = isRetryableTileError
 	}
@@ -118,15 +127,27 @@ func RunBatchExtraction(
 		Deduplicated: make([]RoutedDetection, 0),
 	}
 
-	var allRouted []RoutedDetection
-	for i, item := range items {
+	limit := len(items)
+	if limit > maxBatchExtractionItems {
+		for i := maxBatchExtractionItems; i < len(items); i++ {
+			err := errors.New("batch extraction exceeds maximum item limit")
+			summary.Results[i] = BatchItemResult{
+				ID:    items[i].ID,
+				Err:   err,
+				Error: err.Error(),
+			}
+			summary.FailedItems++
+		}
+		limit = maxBatchExtractionItems
+	}
+
+	processOne := func(i int) BatchItemResult {
+		item := items[i]
 		res := BatchItemResult{ID: item.ID}
 		if fn == nil {
 			res.Err = errors.New("batch extraction function is nil")
 			res.Error = res.Err.Error()
-			summary.Results[i] = res
-			summary.FailedItems++
-			continue
+			return res
 		}
 
 		var (
@@ -157,32 +178,68 @@ func RunBatchExtraction(
 			}
 		}
 
-		summary.TotalRetries += res.Retries
 		if err != nil {
 			res.Err = err
 			res.Error = err.Error()
-			summary.Results[i] = res
-			summary.FailedItems++
-			continue
+			return res
 		}
 
-		parsed, parseErr := ParseVisionResponseStrict(rawOut)
+		// Parse strictly without redundant inner cross-item dedup/sort; batch aggregates once below.
+		parsed, parseErr := parseVisionResponseStrict(rawOut, false)
 		if parseErr != nil {
 			res.Err = parseErr
 			res.Error = parseErr.Error()
-			summary.Results[i] = res
-			summary.FailedItems++
-			continue
+			return res
 		}
 
 		res.Books = parsed.Items
 		res.Accepted = parsed.Accepted
 		res.NeedsReview = parsed.NeedsReview
 		res.Warnings = parsed.Warnings
-		summary.WarningCount += len(parsed.Warnings)
-		summary.Results[i] = res
+		return res
+	}
+
+	workers := cfg.MaxWorkers
+	if workers <= 1 || limit <= 1 {
+		for i := 0; i < limit; i++ {
+			summary.Results[i] = processOne(i)
+		}
+	} else {
+		if workers > limit {
+			workers = limit
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < limit; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				summary.Results[idx] = processOne(idx)
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	var allRouted []RoutedDetection
+	for i := 0; i < limit; i++ {
+		res := summary.Results[i]
+		summary.TotalRetries += res.Retries
+		if res.Err != nil {
+			summary.FailedItems++
+			continue
+		}
+		summary.WarningCount += len(res.Warnings)
 		summary.SucceededItems++
-		allRouted = append(allRouted, parsed.Items...)
+		rem := maxBatchExtractionTotal - len(allRouted)
+		if rem > 0 {
+			if len(res.Books) > rem {
+				allRouted = append(allRouted, res.Books[:rem]...)
+			} else {
+				allRouted = append(allRouted, res.Books...)
+			}
+		}
 	}
 
 	deduped := DeduplicateRoutedDetections(allRouted)

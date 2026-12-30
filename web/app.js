@@ -418,17 +418,63 @@ export async function openImportDialog() {
     toast(t('demo.readOnlyError'), true);
     return;
   }
+  const auth = getAuthState();
+  const ownerUid = auth.user?.uid || auth.user?.email || '';
   const mod = await loadImportModule();
   await mod.openImportModal({
     apiFn: api,
     t,
     toast,
+    ownerUid,
     onImported: () => route(),
     onQueueChange: (count) => syncOfflineQueueBadge(count),
   });
 }
 
 let cachedQueuedImportCount = 0;
+let authBootComplete = false;
+const IMPORT_QUEUE_PENDING_FLAG = 'shelfbox-import-queue-has-pending';
+const IMPORT_QUEUE_LS_KEY = 'shelfbox-import-queue-v1';
+const IMPORT_QUEUE_IDB_NAME = 'shelfbox-offline-queue';
+
+function hasPendingQueuedImportFlag() {
+  try {
+    return localStorage.getItem(IMPORT_QUEUE_PENDING_FLAG) === '1'
+      || Boolean(localStorage.getItem(IMPORT_QUEUE_LS_KEY));
+  } catch {
+    return false;
+  }
+}
+
+export async function clearOfflineImportQueue() {
+  cachedQueuedImportCount = 0;
+  try {
+    localStorage.removeItem(IMPORT_QUEUE_LS_KEY);
+    localStorage.removeItem(IMPORT_QUEUE_PENDING_FLAG);
+  } catch {
+    // ignore
+  }
+  if (importModulePromise) {
+    try {
+      const mod = await importModulePromise;
+      await mod.clearQueuedBatches();
+    } catch {
+      // ignore
+    }
+  } else if (typeof indexedDB !== 'undefined' && typeof indexedDB.deleteDatabase === 'function') {
+    await new Promise((resolve) => {
+      try {
+        const req = indexedDB.deleteDatabase(IMPORT_QUEUE_IDB_NAME);
+        req.onsuccess = () => resolve();
+        req.onerror = () => resolve();
+        req.onblocked = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  syncOfflineQueueBadge(0);
+}
 
 function syncOfflineQueueBadge(count) {
   if (typeof count === 'number') {
@@ -449,15 +495,19 @@ function syncOfflineQueueBadge(count) {
 }
 
 async function flushQueuedImportsIfOnline() {
-  if (isDemoMode()) return;
+  if (!authBootComplete || isDemoMode()) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!importModulePromise && !hasPendingQueuedImportFlag()) return;
   try {
+    const auth = getAuthState();
+    const expectedOwnerUid = auth.user?.uid || auth.user?.email || '';
     const mod = await loadImportModule();
-    const pending = await mod.listQueuedBatches();
+    const pending = await mod.listQueuedBatches(expectedOwnerUid || undefined);
     syncOfflineQueueBadge(pending.length);
     if (pending.length === 0) return;
     const out = await mod.flushImportQueue({
       apiFn: api,
+      expectedOwnerUid,
       onBatchResult: () => {},
     });
     syncOfflineQueueBadge(out.remaining);
@@ -799,7 +849,7 @@ function initOfflineAndPWA() {
           : t('app.offlineBanner'))
         : '';
     }
-    if (!offline) {
+    if (!offline && authBootComplete) {
       flushQueuedImportsIfOnline().catch(() => {});
     }
   };
@@ -931,7 +981,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     const banner = document.getElementById('offline-banner');
     if (banner && !banner.hidden) {
-      banner.textContent = t('app.offlineBanner');
+      syncOfflineQueueBadge();
     }
     route();
   });
@@ -987,17 +1037,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     resetUserState();
     await clearOfflineUserCache();
-    try {
-      const mod = await loadImportModule();
-      await mod.clearQueuedBatches();
-      syncOfflineQueueBadge(0);
-    } catch {
-      // ignore
-    }
+    await clearOfflineImportQueue();
     route();
   });
 
   await initAuth();
+  authBootComplete = true;
   if (!isDemoMode()) {
     ensureVoiceInitialized().catch(() => {});
     flushQueuedImportsIfOnline().catch(() => {});

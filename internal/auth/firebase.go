@@ -54,6 +54,21 @@ type User struct {
 
 type authUserContextKey struct{}
 type sessionIssuedAtContextKey struct{}
+type authFromBearerContextKey struct{}
+
+// WithAuthFromBearer records whether the request was authenticated via a Bearer ID token.
+func WithAuthFromBearer(ctx context.Context, fromBearer bool) context.Context {
+	return context.WithValue(ctx, authFromBearerContextKey{}, fromBearer)
+}
+
+// AuthFromBearerFromContext returns whether auth came from a Bearer token and whether the flag was set by Middleware.
+func AuthFromBearerFromContext(ctx context.Context) (fromBearer bool, ok bool) {
+	if ctx == nil {
+		return false, false
+	}
+	v, ok := ctx.Value(authFromBearerContextKey{}).(bool)
+	return v, ok
+}
 
 // WithUser attaches User to ctx.
 func WithUser(ctx context.Context, u *User) context.Context {
@@ -741,10 +756,12 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		user, iatNano, _, ok := m.userFromRequestDetailed(r)
+		user, iatNano, fromBearer, ok := m.userFromRequestDetailed(r)
 		if ok && user != nil {
-			ctx := WithSessionIssuedAt(WithUser(db.WithUserID(r.Context(), user.UID), user), iatNano)
+			ctx := WithAuthFromBearer(WithSessionIssuedAt(WithUser(db.WithUserID(r.Context(), user.UID), user), iatNano), fromBearer)
 			r = r.WithContext(ctx)
+		} else {
+			r = r.WithContext(WithAuthFromBearer(r.Context(), false))
 		}
 
 		if isPublicRoute(r.URL.Path) {

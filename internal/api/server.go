@@ -70,6 +70,9 @@ type Server struct {
 	EnrichLimiter         *userRateLimiter
 	BackupLimiter         *userRateLimiter
 	ImportLimiter         *userRateLimiter
+	LookupLimiter         *userRateLimiter
+	ExportLimiter         *userRateLimiter
+	CoverFetchLimiter     *userRateLimiter
 	DailyScanLimiter      *userRateLimiter
 	DailyVoiceLimiter     *userRateLimiter
 	DailyQuickScanLimiter *userRateLimiter
@@ -89,8 +92,9 @@ type Server struct {
 	inFlightStarter  map[string]int
 	inFlightDaily    map[string]int
 
-	backupSem chan struct{}
-	importSem chan struct{}
+	backupSem            chan struct{}
+	importSem            chan struct{}
+	importSemWaitTimeout time.Duration
 
 	revocationCacheMu sync.RWMutex
 	revocationCache   map[string]revocationCacheEntry
@@ -98,7 +102,8 @@ type Server struct {
 	recentScanMu sync.Mutex
 	recentScans  map[string]recentScanEntry
 
-	scanTracker scanConcurrencyTracker
+	scanTracker   scanConcurrencyTracker
+	importTracker importConcurrencyTracker
 }
 
 // NewServer registers all REST API routes and the embedded SPA handler.
@@ -197,6 +202,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		EnrichLimiter:         newUserRateLimiter(6, time.Hour),
 		BackupLimiter:         newUserRateLimiter(6, time.Hour),
 		ImportLimiter:         newUserRateLimiter(30, time.Hour),
+		LookupLimiter:         newUserRateLimiter(60, time.Minute),
+		ExportLimiter:         newUserRateLimiter(10, time.Hour),
+		CoverFetchLimiter:     newUserRateLimiter(30, time.Hour),
 		DailyScanLimiter:      newUserRateLimiter(cfg.ServerDailyScanCap, 24*time.Hour),
 		DailyVoiceLimiter:     newUserRateLimiter(cfg.ServerDailyVoiceCap, 24*time.Hour),
 		DailyQuickScanLimiter: newUserRateLimiter(cfg.ServerDailyQuickScanCap, 24*time.Hour),
@@ -213,6 +221,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		inFlightDaily:         make(map[string]int),
 		backupSem:             make(chan struct{}, 2),
 		importSem:             make(chan struct{}, 4),
+		importSemWaitTimeout:  2 * time.Second,
 		revocationCache:       make(map[string]revocationCacheEntry),
 		recentScans:           make(map[string]recentScanEntry),
 	}
@@ -236,11 +245,23 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			if cfg.GeminiSummaryMaxOutputTokens > 0 {
 				s.Enrich.GeminiSummary.SummaryMaxOutputTokens = cfg.GeminiSummaryMaxOutputTokens
 			}
-			s.Enrich.GeminiSummary.OnSearchQueries = func(_ context.Context, count int) {
+			s.Enrich.GeminiSummary.OnSearchQueries = func(qCtx context.Context, count int) {
 				if s.DailyGroundingLimiter == nil || count <= 0 {
 					return
 				}
+				if _, source, _, _, _ := s.resolveGeminiConfig(qCtx); source == "settings" {
+					return
+				}
+				atomicStore, _ := s.Store.(db.AtomicQuotaStore)
+				day := time.Now().UTC().Format("2006-01-02")
 				for i := 0; i < count; i++ {
+					if atomicStore != nil && s.DailyGroundingLimiter.limit > 0 {
+						pCtx, cancel := context.WithTimeout(context.WithoutCancel(qCtx), 5*time.Second)
+						if _, dErr := atomicStore.ReserveGlobalDailyCap(pCtx, "global:grounding", day, s.DailyGroundingLimiter.limit); dErr != nil {
+							log.Printf("grounding daily cap reserve error: %s", crypto.RedactSecrets(dErr.Error()))
+						}
+						cancel()
+					}
 					s.DailyGroundingLimiter.Allow("global:grounding")
 				}
 			}
@@ -266,6 +287,12 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				}
 				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
 					return "", summaryModel
+				}
+				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
+					day := time.Now().UTC().Format("2006-01-02")
+					if allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, "global:summary", day, s.DailySummaryLimiter.limit); dErr != nil || !allowed {
+						return "", summaryModel
+					}
 				}
 			}
 			return apiKey, summaryModel
@@ -294,6 +321,12 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				}
 				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
 					return aiclient.Target{}, summaryModel
+				}
+				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
+					day := time.Now().UTC().Format("2006-01-02")
+					if allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, "global:summary", day, s.DailySummaryLimiter.limit); dErr != nil || !allowed {
+						return aiclient.Target{}, summaryModel
+					}
 				}
 			}
 			return s.ServerTarget, summaryModel
@@ -496,13 +529,31 @@ const shelfboxSecurityTxt = "Contact: mailto:security@netdev.be\n" +
 	"Policy: https://github.com/jpaquay/shelfbox/blob/main/SECURITY.md\n"
 
 var (
-	localAssetAttrRe = regexp.MustCompile(`((?:src|href)="\./)([^"?#]+)(")`)
-	jsModuleImportRe = regexp.MustCompile(`((?:from\s+|import\s*\(\s*)(['"]))(\.\.?/[^'"?#]+\.(?:js|mjs))(['"])`)
+	localAssetAttrRe    = regexp.MustCompile(`((?:src|href)="\./)([^"?#]+)(")`)
+	manifestAssetAttrRe = regexp.MustCompile(`("\./)([^"?#/]+\.[a-zA-Z0-9]+)(")`)
+	jsModuleImportRe    = regexp.MustCompile(`((?:from\s+|import\s*\(\s*)(['"]))(\.\.?/[^'"?#]+\.(?:js|mjs))(['"])`)
 )
 
 func isJSAsset(name string) bool {
 	ext := strings.ToLower(path.Ext(name))
 	return ext == ".js" || ext == ".mjs"
+}
+
+func isClassicScriptAsset(name string) bool {
+	return name == "init.js" || name == "nd-analytics.js"
+}
+
+func rewriteManifestAssetURLs(manifest string, hashes map[string]string) string {
+	return manifestAssetAttrRe.ReplaceAllStringFunc(manifest, func(match string) string {
+		parts := manifestAssetAttrRe.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		if h, ok := hashes[parts[2]]; ok && h != "" {
+			return parts[1] + parts[2] + "?v=" + h + parts[3]
+		}
+		return match
+	})
 }
 
 func isCompressibleAsset(name string) bool {
@@ -602,7 +653,7 @@ func buildStaticAssets(webFS fs.FS) (map[string]string, map[string]staticAssetEn
 			return nil
 		}
 		rawFiles[name] = data
-		if isJSAsset(name) && name != "sw.js" {
+		if isJSAsset(name) && name != "sw.js" && !isClassicScriptAsset(name) {
 			jsPaths = append(jsPaths, name)
 		}
 		return nil
@@ -627,7 +678,7 @@ func buildStaticAssets(webFS fs.FS) (map[string]string, map[string]staticAssetEn
 		if name == "index.html" || name == "sw.js" || name == "manifest.webmanifest" {
 			continue
 		}
-		if isJSAsset(name) && jsGraphHash != "" {
+		if isJSAsset(name) && !isClassicScriptAsset(name) && jsGraphHash != "" {
 			hashes[name] = jsGraphHash
 			continue
 		}
@@ -639,7 +690,9 @@ func buildStaticAssets(webFS fs.FS) (map[string]string, map[string]staticAssetEn
 		served := data
 		if name == "index.html" {
 			served = []byte(rewriteAssetURLs(string(data), hashes))
-		} else if isJSAsset(name) && name != "sw.js" {
+		} else if name == "manifest.webmanifest" {
+			served = []byte(rewriteManifestAssetURLs(string(data), hashes))
+		} else if isJSAsset(name) && name != "sw.js" && !isClassicScriptAsset(name) {
 			served = []byte(rewriteJSImports(name, string(data), hashes))
 		}
 		sum := sha256.Sum256(served)
@@ -946,7 +999,9 @@ func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
 			}
 			if checkCSRF {
 				bearerAuthed := false
-				if s.Auth != nil {
+				if fb, present := auth.AuthFromBearerFromContext(r.Context()); present {
+					bearerAuthed = fb
+				} else if s.Auth != nil {
 					if _, fromBearer, ok := s.Auth.UserFromRequestWithSource(r); ok && fromBearer {
 						bearerAuthed = true
 					}
@@ -1060,7 +1115,7 @@ func securityHeaders(csp string, next http.Handler) http.Handler {
 		if auth.IsRequestHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 		}
-		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/api/") {
+		if strings.HasPrefix(path.Clean("/"+strings.ReplaceAll(r.URL.Path, `\`, `/`)), "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)
@@ -1090,7 +1145,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, db.ErrUnsupported):
 		writeError(w, http.StatusNotImplemented, err.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("store error: %s", crypto.RedactSecrets(err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
 }
 
