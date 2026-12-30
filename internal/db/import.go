@@ -443,6 +443,11 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 
 	now := nowRFC3339()
 	createdAny := false
+	defer func() {
+		if createdAny {
+			s.invalidateUser(ctx)
+		}
+	}()
 	for idx, row := range rows {
 		line, in, isbn10, isbn13, errMsg := prepareImportItem(row, idx+1)
 		pref := preferredISBN(isbn10, isbn13)
@@ -559,8 +564,5 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 		})
 	}
 
-	if createdAny {
-		s.invalidateUser(ctx)
-	}
 	return res, nil
 }

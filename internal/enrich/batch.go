@@ -196,7 +196,13 @@ func RunBatchSearch(
 // errors and isolates failures per query so healthy items still return candidates.
 func (s *Service) BatchSearchMatches(ctx context.Context, queries []SearchQuery, opts BatchEnrichOptions) BatchEnrichSummary {
 	return RunBatchSearch(ctx, queries, func(callCtx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+		if s == nil {
+			return nil, errors.New("enrich service is nil")
+		}
 		cands, hadTransient := s.searchMatchesWithStatus(callCtx, q)
+		if len(cands) == 0 && callCtx.Err() != nil {
+			return nil, callCtx.Err()
+		}
 		if len(cands) == 0 && hadTransient {
 			return nil, ErrTransientEnrich
 		}
