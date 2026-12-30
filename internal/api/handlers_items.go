@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/gif"
@@ -552,8 +553,17 @@ func (s *Server) handleUploadItemCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "invalid cover upload")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 6<<20)
 	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "cover upload exceeds 6MB limit")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid cover upload")
 		return
 	}

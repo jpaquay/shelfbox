@@ -929,7 +929,7 @@ func (s *Server) isIDTokenRevoked(ctx context.Context, user *auth.User) bool {
 
 func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cleanPath := path.Clean("/" + r.URL.Path)
+		cleanPath := path.Clean("/" + strings.ReplaceAll(r.URL.Path, `\`, `/`))
 		if s.Cfg.AuthMode == "firebase" {
 			checkCSRF := false
 			if strings.HasPrefix(cleanPath, "/api/") {
@@ -997,10 +997,11 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 		return strings.EqualFold(secFetchSite, "same-origin")
 	}
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	if strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") && u.Scheme != "https" {
+	if (strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") || auth.IsRequestHTTPS(r)) && u.Scheme != "https" {
 		return false
 	}
 	allowedPatterns := sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins)
@@ -1089,6 +1090,9 @@ func writeStoreError(w http.ResponseWriter, err error) {
 }
 
 func decodeJSON(r *http.Request, dst any) error {
+	if r == nil || r.Body == nil {
+		return io.EOF
+	}
 	body := http.MaxBytesReader(nil, r.Body, 512<<10)
 	dec := json.NewDecoder(body)
 	if err := dec.Decode(dst); err != nil {

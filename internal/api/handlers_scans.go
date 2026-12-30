@@ -95,6 +95,10 @@ func (s *Server) handleListScans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "invalid upload")
+		return
+	}
 	maxBytes := s.Cfg.MaxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
 	parseMem := maxBytes
@@ -102,6 +106,11 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 		parseMem = maxScanMultipartInMem
 	}
 	if err := r.ParseMultipartForm(parseMem); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload exceeds %dMB limit", s.Cfg.MaxUploadMB))
+			return
+		}
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid upload or exceeds %dMB limit", s.Cfg.MaxUploadMB))
 		return
 	}

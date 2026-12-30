@@ -433,11 +433,27 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "vision analyzer unavailable")
 		return
 	}
-	maxBytes := s.Cfg.MaxUploadBytes()
-	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
-	if err := r.ParseMultipartForm(maxBytes); err != nil {
+	if r.Body == nil {
 		writeError(w, http.StatusBadRequest, "invalid upload")
 		return
+	}
+	maxBytes := s.Cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
+	parseMem := maxBytes
+	if parseMem > maxScanMultipartInMem {
+		parseMem = maxScanMultipartInMem
+	}
+	if err := r.ParseMultipartForm(parseMem); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds size limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid upload")
+		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, _, err := r.FormFile("image")
 	if err != nil {

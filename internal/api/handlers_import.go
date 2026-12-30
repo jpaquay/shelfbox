@@ -438,6 +438,10 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "empty import payload")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBulkImportBodyBytes)
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
