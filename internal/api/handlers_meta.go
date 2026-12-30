@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/config"
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -527,6 +530,9 @@ func (s *Server) listAllItemsForExport(ctx context.Context) ([]db.Item, error) {
 	var all []db.Item
 	offset := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		page, total, err := s.Store.ListItems(ctx, db.ItemFilter{
 			Sort:   "series_asc",
 			Limit:  pageSize,
@@ -539,6 +545,9 @@ func (s *Server) listAllItemsForExport(ctx context.Context) ([]db.Item, error) {
 			break
 		}
 		all = append(all, page...)
+		if offset > math.MaxInt-len(page) {
+			break
+		}
 		offset += len(page)
 		if offset >= total {
 			break
@@ -550,37 +559,160 @@ func (s *Server) listAllItemsForExport(ctx context.Context) ([]db.Item, error) {
 	return all, nil
 }
 
+func sanitizeExportLabel(lb db.Label) db.Label {
+	lb.ID = sanitizeCSVCell(lb.ID)
+	lb.Name = sanitizeCSVCell(lb.Name)
+	lb.Color = sanitizeCSVCell(lb.Color)
+	return lb
+}
+
+func sanitizeExportLocation(loc db.Location) db.Location {
+	loc.ID = sanitizeCSVCell(loc.ID)
+	loc.Name = sanitizeCSVCell(loc.Name)
+	loc.Description = sanitizeCSVCell(loc.Description)
+	loc.ParentID = sanitizeCSVCell(loc.ParentID)
+	loc.Path = sanitizeCSVCell(loc.Path)
+	return loc
+}
+
+func sanitizeExportItem(it db.Item) db.Item {
+	it.ID = sanitizeCSVCell(it.ID)
+	it.Title = sanitizeCSVCell(it.Title)
+	it.Subtitle = sanitizeCSVCell(it.Subtitle)
+	it.ItemType = sanitizeCSVCell(it.ItemType)
+	it.SeriesID = sanitizeCSVCell(it.SeriesID)
+	it.SeriesName = sanitizeCSVCell(it.SeriesName)
+	it.VolumeNumber = sanitizeCSVCell(it.VolumeNumber)
+	it.Authors = sanitizeCSVCell(it.Authors)
+	it.Illustrators = sanitizeCSVCell(it.Illustrators)
+	it.Publisher = sanitizeCSVCell(it.Publisher)
+	it.ISBN10 = sanitizeCSVCell(it.ISBN10)
+	it.ISBN13 = sanitizeCSVCell(it.ISBN13)
+	it.Language = sanitizeCSVCell(it.Language)
+	it.Summary = sanitizeCSVCell(it.Summary)
+	it.Notes = sanitizeCSVCell(it.Notes)
+	it.LocationID = sanitizeCSVCell(it.LocationID)
+	it.LocationPath = sanitizeCSVCell(it.LocationPath)
+	it.ReadingStatus = sanitizeCSVCell(it.ReadingStatus)
+	it.LoanedTo = sanitizeCSVCell(it.LoanedTo)
+	it.LoanedAt = sanitizeCSVCell(it.LoanedAt)
+	it.LoanDueAt = sanitizeCSVCell(it.LoanDueAt)
+	it.CoverPath = sanitizeCSVCell(it.CoverPath)
+	it.CoverURL = sanitizeCSVCell(it.CoverURL)
+	it.CoverSourceURL = sanitizeCSVCell(it.CoverSourceURL)
+	it.EnrichStatus = sanitizeCSVCell(it.EnrichStatus)
+	it.EnrichError = sanitizeCSVCell(it.EnrichError)
+	it.ScanCandidateID = sanitizeCSVCell(it.ScanCandidateID)
+	if len(it.Labels) > 0 {
+		labels := make([]db.Label, len(it.Labels))
+		for i, lb := range it.Labels {
+			labels[i] = sanitizeExportLabel(lb)
+		}
+		it.Labels = labels
+	} else {
+		it.Labels = []db.Label{}
+	}
+	return it
+}
+
+func sanitizeExportSeries(sr db.Series) db.Series {
+	sr.ID = sanitizeCSVCell(sr.ID)
+	sr.Name = sanitizeCSVCell(sr.Name)
+	sr.ItemType = sanitizeCSVCell(sr.ItemType)
+	sr.Publisher = sanitizeCSVCell(sr.Publisher)
+	sr.Notes = sanitizeCSVCell(sr.Notes)
+	sr.CoverItemID = sanitizeCSVCell(sr.CoverItemID)
+	sr.CoverURL = sanitizeCSVCell(sr.CoverURL)
+	if len(sr.Items) > 0 {
+		items := make([]db.Item, len(sr.Items))
+		for i, it := range sr.Items {
+			items[i] = sanitizeExportItem(it)
+		}
+		sr.Items = items
+	}
+	return sr
+}
+
 func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 	items, err := s.listAllItemsForExport(r.Context())
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	locs, _ := s.Store.ListLocations(r.Context())
-	series, _ := s.Store.ListSeries(r.Context())
-	labels, _ := s.Store.ListLabels(r.Context())
+	locs, err := s.Store.ListLocations(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	series, err := s.Store.ListSeries(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	labels, err := s.Store.ListLabels(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	safeItems := make([]db.Item, len(items))
+	for i, it := range items {
+		safeItems[i] = sanitizeExportItem(it)
+	}
+	safeSeries := make([]db.Series, len(series))
+	for i, sr := range series {
+		safeSeries[i] = sanitizeExportSeries(sr)
+	}
+	safeLocs := make([]db.Location, len(locs))
+	for i, loc := range locs {
+		safeLocs[i] = sanitizeExportLocation(loc)
+	}
+	safeLabels := make([]db.Label, len(labels))
+	for i, lb := range labels {
+		safeLabels[i] = sanitizeExportLabel(lb)
+	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-export.json"`)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"items":     items,
-		"series":    series,
-		"locations": locs,
-		"labels":    labels,
+		"items":     safeItems,
+		"series":    safeSeries,
+		"locations": safeLocs,
+		"labels":    safeLabels,
 	})
+}
+
+func isCSVFormulaPrefix(r rune) bool {
+	switch r {
+	case '=', '+', '-', '@', '\uff1d', '\uff0b', '\uff0d', '\uff20':
+		return true
+	}
+	return false
+}
+
+func isCSVLeadingIgnorable(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
 }
 
 func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return s
 	}
-	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || r < 0x20 || r == '\ufeff'
-	})
 	first := s[0]
-	if first == '=' || first == '+' || first == '-' || first == '@' || first < 0x20 ||
-		(len(trimmed) > 0 && (trimmed[0] == '=' || trimmed[0] == '+' || trimmed[0] == '-' || trimmed[0] == '@')) {
+	if first < 0x20 || first == 0x7f || first == '=' || first == '+' || first == '-' || first == '@' {
 		return "'" + s
+	}
+	if first < 0x80 && first != ' ' {
+		return s
+	}
+	if firstRune, _ := utf8.DecodeRuneInString(s); unicode.IsControl(firstRune) || isCSVFormulaPrefix(firstRune) {
+		return "'" + s
+	}
+	trimmed := strings.TrimLeftFunc(s, isCSVLeadingIgnorable)
+	if trimmed != "" {
+		if r, _ := utf8.DecodeRuneInString(trimmed); isCSVFormulaPrefix(r) {
+			return "'" + s
+		}
 	}
 	return s
 }
@@ -615,6 +747,9 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	cw.Flush()
+	if err := cw.Error(); err != nil {
+		log.Printf("export csv flush error: %v", err)
+	}
 }
 
 func (s *Server) handleBackupDB(w http.ResponseWriter, r *http.Request) {

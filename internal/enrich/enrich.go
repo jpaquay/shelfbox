@@ -895,7 +895,7 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		}
 		cTitle := vision.NormalizeText(c.Title)
 		titleOverlap := 0
-		if qTitle != "" {
+		if qTitle != "" && cTitle != "" {
 			if cTitle == qTitle {
 				titleOverlap = 45
 			} else if strings.Contains(cTitle, qTitle) || strings.Contains(qTitle, cTitle) {
@@ -942,7 +942,22 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		if unique[i].Score != unique[j].Score {
 			return unique[i].Score > unique[j].Score
 		}
-		return unique[i].Title < unique[j].Title
+		if unique[i].Title != unique[j].Title {
+			return unique[i].Title < unique[j].Title
+		}
+		if unique[i].Source != unique[j].Source {
+			return unique[i].Source < unique[j].Source
+		}
+		if unique[i].ISBN13 != unique[j].ISBN13 {
+			return unique[i].ISBN13 < unique[j].ISBN13
+		}
+		if unique[i].Authors != unique[j].Authors {
+			return unique[i].Authors < unique[j].Authors
+		}
+		if unique[i].Subtitle != unique[j].Subtitle {
+			return unique[i].Subtitle < unique[j].Subtitle
+		}
+		return unique[i].Publisher < unique[j].Publisher
 	})
 
 	if len(unique) > 6 {
@@ -952,17 +967,30 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 }
 
 func tokenOverlapScore(a, b string) int {
+	if a == "" || b == "" {
+		return 0
+	}
 	toksA := strings.Fields(a)
 	if len(toksA) == 0 {
 		return 0
 	}
+	seen := make(map[string]bool, len(toksA))
+	uniqueCount := 0
 	hits := 0
 	for _, t := range toksA {
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		uniqueCount++
 		if len(t) >= 3 && strings.Contains(b, t) {
 			hits++
 		}
 	}
-	return (hits * 20) / len(toksA)
+	if uniqueCount == 0 {
+		return 0
+	}
+	return (hits * 20) / uniqueCount
 }
 
 func cleanISBN(s string) string {
