@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Media category constants stored by ShelfBox.
@@ -21,7 +22,9 @@ const (
 	KindSharedCovers = "shared/covers"
 	KindScans        = "scans"
 
-	maxBlobReadBytes = 32 << 20
+	maxBlobReadBytes   = 32 << 20
+	maxBlobWriteBytes  = maxBlobReadBytes
+	maxBlobFilenameLen = 200
 )
 
 // BlobMeta holds lightweight metadata for a stored blob without buffering its payload.
@@ -62,21 +65,25 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 	default:
 		return "", "", fmt.Errorf("invalid blob kind %q", kind)
 	}
-	trimmed := strings.TrimSpace(filename)
-	for _, r := range trimmed {
+	// Reject control characters on the raw input before TrimSpace can strip \t, \r, \n, \v, or \f.
+	for _, r := range filename {
 		if r < 0x20 || r == 0x7f {
 			return "", "", errors.New("invalid blob filename")
 		}
 	}
+	trimmed := strings.TrimSpace(filename)
+	if trimmed == "" || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
+		return "", "", errors.New("invalid blob filename")
+	}
 	base := filepath.Base(trimmed)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+	if base == "" || base == "." || base == ".." || len(base) > maxBlobFilenameLen || !utf8.ValidString(base) || strings.ContainsAny(base, `/\`) {
 		return "", "", errors.New("invalid blob filename")
 	}
 	return kind, base, nil
 }
 
 func (l *LocalStore) relPath(kind, filename string) (string, error) {
-	if l == nil || strings.TrimSpace(l.dataDir) == "" {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" || strings.ContainsRune(l.dataDir, 0) {
 		return "", errors.New("blob data dir not configured")
 	}
 	k, base, err := validateKindAndBase(kind, filename)
@@ -90,7 +97,7 @@ func (l *LocalStore) relPath(kind, filename string) (string, error) {
 }
 
 func (l *LocalStore) openRoot() (*os.Root, error) {
-	if l == nil || strings.TrimSpace(l.dataDir) == "" {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" || strings.ContainsRune(l.dataDir, 0) {
 		return nil, errors.New("blob data dir not configured")
 	}
 	return os.OpenRoot(l.dataDir)
@@ -135,6 +142,9 @@ func (l *LocalStore) Put(_ context.Context, kind, filename string, data []byte, 
 	rel, err := l.relPath(kind, filename)
 	if err != nil {
 		return err
+	}
+	if len(data) > maxBlobWriteBytes {
+		return fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobWriteBytes)
 	}
 	if err := os.MkdirAll(l.dataDir, 0o755); err != nil {
 		return err
@@ -219,7 +229,7 @@ func (l *LocalStore) Get(_ context.Context, kind, filename string) ([]byte, stri
 		return nil, "", err
 	}
 	if len(data) > maxBlobReadBytes {
-		return nil, "", fmt.Errorf("blob %s exceeds %d byte limit", filename, maxBlobReadBytes)
+		return nil, "", fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
 	}
 	return data, http.DetectContentType(data), nil
 }

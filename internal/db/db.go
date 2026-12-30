@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -257,16 +258,74 @@ func (s *SQLiteStore) migrateV4(ctx context.Context) error {
 	return err
 }
 
-// BackupTo writes a consistent snapshot of the SQLite database using VACUUM INTO.
+const maxSQLitePathLen = 4096
+
+func validateSQLiteFilePath(p string) (string, error) {
+	if len(p) > maxSQLitePathLen || !utf8.ValidString(p) {
+		return "", ErrInvalid
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", ErrInvalid
+		}
+	}
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
+		return "", ErrInvalid
+	}
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", ErrInvalid
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == ".." || base == "/" || base == `\` {
+		return "", ErrInvalid
+	}
+	return cleaned, nil
+}
+
+// BackupTo writes a consistent snapshot of the SQLite database using VACUUM INTO
+// via a unique temporary file in the destination directory and atomic rename.
 func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
-	if strings.TrimSpace(destPath) == "" || strings.ContainsRune(destPath, 0) {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
+	cleanDest, err := validateSQLiteFilePath(destPath)
+	if err != nil {
 		return fmt.Errorf("%w: invalid backup destination path", ErrInvalid)
 	}
-	if err := os.Remove(destPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if info, err := os.Lstat(cleanDest); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: backup destination must be a regular file", ErrInvalid)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath)
-	return err
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(filepath.Dir(cleanDest), "."+filepath.Base(cleanDest)+".tmp-"+hex.EncodeToString(rnd[:]))
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, cleanDest); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // StripSettingFromSQLiteFile removes sensitive keys from the settings table of an exported SQLite backup file,
@@ -275,12 +334,18 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 	if len(keys) == 0 {
 		return nil
 	}
-	if strings.TrimSpace(dbPath) == "" || strings.ContainsRune(dbPath, 0) {
+	cleanPath, err := validateSQLiteFilePath(dbPath)
+	if err != nil {
 		return fmt.Errorf("%w: invalid sqlite file path", ErrInvalid)
 	}
-	if _, err := os.Stat(dbPath); err != nil {
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
 		return err
 	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: sqlite file path must be a regular file", ErrInvalid)
+	}
+	dbPath = cleanPath
 	tmpDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return err

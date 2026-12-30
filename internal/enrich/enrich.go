@@ -730,15 +730,30 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 		return "shared:" + hashName, nil
 	}
 
-	safeID := filepath.Base(strings.TrimSpace(itemID))
-	if safeID == "" || safeID == "." || safeID == ".." || strings.ContainsAny(safeID, `/\`) {
+	for _, r := range itemID {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid item ID for cover filename")
+		}
+	}
+	trimmedID := strings.TrimSpace(itemID)
+	if trimmedID == "" || strings.HasSuffix(trimmedID, "/") || strings.HasSuffix(trimmedID, `\`) {
+		return "", fmt.Errorf("invalid item ID for cover filename")
+	}
+	safeID := filepath.Base(trimmedID)
+	if safeID == "" || safeID == "." || safeID == ".." || len(safeID) > 200 || !utf8.ValidString(safeID) || strings.ContainsAny(safeID, `/\`) {
 		return "", fmt.Errorf("invalid item ID for cover filename")
 	}
 	filename := safeID + ext
+	if strings.TrimSpace(s.CoversDir) == "" || strings.ContainsRune(s.CoversDir, 0) {
+		return "", fmt.Errorf("invalid covers directory")
+	}
 	if err := os.MkdirAll(s.CoversDir, 0o755); err != nil {
 		return "", err
 	}
 	destPath := filepath.Join(s.CoversDir, filename)
+	if info, err := os.Lstat(destPath); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+		return "", fmt.Errorf("cover destination must be a regular file")
+	}
 	tmpFile, err := os.CreateTemp(s.CoversDir, safeID+".*.tmp")
 	if err != nil {
 		return "", err
