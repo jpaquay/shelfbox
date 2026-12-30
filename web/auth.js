@@ -62,6 +62,12 @@ export async function initAuth() {
       api('/api/auth/me'),
       api('/api/auth/config').catch(() => ({ auth_mode: 'none' })),
     ]);
+    if (!me || typeof me !== 'object' || (typeof Response !== 'undefined' && me instanceof Response)) {
+      throw new Error('Malformed /api/auth/me response');
+    }
+    if (!cfg || typeof cfg !== 'object' || (typeof Response !== 'undefined' && cfg instanceof Response)) {
+      cfg = { auth_mode: 'none' };
+    }
   } catch (err) {
     // Offline cold-start or transient network outage: avoid crashing DOMContentLoaded.
     let prevUid = '';
@@ -75,7 +81,8 @@ export async function initAuth() {
       // ignore storage errors
     }
     const isOffline = (typeof navigator !== 'undefined' && navigator.onLine === false) || (!err?.status);
-    const cacheValid = Boolean(prevUid) && prevAt > 0 && (Date.now() - prevAt) < OFFLINE_CACHE_MAX_AGE_MS;
+    const now = Date.now();
+    const cacheValid = Boolean(prevUid) && Number.isFinite(prevAt) && prevAt > 0 && prevAt <= now + 60000 && (now - prevAt) < OFFLINE_CACHE_MAX_AGE_MS;
     if (isOffline && cacheValid) {
       authState = {
         auth_mode: 'firebase',
@@ -131,7 +138,7 @@ export async function initAuth() {
           body: JSON.stringify({ id_token: idToken }),
         });
         authState.authenticated = true;
-        authState.user = sessionResp.user || null;
+        authState.user = (sessionResp && typeof sessionResp === 'object' ? sessionResp.user : null) || null;
       }
     } catch {
       // ignore redirect errors when no redirect occurred
@@ -199,7 +206,7 @@ export async function signInWithGoogle() {
       body: JSON.stringify({ id_token: idToken }),
     });
     authState.authenticated = true;
-    authState.user = sessionResp.user || null;
+    authState.user = (sessionResp && typeof sessionResp === 'object' ? sessionResp.user : null) || null;
     try {
       const uid = authState.user?.uid || authState.user?.email || '';
       const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';

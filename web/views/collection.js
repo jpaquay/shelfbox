@@ -6,6 +6,11 @@ const COVER_PALETTE_COUNT = 6;
 
 const MAX_ENRICH_POLLS = 15;
 
+function safeCount(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
 let enrichPollTimer = null;
 let collectionFetchController = null;
 let searchDebounceTimer = null;
@@ -65,8 +70,15 @@ function hasActiveFilter(f) {
 }
 
 function renderStatsAndProgressHTML(st, f) {
-  const totalOwned = Math.max(0, (st.total_items || 0) - (st.wishlist_count || 0));
-  const coveredCount = Math.max(0, totalOwned - (st.missing_covers || 0));
+  const totalItems = safeCount(st.total_items);
+  const wishlistCount = safeCount(st.wishlist_count);
+  const missingCovers = safeCount(st.missing_covers);
+  const booksCount = safeCount(st.books_count);
+  const comicsCount = safeCount(st.comics_count);
+  const seriesCount = safeCount(st.series_count);
+  const loanedCount = safeCount(st.loaned_count);
+  const totalOwned = Math.max(0, totalItems - wishlistCount);
+  const coveredCount = Math.max(0, totalOwned - missingCovers);
   const coverPct = totalOwned > 0 ? Math.round((coveredCount / totalOwned) * 100) : 0;
   const coversProgressKey = st.blob_backend === 'gcs'
     ? 'collection.coversProgressCloudHtml'
@@ -74,21 +86,21 @@ function renderStatsAndProgressHTML(st, f) {
 
   return `
     <div class="stats-strip">
-      <div class="stat-card"><div class="stat-val">${totalOwned}${st.wishlist_count ? `<span class="stat-sub"> +${st.wishlist_count}</span>` : ''}</div><div class="stat-lbl">${esc(t('collection.statTotal'))}</div></div>
-      <div class="stat-card"><div class="stat-val">${st.books_count || 0}</div><div class="stat-lbl">${esc(t('collection.statBooks'))}</div></div>
-      <div class="stat-card"><div class="stat-val">${st.comics_count || 0}</div><div class="stat-lbl">${esc(t('collection.statComics'))}</div></div>
-      <div class="stat-card"><div class="stat-val">${st.series_count || 0}</div><div class="stat-lbl">${esc(t('collection.statSeries'))}</div></div>
-      <div class="stat-card"><div class="stat-val">${coveredCount}<span class="stat-sub">/${totalOwned}</span></div><div class="stat-lbl">${esc(t('collection.statCovers', { pct: coverPct }))}</div></div>
-      <div class="stat-card"><div class="stat-val">${st.loaned_count || 0}</div><div class="stat-lbl">${esc(t('collection.statLoaned'))}</div></div>
+      <div class="stat-card"><div class="stat-val">${esc(totalOwned)}${wishlistCount ? `<span class="stat-sub"> +${esc(wishlistCount)}</span>` : ''}</div><div class="stat-lbl">${esc(t('collection.statTotal'))}</div></div>
+      <div class="stat-card"><div class="stat-val">${esc(booksCount)}</div><div class="stat-lbl">${esc(t('collection.statBooks'))}</div></div>
+      <div class="stat-card"><div class="stat-val">${esc(comicsCount)}</div><div class="stat-lbl">${esc(t('collection.statComics'))}</div></div>
+      <div class="stat-card"><div class="stat-val">${esc(seriesCount)}</div><div class="stat-lbl">${esc(t('collection.statSeries'))}</div></div>
+      <div class="stat-card"><div class="stat-val">${esc(coveredCount)}<span class="stat-sub">/${esc(totalOwned)}</span></div><div class="stat-lbl">${esc(t('collection.statCovers', { pct: coverPct }))}</div></div>
+      <div class="stat-card"><div class="stat-val">${esc(loanedCount)}</div><div class="stat-lbl">${esc(t('collection.statLoaned'))}</div></div>
     </div>
 
     ${totalOwned > 0 ? `
       <div class="cover-progress-bar-wrap">
         <div class="cover-progress-meta">
-          <span>${tHtml(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${st.missing_covers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: st.missing_covers }))}</span>` : ''}</span>
+          <span>${tHtml(coversProgressKey, { covered: coveredCount, total: totalOwned, pct: coverPct })}${missingCovers ? ` · <span class="muted">${esc(t('collection.coversMissing', { count: missingCovers }))}</span>` : ''}</span>
           <div class="row-actions">
-            ${st.missing_covers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}">${esc(t('collection.viewMissing', { count: st.missing_covers }))}</button>` : ''}
-            ${st.missing_covers && !isDemoMode() ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
+            ${missingCovers ? `<button type="button" class="btn btn-sm ${f.cover_status === 'missing_cover' ? 'btn-primary' : ''}" id="btn-filter-missing-covers" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}">${esc(t('collection.viewMissing', { count: missingCovers }))}</button>` : ''}
+            ${missingCovers && !isDemoMode() ? `<button type="button" class="btn btn-sm btn-blue" id="btn-collect-covers">${esc(t('collection.collectCovers'))}</button>` : ''}
           </div>
         </div>
         <div class="progress-track cover-progress-track" role="progressbar" aria-label="${esc(t('collection.statCovers', { pct: coverPct }))}" aria-valuenow="${coverPct}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" data-progress-pct="${coverPct}"></div></div>
@@ -295,9 +307,11 @@ function wireResultsEvents(container, items, total, f, parentSignal) {
         fallback.textContent = '—';
         img.replaceWith(fallback);
       } else {
-        const fallback = document.createElement('span');
-        fallback.className = 'muted table-cover-empty';
-        fallback.textContent = '—';
+        const fallback = document.createElement('div');
+        fallback.className = 'cover-placeholder';
+        const strong = document.createElement('strong');
+        strong.textContent = it.title || '';
+        fallback.appendChild(strong);
         img.replaceWith(fallback);
       }
     }, { once: true });
@@ -369,8 +383,8 @@ async function fetchAndUpdateResults(container, parentSignal) {
   }
   if (signal.aborted) return;
 
-  const items = data.items || [];
-  const total = data.total || 0;
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const total = safeCount(data?.total);
   state.lastItems = items;
   lastTotal = total;
 
@@ -420,7 +434,7 @@ export async function renderCollection(container, opts = {}) {
     <div id="col-stats-wrap">${renderStatsAndProgressHTML(st, f)}</div>
 
     <div class="collection-layout">
-      <aside class="sidebar">
+      <aside class="sidebar" aria-label="${esc(t('collection.filtersSummary'))}">
         <details class="filter-details" ${openFiltersDetails ? 'open' : ''}>
           <summary>
             <span>${esc(t('collection.filtersSummary'))}</span>
@@ -430,11 +444,11 @@ export async function renderCollection(container, opts = {}) {
             <div class="sidebar-section">
               <h2 class="sidebar-heading">${esc(t('collection.quickFilters'))}</h2>
               <ul class="side-list">
-                <li><button type="button" class="side-item ${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'active' : ''}" aria-pressed="${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'true' : 'false'}" data-quick="all"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-layers"/></svg><span>${esc(t('collection.filterAll'))}</span></span><span class="side-count">${st.total_items || 0}</span></button></li>
-                <li><button type="button" class="side-item ${f.cover_status === 'with_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'with_cover' ? 'true' : 'false'}" data-quick="with_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image"/></svg><span>${esc(t('collection.filterWithCovers'))}</span></span><span class="side-count">${coveredCount}</span></button></li>
-                <li><button type="button" class="side-item ${f.cover_status === 'missing_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}" data-quick="missing_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image-off"/></svg><span>${esc(t('collection.filterMissingCovers'))}</span></span><span class="side-count">${st.missing_covers || 0}</span></button></li>
-                <li><button type="button" class="side-item ${f.loaned === 'true' ? 'active' : ''}" aria-pressed="${f.loaned === 'true' ? 'true' : 'false'}" data-quick="loaned"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-share"/></svg><span>${esc(t('collection.filterLoaned'))}</span></span><span class="side-count">${st.loaned_count || 0}</span></button></li>
-                <li><button type="button" class="side-item ${f.reading_status === 'wishlist' ? 'active' : ''}" aria-pressed="${f.reading_status === 'wishlist' ? 'true' : 'false'}" data-quick="wishlist"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-bookmark"/></svg><span>${esc(t('collection.filterWishlist'))}</span></span><span class="side-count">${st.wishlist_count || 0}</span></button></li>
+                <li><button type="button" class="side-item ${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'active' : ''}" aria-pressed="${!f.location_id && !f.label_id && !f.loaned && !f.reading_status && !f.cover_status ? 'true' : 'false'}" data-quick="all"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-layers"/></svg><span>${esc(t('collection.filterAll'))}</span></span><span class="side-count">${esc(safeCount(st.total_items))}</span></button></li>
+                <li><button type="button" class="side-item ${f.cover_status === 'with_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'with_cover' ? 'true' : 'false'}" data-quick="with_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image"/></svg><span>${esc(t('collection.filterWithCovers'))}</span></span><span class="side-count">${esc(coveredCount)}</span></button></li>
+                <li><button type="button" class="side-item ${f.cover_status === 'missing_cover' ? 'active' : ''}" aria-pressed="${f.cover_status === 'missing_cover' ? 'true' : 'false'}" data-quick="missing_cover"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-image-off"/></svg><span>${esc(t('collection.filterMissingCovers'))}</span></span><span class="side-count">${esc(safeCount(st.missing_covers))}</span></button></li>
+                <li><button type="button" class="side-item ${f.loaned === 'true' ? 'active' : ''}" aria-pressed="${f.loaned === 'true' ? 'true' : 'false'}" data-quick="loaned"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-share"/></svg><span>${esc(t('collection.filterLoaned'))}</span></span><span class="side-count">${esc(safeCount(st.loaned_count))}</span></button></li>
+                <li><button type="button" class="side-item ${f.reading_status === 'wishlist' ? 'active' : ''}" aria-pressed="${f.reading_status === 'wishlist' ? 'true' : 'false'}" data-quick="wishlist"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-bookmark"/></svg><span>${esc(t('collection.filterWishlist'))}</span></span><span class="side-count">${esc(safeCount(st.wishlist_count))}</span></button></li>
                 <li><button type="button" class="side-item ${f.reading_status === 'reading' ? 'active' : ''}" aria-pressed="${f.reading_status === 'reading' ? 'true' : 'false'}" data-quick="reading"><span class="side-item-label"><svg class="side-icon" width="15" height="15" aria-hidden="true"><use href="#ic-book-open"/></svg><span>${esc(t('collection.filterReading'))}</span></span></button></li>
               </ul>
             </div>
@@ -450,7 +464,7 @@ export async function renderCollection(container, opts = {}) {
                   <li>
                     <button type="button" class="side-item ${f.location_id === loc.id ? 'active' : ''}" aria-pressed="${f.location_id === loc.id ? 'true' : 'false'}" data-loc="${esc(loc.id)}" title="${esc(loc.path)}">
                       <span class="truncate-text">${esc(loc.path)}</span>
-                      <span class="side-count">${loc.total_count}</span>
+                      <span class="side-count">${esc(safeCount(loc.total_count))}</span>
                     </button>
                   </li>
                 `).join('')}
@@ -470,7 +484,7 @@ export async function renderCollection(container, opts = {}) {
                       <span class="side-label-main">
                         <span class="label-dot" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
                       </span>
-                      <span class="side-count">${lb.item_count}</span>
+                      <span class="side-count">${esc(safeCount(lb.item_count))}</span>
                     </button>
                   </li>
                 `).join('')}
@@ -715,7 +729,9 @@ function renderGrid(items) {
   return `
     <div class="items-grid">
       ${items.map((it, idx) => {
-        const hasWarnLbl = (it.labels || []).length > 0;
+        const labels = Array.isArray(it.labels) ? it.labels.filter((l) => l && typeof l === 'object') : [];
+        const hasWarnLbl = labels.length > 0;
+        const labelNames = labels.map((l) => l.name || '').filter(Boolean).join(', ');
         const rating = Math.max(0, Math.min(5, Number(it.rating) || 0));
         const stars = rating > 0 ? '★'.repeat(rating) : '';
         const coverSrc = coverImgUrl(it);
@@ -728,7 +744,7 @@ function renderGrid(items) {
                 : renderPlaceholderCover(it)
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
-              ${hasWarnLbl ? `<span class="lbl-pip" role="img" aria-label="${esc(it.labels.map((l) => l.name).join(', '))}" title="${esc(it.labels.map((l) => l.name).join(', '))}" data-bg-color="${esc(safeColor(it.labels[0].color))}"></span>` : ''}
+              ${hasWarnLbl ? `<span class="lbl-pip" role="img" aria-label="${esc(labelNames)}" title="${esc(labelNames)}" data-bg-color="${esc(safeColor(labels[0].color))}"></span>` : ''}
               ${it.loaned_to ? `<span class="loan-badge">${esc(t('collection.lentBadge', { name: it.loaned_to }))}</span>` : ''}
             </div>
             <div class="book-card-body">
@@ -754,14 +770,14 @@ function renderTable(items) {
       <table class="data-table">
         <thead>
           <tr>
-            <th>${esc(t('collection.thCover'))}</th>
-            <th>${esc(t('collection.thTitle'))}</th>
-            <th>${esc(t('collection.thSeriesVol'))}</th>
-            <th>${esc(t('collection.thAuthors'))}</th>
-            <th>${esc(t('collection.thType'))}</th>
-            <th>${esc(t('collection.thLocation'))}</th>
-            <th>${esc(t('collection.thStatus'))}</th>
-            <th>${esc(t('collection.thLoanedTo'))}</th>
+            <th scope="col">${esc(t('collection.thCover'))}</th>
+            <th scope="col">${esc(t('collection.thTitle'))}</th>
+            <th scope="col">${esc(t('collection.thSeriesVol'))}</th>
+            <th scope="col">${esc(t('collection.thAuthors'))}</th>
+            <th scope="col">${esc(t('collection.thType'))}</th>
+            <th scope="col">${esc(t('collection.thLocation'))}</th>
+            <th scope="col">${esc(t('collection.thStatus'))}</th>
+            <th scope="col">${esc(t('collection.thLoanedTo'))}</th>
           </tr>
         </thead>
         <tbody>

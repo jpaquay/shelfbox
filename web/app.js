@@ -55,7 +55,7 @@ export function url(path) {
   if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
   // Strip ASCII control/whitespace chars before scheme check to block obfuscated schemes (e.g. java\tscript:).
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw.replace(/[\x00-\x20\x7f]/g, ''))) return '';
-  return BASE_PATH + raw.replace(/^\/+/, '');
+  return BASE_PATH + raw.replace(/^[/\\]+/, '');
 }
 
 export function safeImageUrl(rawUrl) {
@@ -109,7 +109,7 @@ export function prefersReducedMotion() {
 export function safeHttpUrl(raw) {
   if (!raw || typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed) return '';
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return '';
   try {
     const parsed = new URL(trimmed, window.location.href);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -119,6 +119,22 @@ export function safeHttpUrl(raw) {
     // invalid URL
   }
   return '';
+}
+
+export function trapDialogTab(e, dialog) {
+  if (!e || e.key !== 'Tab' || !dialog || !dialog.open) return;
+  const focusables = Array.from(dialog.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+    .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+    e.preventDefault();
+    first.focus();
+  }
 }
 
 export const state = {
@@ -188,21 +204,7 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
       e.preventDefault();
       finish(false);
     };
-    const onKeyDown = (e) => {
-      if (e.key !== 'Tab' || !modal.open) return;
-      const focusables = Array.from(modal.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
-        .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
+    const onKeyDown = (e) => trapDialogTab(e, modal);
     const finish = (val) => {
       if (settled) return;
       settled = true;
@@ -277,9 +279,19 @@ export async function api(path, opts = {}) {
     err.code = code;
     throw err;
   }
+  if (res.status === 204) {
+    return null;
+  }
   const ct = res.headers.get('Content-Type') || '';
   if (ct.includes('application/json')) {
-    return res.json();
+    try {
+      return await res.json();
+    } catch {
+      const err = new Error(t('app.requestFailed'));
+      err.status = res.status;
+      err.code = 'INVALID_JSON';
+      throw err;
+    }
   }
   return res;
 }
@@ -307,6 +319,7 @@ export async function handleAIError(err, onConnected) {
 
 export function toast(msg, isError = false) {
   const region = document.getElementById('toast-region');
+  if (!region) return;
   const el = document.createElement('div');
   el.className = 'toast' + (isError ? ' error' : '');
   el.setAttribute('role', isError ? 'alert' : 'status');
@@ -335,9 +348,9 @@ export async function refreshRefs(opts = {}) {
     api('/api/labels', reqOpts),
   ]);
   if (opts.signal?.aborted) return;
-  state.stats = stats;
-  state.locations = locResp.locations || [];
-  state.labels = lblResp.labels || [];
+  state.stats = (stats && typeof stats === 'object' && !(stats instanceof Response)) ? stats : {};
+  state.locations = Array.isArray(locResp?.locations) ? locResp.locations : [];
+  state.labels = Array.isArray(lblResp?.labels) ? lblResp.labels : [];
   updateNavBadges();
 }
 
@@ -529,6 +542,7 @@ async function route() {
   const { signal } = controller;
 
   const main = document.getElementById('app-main');
+  if (!main) return;
   const hash = (window.location.hash || '#/collection').replace(/^#\/?/, '');
   const parts = hash.split('/');
   const page = parts[0] || 'collection';
@@ -701,40 +715,41 @@ function initTheme() {
 }
 
 function handleVoiceUIAction(action, payload = {}) {
+  const data = (payload && typeof payload === 'object') ? payload : {};
   switch (action) {
     case 'navigate': {
-      const rawHash = typeof payload.hash === 'string' ? payload.hash.trim() : '';
+      const rawHash = typeof data.hash === 'string' ? data.hash.trim() : '';
       if (SAFE_HASH_ROUTE_RE.test(rawHash)) {
         navigate(rawHash);
-      } else if (payload.page && /^(collection|scan|series|locations|settings)$/i.test(String(payload.page))) {
-        navigate('#/' + String(payload.page).toLowerCase());
+      } else if (data.page && /^(collection|scan|series|locations|settings)$/i.test(String(data.page))) {
+        navigate('#/' + String(data.page).toLowerCase());
       }
       break;
     }
     case 'filter_collection':
       state.collectionFilter = {
         ...state.collectionFilter,
-        q: payload.q || '',
-        location_id: payload.location_id || '',
-        label_id: payload.label_id || '',
-        item_type: payload.item_type || '',
-        reading_status: payload.reading_status || '',
-        cover_status: payload.cover_status || '',
-        loaned: payload.loaned || '',
-        series_id: payload.series_id || '',
-        sort: payload.sort || state.collectionFilter.sort,
+        q: data.q || '',
+        location_id: data.location_id || '',
+        label_id: data.label_id || '',
+        item_type: data.item_type || '',
+        reading_status: data.reading_status || '',
+        cover_status: data.cover_status || '',
+        loaned: data.loaned || '',
+        series_id: data.series_id || '',
+        sort: data.sort || state.collectionFilter.sort,
         offset: 0,
       };
       navigate('#/collection');
       break;
     case 'open_item':
-      if (payload.item_id) openItemDetail(payload.item_id);
+      if (data.item_id) openItemDetail(data.item_id);
       break;
     case 'open_quick_add':
-      openQuickAdd(payload);
+      openQuickAdd(data);
       break;
     case 'set_theme':
-      setTheme(payload.theme || 'toggle');
+      setTheme(data.theme || 'toggle');
       break;
     case 'refresh':
       route();
@@ -914,21 +929,7 @@ function initPrivacyDialog() {
     });
   }
 
-  dialog.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab' || !dialog.open) return;
-    const focusables = Array.from(dialog.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
-      .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
-      e.preventDefault();
-      first.focus();
-    }
-  });
+  dialog.addEventListener('keydown', (e) => trapDialogTab(e, dialog));
 
   dialog.addEventListener('close', () => {
     if (lastTrigger && typeof lastTrigger.focus === 'function') {

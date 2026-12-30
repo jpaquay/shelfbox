@@ -61,7 +61,7 @@ export async function renderLocations(container, signal) {
 
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>${esc(t('locations.thPath'))}</th><th>${esc(t('locations.thItems'))}</th><th></th></tr></thead>
+            <thead><tr><th scope="col">${esc(t('locations.thPath'))}</th><th scope="col">${esc(t('locations.thItems'))}</th><th scope="col"><span class="sr-only">${esc(t('locations.editBtn'))}</span></th></tr></thead>
             <tbody>
               ${state.locations.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLocs'))}</td></tr>` : ''}
               ${state.locations.map((l) => {
@@ -137,7 +137,7 @@ export async function renderLocations(container, signal) {
 
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>${esc(t('locations.thLabel'))}</th><th>${esc(t('locations.thItems'))}</th><th></th></tr></thead>
+            <thead><tr><th scope="col">${esc(t('locations.thLabel'))}</th><th scope="col">${esc(t('locations.thItems'))}</th><th scope="col"><span class="sr-only">${esc(t('locations.editBtn'))}</span></th></tr></thead>
             <tbody>
               ${state.labels.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLabels'))}</td></tr>` : ''}
               ${state.labels.map((lb) => {
@@ -239,12 +239,22 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-cancel-edit-loc]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      const restoreId = editingLocId;
       editingLocId = '';
       renderLocations(container, signal);
+      if (restoreId) {
+        container.querySelector(`[data-edit-loc="${CSS.escape(restoreId)}"]`)?.focus();
+      }
     });
   });
 
   container.querySelectorAll('[data-save-loc-form]').forEach((form) => {
+    form.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        form.querySelector('[data-cancel-edit-loc]')?.click();
+      }
+    });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       withSubmitLock(form, async () => {
@@ -280,12 +290,22 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-cancel-edit-lbl]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      const restoreId = editingLblId;
       editingLblId = '';
       renderLocations(container, signal);
+      if (restoreId) {
+        container.querySelector(`[data-edit-lbl="${CSS.escape(restoreId)}"]`)?.focus();
+      }
     });
   });
 
   container.querySelectorAll('[data-save-lbl-form]').forEach((form) => {
+    form.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        form.querySelector('[data-cancel-edit-lbl]')?.click();
+      }
+    });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       withSubmitLock(form, async () => {

@@ -36,6 +36,9 @@ export async function renderSettings(container, signal) {
     if (isAbortError(err) || signal?.aborted) return;
     throw err;
   }
+  if (!settings || typeof settings !== 'object' || (typeof Response !== 'undefined' && settings instanceof Response)) {
+    settings = {};
+  }
   if (signal?.aborted) return;
   const st = state.stats || {};
   const quota = settings.quota || {};
@@ -62,7 +65,7 @@ export async function renderSettings(container, signal) {
         <div>
           <strong>${esc(t('settings.vaultTitle'))}</strong>
           <div class="muted settings-sub-meta">
-            ${t('settings.vaultFingerprintHtml', { fp: esc(quota.user_key_fingerprint || 'AIza…') })}
+            ${tHtml('settings.vaultFingerprintHtml', { fp: quota.user_key_fingerprint || 'AIza…' })}
           </div>
         </div>
         ${renderQuotaPill(quota)}
@@ -175,7 +178,7 @@ export async function renderSettings(container, signal) {
 
           <h3 class="settings-export-title">${esc(t('settings.exportsTitle'))}${settings.storage_backend === 'firestore' || demo ? '' : esc(t('settings.exportsBackupSuffix'))}</h3>
           <p class="muted settings-backend-note">
-            ${t('settings.storageBackendHtml', { backend: esc(backendLabel) })}
+            ${tHtml('settings.storageBackendHtml', { backend: backendLabel })}
           </p>
           <div class="row-actions">
             ${demo ? `
@@ -218,6 +221,8 @@ export async function renderSettings(container, signal) {
     if (msgBox) {
       msgBox.hidden = false;
       msgBox.className = 'byok-status-msg info';
+      msgBox.setAttribute('role', 'status');
+      msgBox.setAttribute('aria-live', 'polite');
       msgBox.textContent = t('settings.probingSavedKey');
     }
     try {
@@ -226,14 +231,19 @@ export async function renderSettings(container, signal) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ use_saved: true }),
       });
+      const valid = Boolean(res && typeof res === 'object' && res.valid);
       if (msgBox) {
-        msgBox.className = `byok-status-msg ${res.valid ? 'info' : 'error'}`;
-        msgBox.textContent = res.message || (res.valid ? t('settings.savedKeyValid') : t('settings.savedKeyInvalid'));
+        msgBox.className = `byok-status-msg ${valid ? 'info' : 'error'}`;
+        msgBox.setAttribute('role', valid ? 'status' : 'alert');
+        msgBox.setAttribute('aria-live', valid ? 'polite' : 'assertive');
+        msgBox.textContent = (res && res.message) || (valid ? t('settings.savedKeyValid') : t('settings.savedKeyInvalid'));
       }
-      if (!res.valid) renderSettings(container, signal);
+      if (!valid) renderSettings(container, signal);
     } catch (err) {
       if (msgBox) {
         msgBox.className = 'byok-status-msg error';
+        msgBox.setAttribute('role', 'alert');
+        msgBox.setAttribute('aria-live', 'assertive');
         msgBox.textContent = err.message;
       }
     }

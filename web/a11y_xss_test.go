@@ -235,3 +235,155 @@ func TestWebSafeEscapingInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestWebHardeningWaveInvariants(t *testing.T) {
+	read := func(p string) string {
+		t.Helper()
+		b, err := fs.ReadFile(Assets, p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		return string(b)
+	}
+
+	appJS := read("app.js")
+	for _, want := range []string{
+		`raw.replace(/^[/\\]+/, '')`,
+		`if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return '';`,
+		`export function trapDialogTab(e, dialog)`,
+		`err.code = 'INVALID_JSON';`,
+		`if (res.status === 204)`,
+		`if (!region) return;`,
+		`Array.isArray(locResp?.locations)`,
+		`Array.isArray(lblResp?.labels)`,
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing hardening invariant %q", want)
+		}
+	}
+
+	authJS := read("auth.js")
+	for _, want := range []string{
+		`Malformed /api/auth/me response`,
+		`Number.isFinite(prevAt) && prevAt > 0 && prevAt <= now + 60000`,
+	} {
+		if !strings.Contains(authJS, want) {
+			t.Errorf("auth.js missing recovery invariant %q", want)
+		}
+	}
+
+	i18nJS := read("i18n.js")
+	for _, want := range []string{
+		`if (typeof key !== 'string' || !key) return '';`,
+		`if (key && key.endsWith('Html'))`,
+	} {
+		if !strings.Contains(i18nJS, want) {
+			t.Errorf("i18n.js missing safe i18n invariant %q", want)
+		}
+	}
+
+	byok := read("byok_wizard.js")
+	for _, want := range []string{
+		`trapDialogTab(e, modal)`,
+		`aria-describedby="byok-probe-status"`,
+		`input.setAttribute('aria-invalid', 'true')`,
+		`if (!probe || typeof probe !== 'object' || !probe.valid)`,
+		`#byok-next-btn`,
+		`#byok-done-btn`,
+	} {
+		if !strings.Contains(byok, want) {
+			t.Errorf("byok_wizard.js missing hardening invariant %q", want)
+		}
+	}
+
+	collection := read("views/collection.js")
+	for _, want := range []string{
+		`function safeCount(v)`,
+		`esc(safeCount(loc.total_count))`,
+		`esc(safeCount(lb.item_count))`,
+		`Array.isArray(data?.items)`,
+		`<aside class="sidebar" aria-label=`,
+		`<th scope="col">${esc(t('collection.thCover'))}</th>`,
+	} {
+		if !strings.Contains(collection, want) {
+			t.Errorf("views/collection.js missing hardening invariant %q", want)
+		}
+	}
+
+	itemDetail := read("views/item_detail.js")
+	for _, want := range []string{
+		`trapDialogTab(e, modal)`,
+		`if (!item || typeof item !== 'object' || !item.id)`,
+		`Array.isArray(res?.matches)`,
+		`quick-isbn-input`,
+	} {
+		if !strings.Contains(itemDetail, want) {
+			t.Errorf("views/item_detail.js missing hardening invariant %q", want)
+		}
+	}
+
+	locs := read("views/locations.js")
+	for _, want := range []string{
+		`<th scope="col">${esc(t('locations.thPath'))}</th>`,
+		`<th scope="col">${esc(t('locations.thLabel'))}</th>`,
+		`if (e.key === 'Escape')`,
+		`data-edit-loc="${CSS.escape(restoreId)}"`,
+		`data-edit-lbl="${CSS.escape(restoreId)}"`,
+	} {
+		if !strings.Contains(locs, want) {
+			t.Errorf("views/locations.js missing hardening invariant %q", want)
+		}
+	}
+
+	series := read("views/series.js")
+	for _, want := range []string{
+		`tHtml('series.summaryHtml',`,
+		`Array.isArray(data?.series)`,
+		`Array.isArray(sr.owned_volumes)`,
+		`Array.isArray(sr.items)`,
+		`const coverSrc = coverImgUrl(sr);`,
+		`const itemCover = coverImgUrl(it);`,
+	} {
+		if !strings.Contains(series, want) {
+			t.Errorf("views/series.js missing hardening invariant %q", want)
+		}
+	}
+
+	settings := read("views/settings.js")
+	for _, want := range []string{
+		`tHtml('settings.vaultFingerprintHtml',`,
+		`tHtml('settings.storageBackendHtml',`,
+		`msgBox.setAttribute('role', valid ? 'status' : 'alert')`,
+		`msgBox.setAttribute('aria-live', valid ? 'polite' : 'assertive')`,
+	} {
+		if !strings.Contains(settings, want) {
+			t.Errorf("views/settings.js missing hardening invariant %q", want)
+		}
+	}
+
+	scan := read("views/scan.js")
+	for _, want := range []string{
+		`trapDialogTab(e, missedModal)`,
+		`Array.isArray(scansResp?.scans)`,
+		`Array.isArray(sess?.candidates)`,
+		`e.key === 'ArrowRight' || e.key === 'ArrowLeft'`,
+		`if (!first || !first.id)`,
+	} {
+		if !strings.Contains(scan, want) {
+			t.Errorf("views/scan.js missing hardening invariant %q", want)
+		}
+	}
+
+	voice := read("voice.js")
+	for _, want := range []string{
+		`statusEl.setAttribute('role', isError ? 'alert' : 'status')`,
+		`statusEl.setAttribute('aria-live', isError ? 'assertive' : 'polite')`,
+		`const safeRole = l.role === 'user' ? 'user' : 'model'`,
+		`Array.isArray(voiceStatus.available_voices)`,
+		`if (!msg || typeof msg !== 'object') return;`,
+	} {
+		if !strings.Contains(voice, want) {
+			t.Errorf("voice.js missing hardening invariant %q", want)
+		}
+	}
+}

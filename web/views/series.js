@@ -1,6 +1,6 @@
 import { api, applyDynamicVisuals, coverImgUrl, esc, toast, openItemDetail, isAbortError, withSubmitLock } from '../app.js';
 import { isDemoMode } from '../auth.js';
-import { getLocale, t, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
+import { getLocale, t, tHtml, tItemType, tItemTypeShort, tReadingStatus } from '../i18n.js';
 
 const MAX_VOLUME_PILLS = 80;
 
@@ -56,7 +56,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     throw err;
   }
   if (signal.aborted) return;
-  const allSeries = (data.series || []).filter((sr) => sr.owned_count > 0 || sr.wishlist_count > 0);
+  const allSeries = (Array.isArray(data?.series) ? data.series : []).filter((sr) => sr && typeof sr === 'object' && (sr.owned_count > 0 || sr.wishlist_count > 0));
 
   let detail = null;
   if (selectedSeriesId) {
@@ -87,17 +87,19 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     });
     const loc = getLocale();
     list.sort((a, b) => {
+      const aName = String(a?.name || '');
+      const bName = String(b?.name || '');
       if (seriesUiState.sort === 'owned_desc') {
-        if (b.owned_count !== a.owned_count) return b.owned_count - a.owned_count;
-        return a.name.localeCompare(b.name, loc);
+        if ((Number(b.owned_count) || 0) !== (Number(a.owned_count) || 0)) return (Number(b.owned_count) || 0) - (Number(a.owned_count) || 0);
+        return aName.localeCompare(bName, loc);
       }
       if (seriesUiState.sort === 'missing_desc') {
-        const am = (a.missing_volumes || []).length;
-        const bm = (b.missing_volumes || []).length;
+        const am = Array.isArray(a.missing_volumes) ? a.missing_volumes.length : 0;
+        const bm = Array.isArray(b.missing_volumes) ? b.missing_volumes.length : 0;
         if (bm !== am) return bm - am;
-        return a.name.localeCompare(b.name, loc);
+        return aName.localeCompare(bName, loc);
       }
-      return a.name.localeCompare(b.name, loc);
+      return aName.localeCompare(bName, loc);
     });
     return list;
   };
@@ -111,6 +113,17 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   );
 
   const wireGridEvents = (scopeEl) => {
+    scopeEl.querySelectorAll('img.series-card-img, .series-items-grid .cover-frame img').forEach((img) => {
+      img.addEventListener('error', () => {
+        const ph = document.createElement('div');
+        ph.className = 'cover-placeholder';
+        const strong = document.createElement('strong');
+        strong.textContent = img.getAttribute('alt') || '';
+        ph.appendChild(strong);
+        img.replaceWith(ph);
+      }, { once: true });
+    });
+
     scopeEl.querySelectorAll('[data-open-series]').forEach((el) => {
       el.addEventListener('click', () => {
         window.location.hash = '#/series/' + encodeURIComponent(el.dataset.openSeries);
@@ -144,7 +157,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
       <div>
         <h1 class="page-heading">${esc(t('series.heading'))}</h1>
         <p class="muted series-summary-line">
-          ${t('series.summaryHtml', { total: allSeries.length, complete: completeCount, withGaps: withGapsCount, missingVols: totalMissingVols })}
+          ${tHtml('series.summaryHtml', { total: allSeries.length, complete: completeCount, withGaps: withGapsCount, missingVols: totalMissingVols })}
         </p>
       </div>
     </div>
@@ -287,15 +300,17 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
 }
 
 function renderSeriesCard(sr) {
-  const denom = sr.expected_total || sr.max_volume || sr.owned_count;
-  const pct = denom > 0 ? Math.min(100, Math.round((sr.owned_volumes.length / denom) * 100)) : 100;
+  const ownedVols = Array.isArray(sr.owned_volumes) ? sr.owned_volumes : [];
+  const denom = Number(sr.expected_total) || Number(sr.max_volume) || Number(sr.owned_count) || 0;
+  const pct = denom > 0 ? Math.min(100, Math.round((ownedVols.length / denom) * 100)) : 100;
+  const coverSrc = coverImgUrl(sr);
 
   return `
     <div class="panel series-card">
       <div class="series-card-top">
         <div class="series-card-thumb">
-          ${sr.cover_url
-            ? `<img src="${esc(coverImgUrl(sr))}" alt="${esc(sr.name)}" width="56" height="82" loading="lazy" decoding="async" class="series-card-img">`
+          ${coverSrc
+            ? `<img src="${esc(coverSrc)}" alt="${esc(sr.name)}" width="56" height="82" loading="lazy" decoding="async" class="series-card-img">`
             : `<span class="muted series-card-type-fallback">${esc(tItemTypeShort(sr.item_type))}</span>`
           }
         </div>
@@ -383,11 +398,13 @@ function renderSeriesDetail(sr) {
       </form>
 
       <div class="items-grid series-items-grid">
-        ${(sr.items || []).map((it) => `
+        ${(Array.isArray(sr.items) ? sr.items : []).map((it) => {
+          const itemCover = coverImgUrl(it);
+          return `
           <article class="book-card">
             <div class="cover-frame">
-              ${it.cover_url
-                ? `<img src="${esc(coverImgUrl(it))}" alt="${esc(it.title)}" width="200" height="300" loading="lazy" decoding="async">`
+              ${itemCover
+                ? `<img src="${esc(itemCover)}" alt="${esc(it.title)}" width="200" height="300" loading="lazy" decoding="async">`
                 : `<div class="cover-placeholder"><strong>${esc(it.title)}</strong></div>`
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
@@ -399,7 +416,8 @@ function renderSeriesDetail(sr) {
               </div>
             </div>
           </article>
-        `).join('')}
+        `;
+        }).join('')}
       </div>
     </div>
   `;
