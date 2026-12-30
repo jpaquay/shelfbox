@@ -87,9 +87,13 @@ func truncateRunes(s string, maxRunes int) string {
 }
 
 func boundedSearchTerms(q string) []string {
-	q = strings.TrimSpace(q)
+	q = strings.ToValidUTF8(strings.TrimSpace(q), " ")
 	if len(q) > maxSearchQueryBytes {
 		b := q[:maxSearchQueryBytes]
+		// Trim only a trailing incomplete multi-byte UTF-8 sequence.
+		for len(b) > 0 && !utf8.FullRuneInString(b[max(0, len(b)-utf8.UTFMax):]) {
+			b = b[:len(b)-1]
+		}
 		for len(b) > 0 && !utf8.ValidString(b) {
 			b = b[:len(b)-1]
 		}

@@ -417,20 +417,27 @@ func (s *FirestoreStore) storeCachedSnapshotLocked(uid string, snap *fsUserSnaps
 		}
 		return n + len(snap.items)
 	}
-	if _, exists := s.cache[uid]; !exists && (len(s.cache) >= maxEntries || totalCachedItems() > defaultMaxCachedItemsTotal) {
+	if _, exists := s.cache[uid]; (!exists && len(s.cache) >= maxEntries) || totalCachedItems() > defaultMaxCachedItemsTotal {
 		for k, v := range s.cache {
-			if v == nil || now.Sub(v.fetchedAt) >= userCacheTTL {
+			if k != uid && (v == nil || now.Sub(v.fetchedAt) >= userCacheTTL) {
 				delete(s.cache, k)
 			}
 		}
-		for len(s.cache) >= maxEntries || (len(s.cache) > 0 && totalCachedItems() > defaultMaxCachedItemsTotal) {
+		for (!exists && len(s.cache) >= maxEntries) || (len(s.cache) > 0 && totalCachedItems() > defaultMaxCachedItemsTotal) {
 			var oldestKey string
 			var oldestTime time.Time
 			first := true
 			for k, v := range s.cache {
-				if first || v.fetchedAt.Before(oldestTime) {
+				if k == uid {
+					continue
+				}
+				if v == nil || first || v.fetchedAt.Before(oldestTime) {
 					oldestKey = k
-					oldestTime = v.fetchedAt
+					if v != nil {
+						oldestTime = v.fetchedAt
+					} else {
+						oldestTime = time.Time{}
+					}
 					first = false
 				}
 			}
@@ -599,6 +606,9 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 	if uid == "" {
 		return nil, ErrUnauthorized
 	}
+	if !isValidTenantUID(uid) {
+		return nil, ErrInvalid
+	}
 
 	s.cacheMu.RLock()
 	if s.cache != nil {
@@ -608,6 +618,10 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 		}
 	}
 	s.cacheMu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if s.client == nil && s.snapshotLoader == nil {
 		return nil, errors.New("firestore client is nil")
@@ -1439,6 +1453,14 @@ func (s *FirestoreStore) ListSeries(ctx context.Context) ([]Series, error) {
 		computeSeriesMetrics(&sr, bySeries[sr.ID], false)
 		out = append(out, sr)
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ni := strings.ToLower(out[i].Name)
+		nj := strings.ToLower(out[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -2247,6 +2269,9 @@ func (s *FirestoreStore) GetScanSession(ctx context.Context, id string) (*ScanSe
 	var d fsScanSessionDoc
 	if err := snap.DataTo(&d); err != nil {
 		return nil, err
+	}
+	if d.ID == "" {
+		d.ID = snap.Ref.ID
 	}
 	ss := &ScanSession{
 		ID:                d.ID,

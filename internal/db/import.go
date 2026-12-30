@@ -741,6 +741,9 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 	var writes []pendingWrite
 
 	for idx, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return BulkImportResult{}, err
+		}
 		line, in, isbn10, isbn13, errMsg := prepareImportItem(row, idx+1)
 		pref := preferredISBN(isbn10, isbn13)
 		if errMsg != "" {
@@ -847,6 +850,9 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 
 	if s.bulkImportWriter != nil {
 		for _, pw := range writes {
+			if err := ctx.Err(); err != nil {
+				return BulkImportResult{}, err
+			}
 			if err := s.bulkImportWriter(ctx, uid, pw.doc); err != nil {
 				if errors.Is(err, ErrConflict) {
 					res.Results[pw.resultIdx].Status = ImportStatusDuplicateSkipped
