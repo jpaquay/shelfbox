@@ -1,4 +1,4 @@
-import { api, applyDynamicVisuals, esc, url, safeColor, safeHttpUrl, safeImageUrl, state, toast, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, esc, url, safeColor, safeHttpUrl, safeImageUrl, state, toast, trapDialogTab, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tConfidence, tScanStatus } from '../i18n.js';
@@ -446,7 +446,7 @@ export async function renderScan(container, sessionId, signal) {
 
   if (lastSessionForMode !== sess.id) {
     lastSessionForMode = sess.id;
-    const cands = sess.candidates || [];
+    const cands = Array.isArray(sess?.candidates) ? sess.candidates : [];
     reviewMode = cands.length >= 8 ? 'batch' : 'guided';
     selectedBatchIds = new Set(cands.filter((c) => c.status === 'pending').map((c) => c.id));
   }
@@ -469,15 +469,16 @@ async function renderUploadView(container, signal) {
     throw err;
   }
   if (signal?.aborted) return;
-  const scans = scansResp.scans || [];
-  const quota = settings.quota || {};
+  const scans = Array.isArray(scansResp?.scans) ? scansResp.scans : [];
+  const safeSettings = (settings && typeof settings === 'object' && !(typeof Response !== 'undefined' && settings instanceof Response)) ? settings : {};
+  const quota = safeSettings.quota || {};
   state.quota = quota;
-  state.scanConfig = settings.scan_config || state.scanConfig;
+  state.scanConfig = safeSettings.scan_config || state.scanConfig;
   const scanCfg = state.scanConfig || {};
   const modes = Array.isArray(scanCfg.modes) ? scanCfg.modes : [];
   const defaultMode = scanCfg.default_mode || modes[0]?.id || '';
 
-  const hasAI = Boolean(settings.has_api_key || quota.server_key_available || quota.has_user_key);
+  const hasAI = Boolean(safeSettings.has_api_key || quota.server_key_available || quota.has_user_key);
   const demo = isDemoMode();
   const needsSetup = !demo && (!hasAI || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit));
 
@@ -672,6 +673,9 @@ async function renderUploadView(container, signal) {
           : t('scan.detectedToast', { spines: totalFound })
       );
       const first = createdSessions[0];
+      if (!first || !first.id) {
+        throw new Error(t('app.requestFailed'));
+      }
       state.activeScanId = first.id;
       activeCandidateId = '';
       lastSessionForMode = '';
@@ -844,7 +848,7 @@ async function renderReviewWorkspace(container, sess, signal) {
     return;
   }
 
-  const cands = sess.candidates || [];
+  const cands = Array.isArray(sess?.candidates) ? sess.candidates : [];
   if (!cands.length) {
     container.innerHTML = `
       <div class="panel empty-state">
@@ -992,10 +996,23 @@ async function renderReviewWorkspace(container, sess, signal) {
   `;
   applyDynamicVisuals(container);
 
-  container.querySelectorAll('[data-set-mode]').forEach((btn) => {
+  const modeTabs = Array.from(container.querySelectorAll('[data-set-mode]'));
+  modeTabs.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
       reviewMode = btn.dataset.setMode;
       renderReviewWorkspace(container, sess);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : modeTabs.length - 1)) % modeTabs.length;
+        const nextTab = modeTabs[nextIdx];
+        if (nextTab) {
+          reviewMode = nextTab.dataset.setMode;
+          renderReviewWorkspace(container, sess);
+          container.querySelector(`[data-set-mode="${CSS.escape(reviewMode)}"]`)?.focus();
+        }
+      }
     });
   });
 
@@ -1043,21 +1060,7 @@ async function renderReviewWorkspace(container, sess, signal) {
   missedModal?.addEventListener('click', (e) => {
     if (e.target === missedModal) closeMissedModal();
   });
-  missedModal?.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab' || !missedModal.open) return;
-    const focusables = Array.from(missedModal.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'))
-      .filter((el) => el instanceof HTMLElement && !el.disabled && !el.hidden && el.getClientRects().length > 0);
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey && (document.activeElement === first || !missedModal.contains(document.activeElement))) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && (document.activeElement === last || !missedModal.contains(document.activeElement))) {
-      e.preventDefault();
-      first.focus();
-    }
-  });
+  missedModal?.addEventListener('keydown', (e) => trapDialogTab(e, missedModal));
 
   document.getElementById('btn-add-missed')?.addEventListener('click', (e) => {
     if (!missedModal || !missedForm) return;
@@ -1085,6 +1088,9 @@ async function renderReviewWorkspace(container, sess, signal) {
             item_type: String(fd.get('item_type') || 'book'),
           }),
         });
+        if (!res || !res.candidate?.id || !res.session) {
+          throw new Error(t('app.requestFailed'));
+        }
         closeMissedModal();
         activeCandidateId = res.candidate.id;
         selectedBatchIds.add(res.candidate.id);
@@ -1405,7 +1411,7 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
       } else {
         data = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/lookup`);
       }
-      renderMatchCards(box, data.matches || []);
+      renderMatchCards(box, Array.isArray(data?.matches) ? data.matches : []);
     } catch {
       box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.lookupUnavailable'))}</div>`;
     }
@@ -1479,6 +1485,9 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
+        if (!res || !res.item || !res.session) {
+          throw new Error(t('app.requestFailed'));
+        }
         toast(t('scan.savedItemToast', { title: res.item.title }));
         advanceToNextPending(res.session);
       } catch (err) {

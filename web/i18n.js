@@ -57,6 +57,7 @@ export function getLocale() {
 }
 
 export function t(key, vars = {}, { escapeHtmlVars = false } = {}) {
+  if (typeof key !== 'string' || !key) return '';
   const dict = DICTIONARIES[currentLocale] || DICTIONARIES.en || {};
   const fallbackDict = DICTIONARIES.en || {};
   let str = Object.prototype.hasOwnProperty.call(dict, key)
@@ -92,7 +93,10 @@ export function applyStaticTranslations(root = document) {
   });
 
   root.querySelectorAll('[data-i18n-html]').forEach((el) => {
-    el.innerHTML = t(el.dataset.i18nHtml);
+    const key = el.dataset.i18nHtml;
+    if (key && key.endsWith('Html')) {
+      el.innerHTML = t(key);
+    }
   });
 
   root.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {

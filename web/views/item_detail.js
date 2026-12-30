@@ -1,4 +1,4 @@
-import { api, applyDynamicVisuals, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, getScanConfig, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
+import { api, applyDynamicVisuals, coverImgUrl, esc, safeColor, safeHttpUrl, state, toast, trapDialogTab, getScanConfig, resizeImageForUpload, handleAIError, confirmDialog, withSubmitLock } from '../app.js';
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tReadingStatus } from '../i18n.js';
 
@@ -9,6 +9,10 @@ export async function openItemModal(itemId, onChanged) {
   const openerItemId = itemId;
 
   const item = await api('/api/items/' + encodeURIComponent(itemId));
+  if (!item || typeof item !== 'object' || !item.id) {
+    toast(t('app.requestFailed'), true);
+    return;
+  }
   let modalKeyHandler = null;
 
   const restoreOpenerFocus = () => {
@@ -31,6 +35,7 @@ export async function openItemModal(itemId, onChanged) {
     modal.addEventListener('click', (e) => {
       if (e.target === modal) modal.close();
     });
+    modal.addEventListener('keydown', (e) => trapDialogTab(e, modal));
   }
   modal.addEventListener('close', restoreOpenerFocus, { once: true });
 
@@ -42,7 +47,7 @@ export async function openItemModal(itemId, onChanged) {
       document.removeEventListener('keydown', modalKeyHandler);
       modalKeyHandler = null;
     }
-    const labelSet = new Set((it.labels || []).map((l) => l.id));
+    const labelSet = new Set((Array.isArray(it.labels) ? it.labels : []).filter(Boolean).map((l) => l.id));
     const list = state.lastItems || [];
     const curIdx = list.findIndex((x) => x.id === it.id);
     const prevId = curIdx > 0 ? list[curIdx - 1].id : '';
@@ -221,13 +226,23 @@ export async function openItemModal(itemId, onChanged) {
 
     const stepPrev = async () => {
       if (!prevId) return;
-      const prev = await api('/api/items/' + encodeURIComponent(prevId));
-      renderItemDetail(prev, 'btn-prev-item');
+      try {
+        const prev = await api('/api/items/' + encodeURIComponent(prevId));
+        if (!prev || typeof prev !== 'object' || !prev.id) throw new Error(t('app.requestFailed'));
+        renderItemDetail(prev, 'btn-prev-item');
+      } catch (err) {
+        toast(err.message || t('app.requestFailed'), true);
+      }
     };
     const stepNext = async () => {
       if (!nextId) return;
-      const nxt = await api('/api/items/' + encodeURIComponent(nextId));
-      renderItemDetail(nxt, 'btn-next-item');
+      try {
+        const nxt = await api('/api/items/' + encodeURIComponent(nextId));
+        if (!nxt || typeof nxt !== 'object' || !nxt.id) throw new Error(t('app.requestFailed'));
+        renderItemDetail(nxt, 'btn-next-item');
+      } catch (err) {
+        toast(err.message || t('app.requestFailed'), true);
+      }
     };
     document.getElementById('btn-prev-item')?.addEventListener('click', stepPrev);
     document.getElementById('btn-next-item')?.addEventListener('click', stepNext);
@@ -313,7 +328,7 @@ export async function openItemModal(itemId, onChanged) {
           lang: it.language || 'fr',
         });
         const res = await api('/api/lookup?' + qs.toString());
-        const withCovers = (res.matches || []).filter((m) => safeHttpUrl(m.cover_url));
+        const withCovers = (Array.isArray(res?.matches) ? res.matches : []).filter((m) => safeHttpUrl(m?.cover_url));
         if (!withCovers.length) {
           box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.noCoversOnline'))}</div>`;
           btn.disabled = false;
@@ -526,6 +541,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     modal.addEventListener('click', (e) => {
       if (e.target === modal) modal.close();
     });
+    modal.addEventListener('keydown', (e) => trapDialogTab(e, modal));
   }
 
   const supportsBarcode = typeof window !== 'undefined' && 'BarcodeDetector' in window && navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
@@ -789,6 +805,13 @@ export function openAddItemModal(defaults = {}, onCreated) {
     });
   };
 
+  document.getElementById('quick-isbn-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      document.getElementById('btn-isbn-lookup')?.click();
+    }
+  });
+
   document.getElementById('btn-isbn-lookup').addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
     const q = document.getElementById('quick-isbn-input').value.trim();
     if (!q) return;
@@ -796,7 +819,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     const qs = new URLSearchParams(isISBN ? { isbn: q } : { title: q });
     try {
       const data = await api('/api/lookup?' + qs.toString());
-      applyMatches(data.matches || []);
+      applyMatches(Array.isArray(data?.matches) ? data.matches : []);
     } catch (err) {
       toast(err.message, true);
     }
@@ -865,6 +888,9 @@ export function openAddItemModal(defaults = {}, onCreated) {
             published_year: yr ? Number(yr) : null,
           }),
         });
+        if (!item || typeof item !== 'object' || !item.id) {
+          throw new Error(t('app.requestFailed'));
+        }
         if (pendingCoverBlob) {
           try {
             const cfd = new FormData();

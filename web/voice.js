@@ -194,6 +194,9 @@ function setLiveState(nextState, detail = '') {
       speaking: t('voice.statusSpeaking'),
       error: detail || t('voice.statusError'),
     };
+    const isError = nextState === 'error';
+    statusEl.setAttribute('role', isError ? 'alert' : 'status');
+    statusEl.setAttribute('aria-live', isError ? 'assertive' : 'polite');
     statusEl.textContent = detail && nextState !== 'error' ? `${labelMap[nextState] || nextState} (${detail})` : (labelMap[nextState] || nextState);
   }
   if (micBtn) micBtn.hidden = micActive;
@@ -211,12 +214,15 @@ function renderTranscripts() {
     box.innerHTML = `<div class="voice-hint muted">${t('voice.hintHtml')}</div>`;
     return;
   }
-  box.innerHTML = lines.slice(-6).map((l) => `
-    <div class="voice-line ${l.role}">
-      <strong>${esc(l.role === 'user' ? t('voice.roleUser') : t('voice.roleModel'))}</strong>
+  box.innerHTML = lines.slice(-6).map((l) => {
+    const safeRole = l.role === 'user' ? 'user' : 'model';
+    return `
+    <div class="voice-line ${safeRole}">
+      <strong>${esc(safeRole === 'user' ? t('voice.roleUser') : t('voice.roleModel'))}</strong>
       <span>${esc(l.text)}</span>
     </div>
-  `).join('');
+  `;
+  }).join('');
   box.scrollTop = box.scrollHeight;
 }
 
@@ -552,6 +558,7 @@ async function ensureSessionReady() {
       } catch {
         return;
       }
+      if (!msg || typeof msg !== 'object') return;
       switch (msg.type) {
         case 'STATUS':
           if (msg.state === 'ready') {
@@ -665,6 +672,7 @@ function renderVoiceQuotaBar(quota) {
 async function diagnoseVoiceBYOK() {
   try {
     const settings = await api('/api/settings');
+    if (!settings || typeof settings !== 'object') return;
     const q = settings.quota || {};
     state.quota = q;
     renderVoiceQuotaBar(q);
@@ -690,14 +698,16 @@ export async function refreshVoiceStatus() {
       api('/api/voice/status'),
       api('/api/settings').catch(() => null),
     ]);
-    voiceStatus = { ...voiceStatus, ...data };
+    if (data && typeof data === 'object') {
+      voiceStatus = { ...voiceStatus, ...data };
+    }
     if (settings?.quota) {
       state.quota = settings.quota;
       renderVoiceQuotaBar(settings.quota);
     }
     const sel = document.getElementById('voice-select');
     if (sel) {
-      const voices = voiceStatus.available_voices || [];
+      const voices = Array.isArray(voiceStatus.available_voices) ? voiceStatus.available_voices : [];
       if (!voices.includes(selectedVoice)) {
         selectedVoice = voiceStatus.default_voice || 'Puck';
       }
@@ -801,6 +811,7 @@ export function initVoice(onUIAction) {
 
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!input) return;
     const val = input.value.trim();
     if (!val) return;
     input.value = '';

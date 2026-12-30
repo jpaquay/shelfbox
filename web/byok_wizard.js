@@ -1,4 +1,4 @@
-import { api, esc, state, toast } from './app.js';
+import { api, esc, state, toast, trapDialogTab } from './app.js';
 import { t, tHtml } from './i18n.js';
 
 function getReasonCopy(reason) {
@@ -94,6 +94,7 @@ export function openByokWizard(opts = {}) {
     modal.addEventListener('click', (e) => {
       if (e.target === modal) closeModal();
     });
+    modal.addEventListener('keydown', (e) => trapDialogTab(e, modal));
   }
 
   const renderStepPills = () => `
@@ -151,6 +152,7 @@ export function openByokWizard(opts = {}) {
         step = 2;
         render();
       });
+      setTimeout(() => body.querySelector('#byok-next-btn')?.focus(), 30);
       return;
     }
 
@@ -166,7 +168,7 @@ export function openByokWizard(opts = {}) {
           <form id="byok-key-form">
             <label class="field">${esc(t('byok.s2FieldLabel'))}
               <div class="byok-key-row">
-                <input type="password" id="byok-key-input" autocomplete="off" spellcheck="false" placeholder="AIza…" required>
+                <input type="password" id="byok-key-input" autocomplete="off" spellcheck="false" placeholder="AIza…" aria-describedby="byok-probe-status" required>
                 <button type="button" class="btn btn-sm" id="byok-toggle-vis" aria-pressed="false" aria-label="${esc(t('byok.s2ShowAria'))}">${esc(t('byok.s2Show'))}</button>
               </div>
             </label>
@@ -204,7 +206,15 @@ export function openByokWizard(opts = {}) {
         statusBox.setAttribute('role', kind === 'error' ? 'alert' : 'status');
         statusBox.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
         statusBox.textContent = msg;
+        if (input) {
+          if (kind === 'error') input.setAttribute('aria-invalid', 'true');
+          else input.removeAttribute('aria-invalid');
+        }
       };
+
+      input?.addEventListener('input', () => {
+        input.removeAttribute('aria-invalid');
+      });
 
       body.querySelector('#byok-key-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -212,6 +222,7 @@ export function openByokWizard(opts = {}) {
         const key = String(input.value || '').trim();
         if (!/^AIza[A-Za-z0-9_-]{26,60}$/.test(key)) {
           showStatus(t('byok.invalidFormat'), 'error');
+          input.focus();
           return;
         }
         saving = true;
@@ -223,8 +234,8 @@ export function openByokWizard(opts = {}) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ gemini_api_key: key }),
           });
-          if (!probe.valid) {
-            showStatus(probe.message || t('byok.probeFailed'), 'error');
+          if (!probe || typeof probe !== 'object' || !probe.valid) {
+            showStatus(probe?.message || t('byok.probeFailed'), 'error');
             return;
           }
           showStatus(t('byok.encrypting', { tier: probe.tier === 'paid' ? t('byok.tierPaidFull') : t('byok.tierFreeFull') }), 'info');
@@ -237,10 +248,11 @@ export function openByokWizard(opts = {}) {
             }),
           });
           const latest = await api('/api/settings');
-          state.quota = latest.quota || null;
+          const safeLatest = (latest && typeof latest === 'object') ? latest : {};
+          state.quota = safeLatest.quota || null;
           connectedResult = {
             ...probe,
-            vision_model: latest.vision_model || probe.recommended_vision_model,
+            vision_model: safeLatest.vision_model || probe.recommended_vision_model,
           };
           step = 3;
           toast(t('byok.connectedToast'));
@@ -295,6 +307,7 @@ export function openByokWizard(opts = {}) {
     };
     body.querySelector('#byok-close-x')?.addEventListener('click', finish);
     body.querySelector('#byok-done-btn')?.addEventListener('click', finish);
+    setTimeout(() => body.querySelector('#byok-done-btn')?.focus(), 30);
   };
 
   function renderStepsAndReason() {
