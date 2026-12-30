@@ -24,7 +24,31 @@ type failingMetaStore struct {
 	db.Store
 	statsErr  error
 	listErr   error
+	locErr    error
+	seriesErr error
+	labelErr  error
 	backupErr error
+}
+
+func (f *failingMetaStore) ListLocations(ctx context.Context) ([]db.Location, error) {
+	if f.locErr != nil {
+		return nil, f.locErr
+	}
+	return f.Store.ListLocations(ctx)
+}
+
+func (f *failingMetaStore) ListSeries(ctx context.Context) ([]db.Series, error) {
+	if f.seriesErr != nil {
+		return nil, f.seriesErr
+	}
+	return f.Store.ListSeries(ctx)
+}
+
+func (f *failingMetaStore) ListLabels(ctx context.Context) ([]db.Label, error) {
+	if f.labelErr != nil {
+		return nil, f.labelErr
+	}
+	return f.Store.ListLabels(ctx)
 }
 
 func (f *failingMetaStore) GetStats(ctx context.Context) (db.Stats, error) {
@@ -534,30 +558,101 @@ func TestHandleExportEmptyFormulaAndConcurrency(t *testing.T) {
 		t.Fatalf("empty csv rows=%v err=%v", rows, err)
 	}
 
-	// sanitizeCSVCell guards formula triggers including leading whitespace and BOM.
+	// sanitizeCSVCell guards formula triggers including leading whitespace, controls, Cf format chars, BOM, and fullwidth prefixes.
 	for _, tc := range []struct {
 		in   string
 		want string
 	}{
 		{"", ""},
 		{"normal title", "normal title"},
+		{"Astérix", "Astérix"},
+		{"Édition", "Édition"},
 		{"=SUM(A1:A2)", "'=SUM(A1:A2)"},
 		{"+1+1", "'+1+1"},
 		{"-cmd", "'-cmd"},
 		{"@import", "'@import"},
 		{"  =cmd", "'  =cmd"},
+		{"\u00a0=nbsp", "'\u00a0=nbsp"},
 		{"\ufeff=evil", "'\ufeff=evil"},
+		{"\u200b=zwsp", "'\u200b=zwsp"},
+		{"\u200c+zwnj", "'\u200c+zwnj"},
+		{"\u200e-lrm", "'\u200e-lrm"},
+		{"\u2060@wj", "'\u2060@wj"},
+		{"\u00ad=shy", "'\u00ad=shy"},
 		{"\tplain", "'\tplain"},
+		{"\x7f=del", "'\x7f=del"},
+		{"\u0080=c1", "'\u0080=c1"},
+		{"\uff1d1+1", "'\uff1d1+1"},
+		{"\uff0b1+1", "'\uff0b1+1"},
+		{"\uff0d1", "'\uff0d1"},
+		{"\uff20import", "'\uff20import"},
 	} {
 		if got := sanitizeCSVCell(tc.in); got != tc.want {
 			t.Fatalf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
-	// Concurrent JSON/CSV exports on populated store complete cleanly without races.
-	if _, err := store.CreateItem(ctx, db.ItemInput{Title: "Exported Book", Authors: "Tester"}); err != nil {
+	// Empty JSON export returns non-nil empty arrays for all collections.
+	var fullEmpty struct {
+		Items     []db.Item     `json:"items"`
+		Series    []db.Series   `json:"series"`
+		Locations []db.Location `json:"locations"`
+		Labels    []db.Label    `json:"labels"`
+	}
+	if err := json.Unmarshal(jRec.Body.Bytes(), &fullEmpty); err != nil {
+		t.Fatalf("decode fullEmpty: %v", err)
+	}
+	if fullEmpty.Items == nil || fullEmpty.Series == nil || fullEmpty.Locations == nil || fullEmpty.Labels == nil {
+		t.Fatalf("expected non-nil empty slices in JSON export, got %s", jRec.Body.String())
+	}
+
+	// Canceled context stops listAllItemsForExport cleanly.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := srv.listAllItemsForExport(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from listAllItemsForExport, got %v", err)
+	}
+
+	// Store errors on locations, series, and labels propagate from handleExportJSON.
+	for _, tc := range []struct {
+		name string
+		st   *failingMetaStore
+	}{
+		{"locations", &failingMetaStore{Store: store, locErr: errors.New("loc fail")}},
+		{"series", &failingMetaStore{Store: store, seriesErr: errors.New("series fail")}},
+		{"labels", &failingMetaStore{Store: store, labelErr: errors.New("label fail")}},
+	} {
+		s := NewServer(config.Config{AuthMode: "none", DataDir: t.TempDir()}, tc.st, nil, nil, nil)
+		rec := httptest.NewRecorder()
+		s.handleExportJSON(rec, httptest.NewRequest(http.MethodGet, "/api/export/json", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("export json %s err = %d, want 500", tc.name, rec.Code)
+		}
+	}
+
+	// JSON and CSV exports escape formula-injection prefixes across items, series, locations, and labels without races.
+	loc, err := store.CreateLocation(ctx, "=LOC()", "  +desc", "")
+	if err != nil {
+		t.Fatalf("CreateLocation: %v", err)
+	}
+	lbl, err := store.CreateLabel(ctx, "@LBL", "#123456")
+	if err != nil {
+		t.Fatalf("CreateLabel: %v", err)
+	}
+	if _, err := store.CreateItem(ctx, db.ItemInput{
+		Title:        "=HYPERLINK(\"http://evil\")",
+		Subtitle:     "\u200b+sub",
+		SeriesName:   "-series",
+		Authors:      "@author",
+		Summary:      "\ufeff=summary",
+		Notes:        "  -notes",
+		LocationID:   loc.ID,
+		LabelIDs:     []string{lbl.ID},
+		VolumeNumber: "+1",
+	}); err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
+
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -566,11 +661,57 @@ func TestHandleExportEmptyFormulaAndConcurrency(t *testing.T) {
 			rec := httptest.NewRecorder()
 			if idx%2 == 0 {
 				srv.handleExportJSON(rec, httptest.NewRequest(http.MethodGet, "/api/export/json", nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("concurrent export json %d status = %d", idx, rec.Code)
+					return
+				}
+				var exp struct {
+					Items     []db.Item     `json:"items"`
+					Series    []db.Series   `json:"series"`
+					Locations []db.Location `json:"locations"`
+					Labels    []db.Label    `json:"labels"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &exp); err != nil {
+					t.Errorf("decode concurrent export json %d: %v", idx, err)
+					return
+				}
+				if len(exp.Items) != 1 || !strings.HasPrefix(exp.Items[0].Title, "'=") ||
+					!strings.HasPrefix(exp.Items[0].Subtitle, "'\u200b+") ||
+					!strings.HasPrefix(exp.Items[0].SeriesName, "'-") ||
+					!strings.HasPrefix(exp.Items[0].Authors, "'@") ||
+					!strings.HasPrefix(exp.Items[0].Summary, "'\ufeff=") ||
+					!strings.HasPrefix(exp.Items[0].Notes, "'-") ||
+					!strings.HasPrefix(exp.Items[0].VolumeNumber, "'+") ||
+					!strings.HasPrefix(exp.Items[0].LocationPath, "'=") ||
+					len(exp.Items[0].Labels) != 1 || !strings.HasPrefix(exp.Items[0].Labels[0].Name, "'@") {
+					t.Errorf("unsafe JSON export item %d: %+v", idx, exp.Items)
+				}
+				if len(exp.Series) != 1 || !strings.HasPrefix(exp.Series[0].Name, "'-") {
+					t.Errorf("unsafe JSON export series %d: %+v", idx, exp.Series)
+				}
+				if len(exp.Locations) != 1 || !strings.HasPrefix(exp.Locations[0].Name, "'=") || !strings.HasPrefix(exp.Locations[0].Description, "'+") {
+					t.Errorf("unsafe JSON export locations %d: %+v", idx, exp.Locations)
+				}
+				if len(exp.Labels) != 1 || !strings.HasPrefix(exp.Labels[0].Name, "'@") {
+					t.Errorf("unsafe JSON export labels %d: %+v", idx, exp.Labels)
+				}
 			} else {
 				srv.handleExportCSV(rec, httptest.NewRequest(http.MethodGet, "/api/export/csv", nil))
-			}
-			if rec.Code != http.StatusOK {
-				t.Errorf("concurrent export %d status = %d", idx, rec.Code)
+				if rec.Code != http.StatusOK {
+					t.Errorf("concurrent export csv %d status = %d", idx, rec.Code)
+					return
+				}
+				parsed, err := csv.NewReader(bytes.NewReader(rec.Body.Bytes())).ReadAll()
+				if err != nil || len(parsed) != 2 {
+					t.Errorf("concurrent export csv %d rows=%v err=%v", idx, parsed, err)
+					return
+				}
+				if !strings.HasPrefix(parsed[1][1], "'=") || !strings.HasPrefix(parsed[1][2], "'\u200b+") ||
+					!strings.HasPrefix(parsed[1][4], "'-") || !strings.HasPrefix(parsed[1][5], "'+") ||
+					!strings.HasPrefix(parsed[1][6], "'@") || !strings.HasPrefix(parsed[1][13], "'=") ||
+					!strings.HasPrefix(parsed[1][17], "'\ufeff=") {
+					t.Errorf("unsafe CSV export row %d: %v", idx, parsed[1])
+				}
 			}
 		}(i)
 	}

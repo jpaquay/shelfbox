@@ -357,7 +357,12 @@ func sortItems(items []Item, sortBy string) {
 	switch sortBy {
 	case "title_asc":
 		sort.SliceStable(items, func(i, j int) bool {
-			return strings.ToLower(items[i].Title) < strings.ToLower(items[j].Title)
+			ti := strings.ToLower(items[i].Title)
+			tj := strings.ToLower(items[j].Title)
+			if ti != tj {
+				return ti < tj
+			}
+			return items[i].ID < items[j].ID
 		})
 	case "series_asc":
 		sort.SliceStable(items, func(i, j int) bool {
@@ -372,17 +377,22 @@ func sortItems(items []Item, sortBy string) {
 				return sa < sb
 			}
 			va := 999999.0
-			if items[i].VolumeNumSort != nil {
+			if items[i].VolumeNumSort != nil && !math.IsNaN(*items[i].VolumeNumSort) && !math.IsInf(*items[i].VolumeNumSort, 0) {
 				va = *items[i].VolumeNumSort
 			}
 			vb := 999999.0
-			if items[j].VolumeNumSort != nil {
+			if items[j].VolumeNumSort != nil && !math.IsNaN(*items[j].VolumeNumSort) && !math.IsInf(*items[j].VolumeNumSort, 0) {
 				vb = *items[j].VolumeNumSort
 			}
 			if va != vb {
 				return va < vb
 			}
-			return strings.ToLower(items[i].Title) < strings.ToLower(items[j].Title)
+			ti := strings.ToLower(items[i].Title)
+			tj := strings.ToLower(items[j].Title)
+			if ti != tj {
+				return ti < tj
+			}
+			return items[i].ID < items[j].ID
 		})
 	case "year_desc":
 		sort.SliceStable(items, func(i, j int) bool {
@@ -397,15 +407,26 @@ func sortItems(items []Item, sortBy string) {
 			if ya != yb {
 				return ya > yb
 			}
-			return strings.ToLower(items[i].Title) < strings.ToLower(items[j].Title)
+			ti := strings.ToLower(items[i].Title)
+			tj := strings.ToLower(items[j].Title)
+			if ti != tj {
+				return ti < tj
+			}
+			return items[i].ID < items[j].ID
 		})
 	case "created_desc":
 		sort.SliceStable(items, func(i, j int) bool {
-			return items[i].CreatedAt > items[j].CreatedAt
+			if items[i].CreatedAt != items[j].CreatedAt {
+				return items[i].CreatedAt > items[j].CreatedAt
+			}
+			return items[i].ID < items[j].ID
 		})
 	default: // updated_desc
 		sort.SliceStable(items, func(i, j int) bool {
-			return items[i].UpdatedAt > items[j].UpdatedAt
+			if items[i].UpdatedAt != items[j].UpdatedAt {
+				return items[i].UpdatedAt > items[j].UpdatedAt
+			}
+			return items[i].ID < items[j].ID
 		})
 	}
 }

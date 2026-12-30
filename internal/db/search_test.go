@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -673,5 +674,121 @@ func TestSearchConcurrencySQLiteAndFirestoreCache(t *testing.T) {
 	close(fsErr)
 	for err := range fsErr {
 		t.Errorf("concurrent Firestore cache error: %v", err)
+	}
+}
+
+func TestSearchPaginationTieBreakingAndOverflowSafety(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	yr := 2024
+	const totalItems = 7
+	for i := 0; i < totalItems; i++ {
+		if _, err := st.CreateItem(ctx, ItemInput{
+			Title:         "Identical Title",
+			SeriesName:    "Identical Series",
+			VolumeNumber:  "1",
+			PublishedYear: &yr,
+			Authors:       "Tie Author",
+		}); err != nil {
+			t.Fatalf("CreateItem %d: %v", i, err)
+		}
+	}
+	// Pin identical timestamps so every sort mode exercises the ID tie-breaker.
+	const sameTS = "2026-01-01T00:00:00Z"
+	if _, err := st.db.ExecContext(ctx, `UPDATE items SET created_at = ?, updated_at = ?`, sameTS, sameTS); err != nil {
+		t.Fatalf("UPDATE timestamps: %v", err)
+	}
+
+	sortModes := []string{"", "updated_desc", "created_desc", "title_asc", "series_asc", "year_desc"}
+	for _, mode := range sortModes {
+		full, total, err := st.ListItems(ctx, ItemFilter{Query: "Tie", Sort: mode, Limit: 50})
+		if err != nil || total != totalItems || len(full) != totalItems {
+			t.Fatalf("sort=%q full list: len=%d total=%d err=%v", mode, len(full), total, err)
+		}
+		var pagedIDs []string
+		seen := make(map[string]bool, totalItems)
+		for offset := 0; offset < totalItems; offset += 2 {
+			page, pTotal, err := st.ListItems(ctx, ItemFilter{Query: "Tie", Sort: mode, Limit: 2, Offset: offset})
+			if err != nil || pTotal != totalItems {
+				t.Fatalf("sort=%q offset=%d err=%v total=%d", mode, offset, err, pTotal)
+			}
+			for _, it := range page {
+				if seen[it.ID] {
+					t.Fatalf("sort=%q duplicate item %s across pages", mode, it.ID)
+				}
+				seen[it.ID] = true
+				pagedIDs = append(pagedIDs, it.ID)
+			}
+		}
+		if len(pagedIDs) != totalItems {
+			t.Fatalf("sort=%q paged count=%d, want %d", mode, len(pagedIDs), totalItems)
+		}
+		for i, it := range full {
+			if pagedIDs[i] != it.ID {
+				t.Fatalf("sort=%q index %d: paged ID=%s, full ID=%s", mode, i, pagedIDs[i], it.ID)
+			}
+		}
+	}
+
+	// sortItems handles NaN/Inf VolumeNumSort and breaks ties by ID deterministically.
+	nanVal := math.NaN()
+	infVal := math.Inf(1)
+	items := []Item{
+		{ID: "id-c", Title: "Same", SeriesName: "S", VolumeNumSort: &nanVal, PublishedYear: &yr, CreatedAt: sameTS, UpdatedAt: sameTS},
+		{ID: "id-a", Title: "Same", SeriesName: "S", VolumeNumSort: &infVal, PublishedYear: &yr, CreatedAt: sameTS, UpdatedAt: sameTS},
+		{ID: "id-b", Title: "Same", SeriesName: "S", VolumeNumSort: nil, PublishedYear: &yr, CreatedAt: sameTS, UpdatedAt: sameTS},
+	}
+	for _, mode := range sortModes {
+		cp := append([]Item(nil), items...)
+		sortItems(cp, mode)
+		if cp[0].ID != "id-a" || cp[1].ID != "id-b" || cp[2].ID != "id-c" {
+			t.Fatalf("sortItems(%q) order = [%s %s %s], want [id-a id-b id-c]", mode, cp[0].ID, cp[1].ID, cp[2].ID)
+		}
+	}
+
+	// FirestoreStore.ListItems handles MaxInt offset without overflow and breaks ties deterministically.
+	fsStore := &FirestoreStore{
+		cache: make(map[string]*fsUserSnapshot),
+		snapshotLoader: func(_ context.Context, _ string) (*fsUserSnapshot, error) {
+			docs := make([]fsItemDoc, 0, totalItems)
+			for i := totalItems - 1; i >= 0; i-- {
+				docs = append(docs, fsItemDoc{
+					ID:            fmt.Sprintf("fs-%d", i),
+					Title:         "Tie Book",
+					SeriesName:    "Tie Series",
+					PublishedYear: &yr,
+					CreatedAt:     sameTS,
+					UpdatedAt:     sameTS,
+				})
+			}
+			return &fsUserSnapshot{items: docs}, nil
+		},
+	}
+	fsCtx := WithUserID(ctx, "tie-user")
+	if got, total, err := fsStore.ListItems(fsCtx, ItemFilter{Query: "tie", Offset: math.MaxInt, Limit: 2000}); err != nil || total != totalItems || len(got) != 0 {
+		t.Fatalf("Firestore MaxInt offset: len=%d total=%d err=%v", len(got), total, err)
+	}
+	var fsWG sync.WaitGroup
+	fsErr := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		fsWG.Add(1)
+		go func(idx int) {
+			defer fsWG.Done()
+			mode := sortModes[idx%len(sortModes)]
+			page, total, err := fsStore.ListItems(fsCtx, ItemFilter{Query: "tie", Sort: mode, Limit: 3, Offset: 2})
+			if err != nil || total != totalItems || len(page) != 3 {
+				fsErr <- fmt.Errorf("sort=%q len=%d total=%d err=%v", mode, len(page), total, err)
+				return
+			}
+			if page[0].ID != "fs-2" || page[1].ID != "fs-3" || page[2].ID != "fs-4" {
+				fsErr <- fmt.Errorf("sort=%q got [%s %s %s], want [fs-2 fs-3 fs-4]", mode, page[0].ID, page[1].ID, page[2].ID)
+			}
+		}(g)
+	}
+	fsWG.Wait()
+	close(fsErr)
+	for err := range fsErr {
+		t.Error(err)
 	}
 }

@@ -850,3 +850,50 @@ func TestCatalogCacheRejectsUserSuppliedPoisoningAndSSRFPortBounds(t *testing.T)
 		t.Fatalf("expected delimited & sanitized book_metadata prompt, got %q", rawPrompt)
 	}
 }
+
+func TestRankAndDedupEmptyTitleAndDeterministicOrdering(t *testing.T) {
+	q := SearchQuery{Title: "Dune", Author: "Frank Herbert"}
+
+	// Empty-title candidate must not bypass the relevance gate via strings.Contains(qTitle, "").
+	candsEmpty := []MetadataCandidate{
+		{Title: "", Source: "google_books", Summary: "noise"},
+		{Title: "Dune", Source: "open_library", Authors: "Frank Herbert"},
+	}
+	ranked := rankAndDedup(q, candsEmpty)
+	if len(ranked) != 1 || ranked[0].Title != "Dune" {
+		t.Fatalf("expected empty-title candidate to be filtered out, got %+v", ranked)
+	}
+
+	// tokenOverlapScore deduplicates repeated query tokens and handles empty inputs.
+	if got := tokenOverlapScore("", "dune"); got != 0 {
+		t.Fatalf("expected 0 for empty a, got %d", got)
+	}
+	if got := tokenOverlapScore("dune", ""); got != 0 {
+		t.Fatalf("expected 0 for empty b, got %d", got)
+	}
+	if got := tokenOverlapScore("dune dune dune", "dune messiah"); got != 20 {
+		t.Fatalf("expected deduplicated overlap score 20, got %d", got)
+	}
+	if got := tokenOverlapScore("dune dune other", "dune messiah"); got != 10 {
+		t.Fatalf("expected deduplicated partial overlap score 10, got %d", got)
+	}
+
+	// Ties on score and title must sort deterministically regardless of input arrival order.
+	base := []MetadataCandidate{
+		{Title: "Dune", Source: "open_library", ISBN13: "9780441172719", Authors: "Frank Herbert", Subtitle: "Vol 2"},
+		{Title: "Dune", Source: "google_books", ISBN13: "9780441172719", Authors: "Frank Herbert", Subtitle: "Vol 1"},
+		{Title: "Dune", Source: "apple_books", ISBN13: "9780441172720", Authors: "Frank Herbert", Subtitle: "Vol 1"},
+		{Title: "Dune", Source: "apple_books", ISBN13: "9780441172719", Authors: "Frank Herbert", Subtitle: "Vol 1"},
+	}
+	reversed := []MetadataCandidate{base[3], base[2], base[1], base[0]}
+	r1 := rankAndDedup(q, base)
+	r2 := rankAndDedup(q, reversed)
+	if len(r1) != len(r2) || len(r1) != 4 {
+		t.Fatalf("expected 4 ranked candidates, got %d and %d", len(r1), len(r2))
+	}
+	for i := range r1 {
+		if r1[i].Source != r2[i].Source || r1[i].ISBN13 != r2[i].ISBN13 || r1[i].Subtitle != r2[i].Subtitle {
+			t.Fatalf("non-deterministic rank at %d: %+v vs %+v", i, r1[i], r2[i])
+		}
+	}
+}

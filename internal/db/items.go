@@ -574,16 +574,16 @@ func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int,
 		whereSQL = joinFTS + " " + whereSQL
 	}
 
-	orderSQL := "ORDER BY i.updated_at DESC"
+	orderSQL := "ORDER BY i.updated_at DESC, i.id ASC"
 	switch f.Sort {
 	case "title_asc":
-		orderSQL = "ORDER BY i.title COLLATE NOCASE ASC"
+		orderSQL = "ORDER BY i.title COLLATE NOCASE ASC, i.id ASC"
 	case "series_asc":
-		orderSQL = "ORDER BY CASE WHEN i.series_name = '' THEN 1 ELSE 0 END, i.series_name COLLATE NOCASE ASC, COALESCE(i.volume_num_sort, 999999) ASC, i.title COLLATE NOCASE ASC"
+		orderSQL = "ORDER BY CASE WHEN i.series_name = '' THEN 1 ELSE 0 END, i.series_name COLLATE NOCASE ASC, COALESCE(i.volume_num_sort, 999999) ASC, i.title COLLATE NOCASE ASC, i.id ASC"
 	case "year_desc":
-		orderSQL = "ORDER BY COALESCE(i.published_year, 0) DESC, i.title COLLATE NOCASE ASC"
+		orderSQL = "ORDER BY COALESCE(i.published_year, 0) DESC, i.title COLLATE NOCASE ASC, i.id ASC"
 	case "created_desc":
-		orderSQL = "ORDER BY i.created_at DESC"
+		orderSQL = "ORDER BY i.created_at DESC, i.id ASC"
 	}
 
 	limit := f.Limit

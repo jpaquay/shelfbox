@@ -1288,9 +1288,9 @@ func (s *FirestoreStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, i
 	if offset >= total {
 		return []Item{}, total, nil
 	}
-	end := offset + limit
-	if end > total {
-		end = total
+	end := total
+	if limit < total-offset {
+		end = offset + limit
 	}
 	return items[offset:end], total, nil
 }
