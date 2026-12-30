@@ -2,9 +2,7 @@ package enrich
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -88,7 +86,7 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -99,23 +97,27 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 	}
 
 	var parsed gbVolumesResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
+	if err := decodeBoundedJSON(resp.Body, 2<<20, &parsed); err != nil {
 		return nil, err
 	}
 
 	var out []MetadataCandidate
 	for _, item := range parsed.Items {
+		if len(out) >= maxEnrichCandidatesPerSource {
+			break
+		}
 		vi := item.VolumeInfo
-		if strings.TrimSpace(vi.Title) == "" {
+		title := truncateEnrichField(vi.Title, maxEnrichTitleRunes)
+		if title == "" {
 			continue
 		}
 		cand := MetadataCandidate{
 			Source:    "google_books",
-			Title:     strings.TrimSpace(vi.Title),
-			Subtitle:  strings.TrimSpace(vi.Subtitle),
-			Authors:   strings.Join(vi.Authors, ", "),
-			Publisher: strings.TrimSpace(vi.Publisher),
-			Language:  strings.ToLower(strings.TrimSpace(vi.Language)),
+			Title:     title,
+			Subtitle:  truncateEnrichField(vi.Subtitle, maxEnrichTitleRunes),
+			Authors:   truncateEnrichField(strings.Join(vi.Authors, ", "), maxEnrichMetaRunes),
+			Publisher: truncateEnrichField(vi.Publisher, maxEnrichMetaRunes),
+			Language:  strings.ToLower(truncateEnrichField(vi.Language, maxEnrichLangRunes)),
 			Summary:   cleanSummary(vi.Description),
 		}
 		if len(vi.PublishedDate) >= 4 {
@@ -123,7 +125,7 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 				cand.PublishedYear = &yr
 			}
 		}
-		if vi.PageCount > 0 {
+		if vi.PageCount > 0 && vi.PageCount <= maxEnrichPageCount {
 			pc := vi.PageCount
 			cand.PageCount = &pc
 		}
@@ -135,13 +137,13 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 				cand.ISBN10 = cleanISBN(id.Identifier)
 			}
 		}
-		cand.CoverURL = normalizeGoogleCoverURL(firstNonEmpty(
+		cand.CoverURL = sanitizeCoverURL(normalizeGoogleCoverURL(firstNonEmpty(
 			vi.ImageLinks.Large,
 			vi.ImageLinks.Medium,
 			vi.ImageLinks.Small,
 			vi.ImageLinks.Thumbnail,
 			vi.ImageLinks.SmallThumbnail,
-		))
+		)))
 		out = append(out, cand)
 	}
 	return out, nil

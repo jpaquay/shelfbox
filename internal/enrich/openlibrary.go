@@ -2,9 +2,7 @@ package enrich
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -115,7 +113,7 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 		}
 		req.Header.Set("User-Agent", userAgent)
 
-		resp, err := c.HTTPClient.Do(req)
+		resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -126,7 +124,7 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 		}
 
 		var parsed olSearchResponse
-		err = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed)
+		err = decodeBoundedJSON(resp.Body, 2<<20, &parsed)
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
@@ -142,22 +140,26 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 		var out []MetadataCandidate
 		var workFetches []workFetch
 		for idx, doc := range parsed.Docs {
-			if strings.TrimSpace(doc.Title) == "" {
+			if len(out) >= maxEnrichCandidatesPerSource {
+				break
+			}
+			title := truncateEnrichField(doc.Title, maxEnrichTitleRunes)
+			if title == "" {
 				continue
 			}
 			cand := MetadataCandidate{
 				Source:  "open_library",
-				Title:   strings.TrimSpace(doc.Title),
-				Authors: strings.Join(doc.AuthorName, ", "),
+				Title:   title,
+				Authors: truncateEnrichField(strings.Join(doc.AuthorName, ", "), maxEnrichMetaRunes),
 			}
 			if len(doc.Publisher) > 0 {
-				cand.Publisher = strings.TrimSpace(doc.Publisher[0])
+				cand.Publisher = truncateEnrichField(doc.Publisher[0], maxEnrichMetaRunes)
 			}
 			if doc.FirstPublishYear > 1000 && doc.FirstPublishYear < 2100 {
 				yr := doc.FirstPublishYear
 				cand.PublishedYear = &yr
 			}
-			if doc.NumberOfPages > 0 {
+			if doc.NumberOfPages > 0 && doc.NumberOfPages <= maxEnrichPageCount {
 				pc := doc.NumberOfPages
 				cand.PageCount = &pc
 			}
@@ -204,7 +206,7 @@ func (c *OpenLibraryClient) fetchByISBN(ctx context.Context, base, coverBase, is
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -215,20 +217,20 @@ func (c *OpenLibraryClient) fetchByISBN(ctx context.Context, base, coverBase, is
 	}
 
 	var ed olEdition
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ed); err != nil {
+	if err := decodeBoundedJSON(resp.Body, 1<<20, &ed); err != nil {
 		return nil, err
 	}
 
 	cand := &MetadataCandidate{
 		Source:   "open_library",
-		Title:    strings.TrimSpace(ed.Title),
-		Subtitle: strings.TrimSpace(ed.Subtitle),
+		Title:    truncateEnrichField(ed.Title, maxEnrichTitleRunes),
+		Subtitle: truncateEnrichField(ed.Subtitle, maxEnrichTitleRunes),
 		Summary:  extractOLDescription(ed.Description),
 	}
 	if len(ed.Publishers) > 0 {
-		cand.Publisher = strings.TrimSpace(ed.Publishers[0])
+		cand.Publisher = truncateEnrichField(ed.Publishers[0], maxEnrichMetaRunes)
 	}
-	if ed.NumberOfPages > 0 {
+	if ed.NumberOfPages > 0 && ed.NumberOfPages <= maxEnrichPageCount {
 		pc := ed.NumberOfPages
 		cand.PageCount = &pc
 	}
@@ -266,7 +268,7 @@ func (c *OpenLibraryClient) fetchWorkDescription(ctx context.Context, base, work
 		return ""
 	}
 	req.Header.Set("User-Agent", userAgent)
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
 		return ""
 	}
@@ -275,7 +277,7 @@ func (c *OpenLibraryClient) fetchWorkDescription(ctx context.Context, base, work
 		return ""
 	}
 	var wk olWork
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&wk); err != nil {
+	if err := decodeBoundedJSON(resp.Body, 512<<10, &wk); err != nil {
 		return ""
 	}
 	return extractOLDescription(wk.Description)

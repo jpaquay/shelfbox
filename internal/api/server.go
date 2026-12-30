@@ -90,6 +90,7 @@ type Server struct {
 	inFlightDaily    map[string]int
 
 	backupSem chan struct{}
+	importSem chan struct{}
 
 	revocationCacheMu sync.RWMutex
 	revocationCache   map[string]revocationCacheEntry
@@ -209,6 +210,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		inFlightStarter:       make(map[string]int),
 		inFlightDaily:         make(map[string]int),
 		backupSem:             make(chan struct{}, 2),
+		importSem:             make(chan struct{}, 4),
 		revocationCache:       make(map[string]revocationCacheEntry),
 		recentScans:           make(map[string]recentScanEntry),
 	}

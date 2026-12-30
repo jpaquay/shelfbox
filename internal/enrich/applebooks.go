@@ -2,9 +2,7 @@ package enrich
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -78,7 +76,7 @@ func (c *AppleBooksClient) runSearch(ctx context.Context, base, country, langHin
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := enrichHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -89,23 +87,26 @@ func (c *AppleBooksClient) runSearch(ctx context.Context, base, country, langHin
 	}
 
 	var parsed appleSearchResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
+	if err := decodeBoundedJSON(resp.Body, 2<<20, &parsed); err != nil {
 		return nil, err
 	}
 
 	var out []MetadataCandidate
 	for _, item := range parsed.Results {
-		title := strings.TrimSpace(item.TrackName)
+		if len(out) >= maxEnrichCandidatesPerSource {
+			break
+		}
+		title := truncateEnrichField(item.TrackName, maxEnrichTitleRunes)
 		if title == "" {
 			continue
 		}
 		cand := MetadataCandidate{
 			Source:   "apple_books",
 			Title:    title,
-			Authors:  strings.TrimSpace(item.ArtistName),
-			Language: strings.ToLower(strings.TrimSpace(langHint)),
+			Authors:  truncateEnrichField(item.ArtistName, maxEnrichMetaRunes),
+			Language: strings.ToLower(truncateEnrichField(langHint, maxEnrichLangRunes)),
 			Summary:  cleanAppleDescription(item.Description),
-			CoverURL: upgradeAppleArtwork(firstNonEmpty(item.ArtworkURL100, item.ArtworkURL60)),
+			CoverURL: sanitizeCoverURL(upgradeAppleArtwork(firstNonEmpty(item.ArtworkURL100, item.ArtworkURL60))),
 		}
 		if len(item.ReleaseDate) >= 4 {
 			if yr, err := strconv.Atoi(item.ReleaseDate[:4]); err == nil && yr > 1000 && yr < 2100 {

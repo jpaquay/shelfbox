@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -20,7 +21,23 @@ const (
 	ReviewStatusAccepted = "accepted"
 	// ReviewStatusNeedsReview indicates an extraction must be reviewed by a human.
 	ReviewStatusNeedsReview = "needs_review"
+
+	maxVisionResponseBytes = 4 << 20 // 4 MiB
+	maxVisionItems         = 500
+	maxVisionFieldRunes    = 512
 )
+
+func truncateVisionField(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxRunes <= 0 {
+		return s
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
 
 // ValidationWarning captures a non-fatal field-level issue stripped or flagged during strict parsing.
 type ValidationWarning struct {
@@ -166,6 +183,9 @@ func RouteDetectedBook(b DetectedBook, numeric *float64) RoutedDetection {
 // decodeStrictObject strips markdown fences, enforces a single JSON object root,
 // rejects trailing tokens/garbage, and unmarshals into dst.
 func decodeStrictObject(raw string, dst any) error {
+	if len(raw) > maxVisionResponseBytes {
+		return fmt.Errorf("json response exceeds %d byte limit", maxVisionResponseBytes)
+	}
 	cleaned := cleanJSONFence(raw)
 	if cleaned == "" {
 		return errors.New("empty json response")
@@ -209,6 +229,9 @@ func ParseVisionResponseStrict(rawJSON string) (*VisionExtractionResult, error) 
 	var rawSlice []json.RawMessage
 	if err := json.Unmarshal(trimmedItems, &rawSlice); err != nil {
 		return nil, fmt.Errorf("parse vision response strict: invalid \"items\" array: %w", err)
+	}
+	if len(rawSlice) > maxVisionItems {
+		return nil, fmt.Errorf("parse vision response strict: \"items\" exceeds maximum of %d entries", maxVisionItems)
 	}
 
 	result := &VisionExtractionResult{
@@ -255,18 +278,18 @@ func ParseVisionResponseStrict(rawJSON string) (*VisionExtractionResult, error) 
 
 		book := DetectedBook{
 			Box2D:        box,
-			RawSpineText: strings.TrimSpace(item.RawSpineText),
-			Title:        strings.TrimSpace(item.Title),
-			Subtitle:     strings.TrimSpace(item.Subtitle),
-			SeriesName:   strings.TrimSpace(item.SeriesName),
-			VolumeNumber: strings.TrimSpace(item.VolumeNumber),
-			Authors:      strings.TrimSpace(item.Authors),
-			Illustrators: strings.TrimSpace(item.Illustrators),
-			Publisher:    strings.TrimSpace(item.Publisher),
-			ItemType:     strings.TrimSpace(item.ItemType),
-			Language:     strings.TrimSpace(item.Language),
-			ISBN:         strings.TrimSpace(item.ISBN),
-			Confidence:   strings.TrimSpace(item.Confidence),
+			RawSpineText: truncateVisionField(item.RawSpineText, maxVisionFieldRunes),
+			Title:        truncateVisionField(item.Title, maxVisionFieldRunes),
+			Subtitle:     truncateVisionField(item.Subtitle, maxVisionFieldRunes),
+			SeriesName:   truncateVisionField(item.SeriesName, maxVisionFieldRunes),
+			VolumeNumber: truncateVisionField(item.VolumeNumber, 64),
+			Authors:      truncateVisionField(item.Authors, maxVisionFieldRunes),
+			Illustrators: truncateVisionField(item.Illustrators, maxVisionFieldRunes),
+			Publisher:    truncateVisionField(item.Publisher, maxVisionFieldRunes),
+			ItemType:     truncateVisionField(item.ItemType, 64),
+			Language:     truncateVisionField(item.Language, 16),
+			ISBN:         truncateVisionField(item.ISBN, 64),
+			Confidence:   truncateVisionField(item.Confidence, 32),
 		}
 
 		if book.Title == "" && book.SeriesName == "" && book.RawSpineText == "" {

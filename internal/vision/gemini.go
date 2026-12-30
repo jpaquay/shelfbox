@@ -723,6 +723,9 @@ func recoverTruncatedItems(raw string) ([]DetectedBook, bool) {
 					var b DetectedBook
 					if err := json.Unmarshal([]byte(raw[objStart:i+1]), &b); err == nil {
 						items = append(items, b)
+						if len(items) >= maxVisionItems {
+							return items, true
+						}
 					}
 					objStart = -1
 				}
@@ -734,6 +737,9 @@ func recoverTruncatedItems(raw string) ([]DetectedBook, bool) {
 
 // ParseAndSortShelfResponse parses structured JSON output, clamps coordinates, validates ISBNs, deduplicates overlapping boxes, and orders spines shelf-by-shelf left-to-right.
 func ParseAndSortShelfResponse(rawJSON string) ([]DetectedBook, error) {
+	if len(rawJSON) > maxVisionResponseBytes {
+		return nil, fmt.Errorf("parse vision json: response exceeds %d byte limit", maxVisionResponseBytes)
+	}
 	cleaned := cleanJSONFence(rawJSON)
 
 	var parsed shelfResponse
@@ -744,6 +750,9 @@ func ParseAndSortShelfResponse(rawJSON string) ([]DetectedBook, error) {
 			return nil, fmt.Errorf("parse vision json: %w", err)
 		}
 	}
+	if len(parsed.Items) > maxVisionItems {
+		return nil, fmt.Errorf("parse vision json: items exceeds maximum of %d entries", maxVisionItems)
+	}
 
 	var valid []DetectedBook
 	for _, b := range parsed.Items {
@@ -751,7 +760,18 @@ func ParseAndSortShelfResponse(rawJSON string) ([]DetectedBook, error) {
 		b.Box2D[1] = clampCoord(b.Box2D[1])
 		b.Box2D[2] = clampCoord(b.Box2D[2])
 		b.Box2D[3] = clampCoord(b.Box2D[3])
-		b.ISBN = SanitizeISBN(b.ISBN)
+		b.RawSpineText = truncateVisionField(b.RawSpineText, maxVisionFieldRunes)
+		b.Title = truncateVisionField(b.Title, maxVisionFieldRunes)
+		b.Subtitle = truncateVisionField(b.Subtitle, maxVisionFieldRunes)
+		b.SeriesName = truncateVisionField(b.SeriesName, maxVisionFieldRunes)
+		b.VolumeNumber = truncateVisionField(b.VolumeNumber, 64)
+		b.Authors = truncateVisionField(b.Authors, maxVisionFieldRunes)
+		b.Illustrators = truncateVisionField(b.Illustrators, maxVisionFieldRunes)
+		b.Publisher = truncateVisionField(b.Publisher, maxVisionFieldRunes)
+		b.ItemType = truncateVisionField(b.ItemType, 64)
+		b.Language = truncateVisionField(b.Language, 16)
+		b.ISBN = SanitizeISBN(truncateVisionField(b.ISBN, 64))
+		b.Confidence = truncateVisionField(b.Confidence, 32)
 
 		if b.Box2D[2] <= b.Box2D[0] || b.Box2D[3] <= b.Box2D[1] {
 			continue

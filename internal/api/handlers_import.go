@@ -511,6 +511,20 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := r.Context().Err(); err != nil {
+		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "Import request canceled before processing.")
+		return
+	}
+	if s.importSem != nil {
+		select {
+		case s.importSem <- struct{}{}:
+			defer func() { <-s.importSem }()
+		case <-r.Context().Done():
+			writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "Import request canceled while waiting for capacity.")
+			return
+		}
+	}
+
 	storeRes, err := s.Store.BulkImportItems(r.Context(), batch.rows)
 	if err != nil {
 		writeStoreError(w, err)

@@ -480,22 +480,35 @@ func computeRetryDelay(err error, attempt int, baseDelay time.Duration) time.Dur
 	var interactionsErr *apierrors.APIError
 	if errors.As(err, &interactionsErr) && interactionsErr.RawResponse != nil {
 		if ra := strings.TrimSpace(interactionsErr.RawResponse.Header.Get("Retry-After")); ra != "" {
-			if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
-				d := time.Duration(secs) * time.Second
-				if d > maxTileRetryDelay {
-					d = maxTileRetryDelay
+			if secs, convErr := strconv.ParseInt(ra, 10, 64); convErr == nil && secs > 0 {
+				maxSecs := int64(maxTileRetryDelay / time.Second)
+				if secs >= maxSecs {
+					return maxTileRetryDelay
 				}
-				return d
+				return time.Duration(secs) * time.Second
+			} else if errors.Is(convErr, strconv.ErrRange) && !strings.HasPrefix(ra, "-") {
+				return maxTileRetryDelay
 			}
 		}
 	}
-	delay := baseDelay << attempt
-	if delay > maxTileRetryDelay {
-		delay = maxTileRetryDelay
+	delay := min(baseDelay, maxTileRetryDelay)
+	for i := 0; i < attempt; i++ {
+		if delay >= maxTileRetryDelay/2 {
+			delay = maxTileRetryDelay
+			break
+		}
+		delay *= 2
 	}
-	// Deterministic small jitter based on attempt + current nanosecond low bits without math/rand lock contention.
-	jitter := time.Duration(time.Now().UnixNano() % int64(max(1, int(baseDelay/4))))
-	if delay+jitter > maxTileRetryDelay {
+	// Deterministic small jitter based on current nanosecond low bits without math/rand lock contention.
+	quarter := int64(baseDelay / 4)
+	if quarter <= 0 {
+		quarter = 1
+	}
+	jitter := time.Duration(time.Now().UnixNano() % quarter)
+	if jitter < 0 {
+		jitter = -jitter
+	}
+	if delay > maxTileRetryDelay-jitter {
 		return maxTileRetryDelay
 	}
 	return delay + jitter

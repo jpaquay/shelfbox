@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -39,10 +40,104 @@ import (
 )
 
 const (
-	userAgent         = "ShelfBox/1.0 (+https://github.com/jpaquay/shelfbox)"
-	maxCoverSrcDim    = 4096
-	maxCoverSrcPixels = 16_000_000
+	userAgent                    = "ShelfBox/1.0 (+https://github.com/jpaquay/shelfbox)"
+	maxCoverSrcDim               = 4096
+	maxCoverSrcPixels            = 16_000_000
+	maxCoverGIFFrames            = 64
+	maxCoverGIFTotalPixels       = 32_000_000
+	maxEnrichCandidatesPerSource = 20
+	maxEnrichTitleRunes          = 300
+	maxEnrichMetaRunes           = 300
+	maxEnrichLangRunes           = 16
+	maxEnrichURLBytes            = 2048
+	maxEnrichPageCount           = 100_000
+	defaultEnrichHTTPTimeout     = 6 * time.Second
 )
+
+var defaultEnrichHTTPClient = &http.Client{
+	Timeout: defaultEnrichHTTPTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+	},
+}
+
+func enrichHTTPClient(c *http.Client) *http.Client {
+	if c != nil {
+		return c
+	}
+	return defaultEnrichHTTPClient
+}
+
+// decodeBoundedJSON reads at most limit bytes from r, rejecting oversized bodies,
+// empty payloads, malformed JSON, and trailing non-whitespace tokens.
+func decodeBoundedJSON(r io.Reader, limit int64, dst any) error {
+	if r == nil {
+		return errors.New("empty response body")
+	}
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > limit {
+		return fmt.Errorf("response exceeds %d byte limit", limit)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errors.New("empty json response")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing json data")
+		}
+		return fmt.Errorf("unexpected trailing content: %w", err)
+	}
+	return nil
+}
+
+func truncateEnrichField(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.Join(strings.Fields(b.String()), " ")
+	if maxRunes > 0 && utf8.RuneCountInString(cleaned) > maxRunes {
+		runes := []rune(cleaned)
+		cleaned = strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return cleaned
+}
+
+func sanitizeCoverURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > maxEnrichURLBytes {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	return raw
+}
 
 // SearchQuery describes a book or comic to look up across internet sources.
 type SearchQuery struct {
@@ -94,6 +189,7 @@ type Service struct {
 
 	queue       chan enrichJob
 	stopCh      chan struct{}
+	stopOnce    sync.Once
 	wg          sync.WaitGroup
 	droppedJobs atomic.Int64
 
@@ -224,9 +320,16 @@ func (s *Service) Start(ctx context.Context) {
 	}
 }
 
-// Stop signals the background worker to exit and waits for it.
+// Stop signals the background worker to exit and waits for it. Safe to call multiple times.
 func (s *Service) Stop() {
-	close(s.stopCh)
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
 	s.wg.Wait()
 }
 
@@ -268,13 +371,21 @@ func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		c, err := s.GoogleBooks.Search(ctx, q)
-		ch <- result{cands: c, err: err}
+		if s.GoogleBooks != nil {
+			c, err := s.GoogleBooks.Search(ctx, q)
+			ch <- result{cands: c, err: err}
+			return
+		}
+		ch <- result{}
 	}()
 	go func() {
 		defer wg.Done()
-		c, err := s.OpenLibrary.Search(ctx, q)
-		ch <- result{cands: c, err: err}
+		if s.OpenLibrary != nil {
+			c, err := s.OpenLibrary.Search(ctx, q)
+			ch <- result{cands: c, err: err}
+			return
+		}
+		ch <- result{}
 	}()
 	go func() {
 		defer wg.Done()
@@ -287,8 +398,12 @@ func (s *Service) searchMatchesWithStatus(ctx context.Context, q SearchQuery) ([
 	}()
 	go func() {
 		defer wg.Done()
-		c, err := s.Wikipedia.Search(ctx, q)
-		ch <- result{cands: c, err: err}
+		if s.Wikipedia != nil {
+			c, err := s.Wikipedia.Search(ctx, q)
+			ch <- result{cands: c, err: err}
+			return
+		}
+		ch <- result{}
 	}()
 
 	go func() {
@@ -683,6 +798,20 @@ func compressAndSanitizeCover(data []byte, ext, mimeType string) ([]byte, string
 		if err != nil || len(g.Image) == 0 {
 			return nil, "", "", fmt.Errorf("invalid gif cover image: %v", err)
 		}
+		if len(g.Image) > maxCoverGIFFrames {
+			return nil, "", "", fmt.Errorf("gif cover has too many frames (%d)", len(g.Image))
+		}
+		var totalPixels int64
+		for _, frame := range g.Image {
+			if frame == nil {
+				continue
+			}
+			fb := frame.Bounds()
+			totalPixels += int64(fb.Dx()) * int64(fb.Dy())
+			if totalPixels > maxCoverGIFTotalPixels {
+				return nil, "", "", fmt.Errorf("gif cover total pixel budget exceeded")
+			}
+		}
 		var out bytes.Buffer
 		if err := gif.EncodeAll(&out, g); err != nil {
 			return nil, "", "", fmt.Errorf("re-encode gif cover: %w", err)
@@ -880,6 +1009,16 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 
 	for i := range cands {
 		c := cands[i]
+		c.Title = truncateEnrichField(c.Title, maxEnrichTitleRunes)
+		c.Subtitle = truncateEnrichField(c.Subtitle, maxEnrichTitleRunes)
+		c.Authors = truncateEnrichField(c.Authors, maxEnrichMetaRunes)
+		c.Publisher = truncateEnrichField(c.Publisher, maxEnrichMetaRunes)
+		c.Language = strings.ToLower(truncateEnrichField(c.Language, maxEnrichLangRunes))
+		c.Summary = cleanSummary(c.Summary)
+		c.CoverURL = sanitizeCoverURL(c.CoverURL)
+		if c.PageCount != nil && (*c.PageCount <= 0 || *c.PageCount > maxEnrichPageCount) {
+			c.PageCount = nil
+		}
 		c.ISBN10 = vision.SanitizeISBN(c.ISBN10)
 		c.ISBN13 = vision.SanitizeISBN(c.ISBN13)
 		key := vision.NormalizeText(c.Title) + "|" + c.ISBN13 + "|" + c.Source
