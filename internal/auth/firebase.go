@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -171,7 +172,11 @@ func hasControlChar(s string) bool {
 
 // Verify checks the RS256 signature and standard Firebase claims of idToken.
 func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, error) {
-	if v == nil || v.ProjectID == "" {
+	if v == nil {
+		return nil, errors.New("firebase project ID not configured")
+	}
+	projectID := strings.TrimSpace(v.ProjectID)
+	if projectID == "" {
 		return nil, errors.New("firebase project ID not configured")
 	}
 	trimmedToken := strings.TrimSpace(idToken)
@@ -230,17 +235,17 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if claims.Exp <= now-clockSkew {
 		return nil, errors.New("token expired")
 	}
-	if claims.Iat > now+clockSkew {
+	if claims.Iat < 0 || claims.Iat > now+clockSkew {
 		return nil, errors.New("token issued in the future")
 	}
 	if claims.AuthTim < 0 || (claims.AuthTim > 0 && claims.AuthTim > now+clockSkew) {
 		return nil, errors.New("invalid token auth_time")
 	}
-	if claims.Aud != v.ProjectID {
+	if subtle.ConstantTimeCompare([]byte(claims.Aud), []byte(projectID)) != 1 {
 		return nil, fmt.Errorf("invalid audience %q", claims.Aud)
 	}
-	expectedIss := "https://securetoken.google.com/" + v.ProjectID
-	if claims.Iss != expectedIss {
+	expectedIss := "https://securetoken.google.com/" + projectID
+	if subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(expectedIss)) != 1 {
 		return nil, fmt.Errorf("invalid issuer %q", claims.Iss)
 	}
 	sub := strings.TrimSpace(claims.Sub)
@@ -388,7 +393,11 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 
 	now := v.now()
 	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
-	for kid, pemStr := range rawMap {
+	for rawKid, pemStr := range rawMap {
+		kid := strings.TrimSpace(rawKid)
+		if kid == "" || len(kid) > maxJWTKidLen || hasControlChar(kid) {
+			continue
+		}
 		block, _ := pem.Decode([]byte(pemStr))
 		if block == nil {
 			continue
@@ -397,10 +406,10 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		if !cert.NotAfter.After(cert.NotBefore) || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
 			continue
 		}
-		if pub, ok := cert.PublicKey.(*rsa.PublicKey); ok {
+		if pub, ok := cert.PublicKey.(*rsa.PublicKey); ok && pub.N != nil && pub.N.BitLen() >= 2048 {
 			parsed[kid] = pub
 		}
 	}
@@ -455,9 +464,13 @@ type sessionPayload struct {
 	IatNano int64 `json:"iat_ns,omitempty"`
 }
 
+func isFirebaseMode(authMode string) bool {
+	return strings.EqualFold(strings.TrimSpace(authMode), "firebase")
+}
+
 // ValidateSessionSecret checks whether secret satisfies the minimum length requirement for authMode.
 func ValidateSessionSecret(authMode, secret string) error {
-	if strings.EqualFold(strings.TrimSpace(authMode), "firebase") {
+	if isFirebaseMode(authMode) {
 		if len(strings.TrimSpace(secret)) < MinSessionSecretBytes {
 			return ErrInvalidSessionSecret
 		}
@@ -481,7 +494,7 @@ func NewSessionManagerStrict(authMode, secret string, verifier *FirebaseVerifier
 func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *SessionManager {
 	mode := strings.ToLower(strings.TrimSpace(authMode))
 	key := []byte(strings.TrimSpace(secret))
-	if mode == "firebase" {
+	if isFirebaseMode(mode) {
 		if len(key) < MinSessionSecretBytes {
 			log.Println("ERROR: SESSION_SECRET is empty or shorter than 32 bytes in firebase mode; failing closed")
 			return &SessionManager{
@@ -493,7 +506,15 @@ func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *Ses
 		}
 	} else if len(key) < MinSessionSecretBytes {
 		buf := make([]byte, MinSessionSecretBytes)
-		_, _ = rand.Read(buf)
+		if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+			log.Println("ERROR: failed to generate ephemeral session secret; failing closed")
+			return &SessionManager{
+				AuthMode:  mode,
+				Verifier:  verifier,
+				TTL:       DefaultSessionTTL,
+				configErr: fmt.Errorf("generate session secret: %w", err),
+			}
+		}
 		key = buf
 	}
 	return &SessionManager{
@@ -520,7 +541,7 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 	if m.configErr != nil {
 		return "", m.configErr
 	}
-	if m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes {
+	if len(m.secret) < MinSessionSecretBytes {
 		return "", ErrInvalidSessionSecret
 	}
 	ttl := m.TTL
@@ -593,6 +614,9 @@ func (m *SessionManager) signString(s string) string {
 
 // IsRequestHTTPS reports whether r arrived over TLS or via an HTTPS-terminating proxy.
 func IsRequestHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	if r.TLS != nil {
 		return true
 	}
@@ -663,7 +687,7 @@ func (m *SessionManager) UserFromRequestWithSource(r *http.Request) (user *User,
 }
 
 func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, issuedAtNano int64, fromBearer bool, ok bool) {
-	if m == nil || m.configErr != nil || (m.AuthMode == "firebase" && len(m.secret) < MinSessionSecretBytes) {
+	if r == nil || m == nil || m.configErr != nil || (isFirebaseMode(m.AuthMode) && len(m.secret) < MinSessionSecretBytes) {
 		return nil, 0, false, false
 	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" && len(c.Value) <= maxSessionTokenLen {
@@ -700,7 +724,7 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 // and injects the tenant UserID into request context for all downstream handlers.
 func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if m == nil || m.AuthMode != "firebase" {
+		if m == nil || !isFirebaseMode(m.AuthMode) {
 			ctx := db.WithUserID(r.Context(), db.DefaultUserID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
