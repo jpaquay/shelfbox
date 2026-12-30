@@ -68,10 +68,15 @@ func (c *OpenLibraryClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 			// Keep ISBN metadata match, and also run search to try finding a cover_i hit.
 			var out []MetadataCandidate
 			out = append(out, *cand)
-			if searchCands, sErr := c.searchDocs(ctx, base, coverBase, q); sErr == nil {
-				out = append(out, searchCands...)
+			if ctx.Err() == nil {
+				if searchCands, sErr := c.searchDocs(ctx, base, coverBase, q); sErr == nil {
+					out = append(out, searchCands...)
+				}
 			}
 			return out, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 
@@ -101,6 +106,9 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 	}
 
 	for _, term := range queries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		params := url.Values{}
 		params.Set("q", term)
 		params.Set("limit", "5")
@@ -172,9 +180,9 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 				}
 			}
 			if doc.CoverI > 0 {
-				cand.CoverURL = fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", coverBase, doc.CoverI)
+				cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", coverBase, doc.CoverI))
 			} else if cand.ISBN13 != "" {
-				cand.CoverURL = fmt.Sprintf("%s/b/isbn/%s-L.jpg?default=false", coverBase, cand.ISBN13)
+				cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/isbn/%s-L.jpg?default=false", coverBase, cand.ISBN13))
 			}
 			outIdx := len(out)
 			out = append(out, cand)
@@ -248,11 +256,11 @@ func (c *OpenLibraryClient) fetchByISBN(ctx context.Context, base, coverBase, is
 		cand.PublishedYear = yr
 	}
 	if len(ed.Covers) > 0 && ed.Covers[0] > 0 {
-		cand.CoverURL = fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", coverBase, ed.Covers[0])
+		cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", coverBase, ed.Covers[0]))
 	} else {
-		cand.CoverURL = fmt.Sprintf("%s/b/isbn/%s-L.jpg?default=false", coverBase, isbn)
+		cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/isbn/%s-L.jpg?default=false", coverBase, isbn))
 	}
-	if cand.Summary == "" && len(ed.Works) > 0 {
+	if cand.Summary == "" && len(ed.Works) > 0 && ctx.Err() == nil {
 		cand.Summary = c.fetchWorkDescription(ctx, base, ed.Works[0].Key)
 	}
 	return cand, nil

@@ -396,8 +396,16 @@ func TestTargetNormalizationAndResolveEdgeCases(t *testing.T) {
 	if got := VertexLiveEndpoint("  europe-west4  "); got != "wss://europe-west4-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent" {
 		t.Fatalf("unexpected regional endpoint: %q", got)
 	}
+	if got := VertexLiveEndpoint("EUROPE-WEST4"); got != "wss://europe-west4-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent" {
+		t.Fatalf("expected lowercased regional endpoint, got %q", got)
+	}
+	for _, badLoc := range []string{"us-central1.evil.com", "us-central1/foo", "us-central1?x=1", "us-central1#frag", "-bad", "bad-", strings.Repeat("a", 64)} {
+		if got := VertexLiveEndpoint(badLoc); got != "" {
+			t.Fatalf("VertexLiveEndpoint(%q) = %q, want empty", badLoc, got)
+		}
+	}
 
-	// VertexModelResource rejects malformed full resource names and special URL characters.
+	// VertexModelResource rejects malformed full resource names, invalid locations, and special URL characters.
 	badModels := []string{
 		"",
 		"   ",
@@ -409,10 +417,24 @@ func TestTargetNormalizationAndResolveEdgeCases(t *testing.T) {
 		"gemini-2.5-flash\\extra",
 		"projects/my-proj/locations/us-central1/models/gemini-2.5-flash",
 		"projects/other-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash",
+		"projects/my-proj/locations//publishers/google/models/gemini-2.5-flash",
+		"projects/my-proj/locations/a/b/publishers/google/models/gemini-2.5-flash",
+		"projects/my-proj/locations/bad_loc/publishers/google/models/gemini-2.5-flash",
 	}
 	for _, m := range badModels {
 		if res := VertexModelResource("my-proj", "us-central1", m); res != "" {
 			t.Fatalf("VertexModelResource(%q) = %q, want empty", m, res)
+		}
+	}
+	if res := VertexModelResource("my-proj", "bad/loc", "gemini-2.5-flash"); res != "" {
+		t.Fatalf("expected invalid location rejected, got %q", res)
+	}
+
+	// AI Studio ModelResource rejects path/query/fragment injection too.
+	studio := ForAPIKey(fakeAPIKey("ModelResTestKey1234567890123456"))
+	for _, m := range []string{"gemini-2.5-flash/../other", "gemini-2.5-flash?k=v", "gemini-2.5-flash#f", `gemini-2.5-flash\x`} {
+		if res := studio.ModelResource(m); res != "" {
+			t.Fatalf("AI Studio ModelResource(%q) = %q, want empty", m, res)
 		}
 	}
 }
@@ -452,4 +474,56 @@ func TestResolveAndClientConfigConcurrentRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestClientConfigClampsRetryOptionsWithoutMutatingCallerAndNewClientCancel(t *testing.T) {
+	shared := &genai.HTTPRetryOptions{
+		Attempts:     int32Ptr(99),
+		InitialDelay: float64Ptr(999.0),
+		MaxDelay:     float64Ptr(-5.0),
+	}
+	target := ForAPIKey(fakeAPIKey("ClampRetryTestKey12345678901234"))
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cfg, err := target.ClientConfig(genai.HTTPOptions{RetryOptions: shared})
+			if err != nil {
+				t.Errorf("ClientConfig failed: %v", err)
+				return
+			}
+			ro := cfg.HTTPOptions.RetryOptions
+			if ro == shared {
+				t.Errorf("expected defensive copy of RetryOptions")
+				return
+			}
+			if *ro.Attempts != maxClientRetryAttempts {
+				t.Errorf("Attempts = %d, want %d", *ro.Attempts, maxClientRetryAttempts)
+			}
+			if *ro.InitialDelay != maxClientRetryDelaySec || *ro.MaxDelay != maxClientRetryDelaySec {
+				t.Errorf("delays = (%v, %v), want (%v, %v)", *ro.InitialDelay, *ro.MaxDelay, maxClientRetryDelaySec, maxClientRetryDelaySec)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Caller's shared RetryOptions must remain untouched.
+	if *shared.Attempts != 99 || *shared.InitialDelay != 999.0 || *shared.MaxDelay != -5.0 {
+		t.Fatalf("shared RetryOptions mutated: attempts=%d init=%v max=%v", *shared.Attempts, *shared.InitialDelay, *shared.MaxDelay)
+	}
+
+	// Zero attempts clamped to 1.
+	cfgLow, err := target.ClientConfig(genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: int32Ptr(0)}})
+	if err != nil || *cfgLow.HTTPOptions.RetryOptions.Attempts != 1 {
+		t.Fatalf("expected Attempts clamped to 1, got cfg=%+v err=%v", cfgLow, err)
+	}
+
+	// NewClient fails immediately on canceled context.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := target.NewClient(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from NewClient, got %v", err)
+	}
 }

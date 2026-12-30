@@ -147,12 +147,20 @@ func (c *WikipediaClient) openSearch(ctx context.Context, base, query string) ([
 	if len(raw) < 2 {
 		return nil, nil
 	}
-	var titles []string
-	if err := json.Unmarshal(raw[1], &titles); err != nil {
+	var rawTitles []string
+	if err := json.Unmarshal(raw[1], &rawTitles); err != nil {
 		return nil, err
 	}
-	if len(titles) > 5 {
-		titles = titles[:5]
+	titles := make([]string, 0, min(len(rawTitles), 5))
+	for _, t := range rawTitles {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		titles = append(titles, t)
+		if len(titles) >= 5 {
+			break
+		}
 	}
 	return titles, nil
 }

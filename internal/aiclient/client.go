@@ -15,6 +15,9 @@ const (
 
 	// DefaultVertexLocation is the default GCP region for Vertex AI endpoints when none is specified.
 	DefaultVertexLocation = "us-central1"
+
+	maxClientRetryAttempts = int32(10)
+	maxClientRetryDelaySec = 30.0
 )
 
 var (
@@ -163,13 +166,56 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 		return nil, ErrInvalidBackend
 	}
 	if len(opts) > 0 {
-		cfg.HTTPOptions = opts[0]
+		opt := opts[0]
+		if opt.RetryOptions != nil {
+			// Copy before clamping so callers sharing RetryOptions across goroutines never race.
+			ro := *opt.RetryOptions
+			if ro.Attempts != nil {
+				att := *ro.Attempts
+				if att < 1 {
+					att = 1
+				} else if att > maxClientRetryAttempts {
+					att = maxClientRetryAttempts
+				}
+				ro.Attempts = &att
+			}
+			if ro.InitialDelay != nil {
+				d := *ro.InitialDelay
+				if d < 0 {
+					d = 0
+				} else if d > maxClientRetryDelaySec {
+					d = maxClientRetryDelaySec
+				}
+				ro.InitialDelay = &d
+			}
+			if ro.MaxDelay != nil {
+				d := *ro.MaxDelay
+				if d < 0 {
+					d = 0
+				} else if d > maxClientRetryDelaySec {
+					d = maxClientRetryDelaySec
+				}
+				ro.MaxDelay = &d
+			}
+			if ro.InitialDelay != nil && ro.MaxDelay != nil && *ro.MaxDelay < *ro.InitialDelay {
+				d := *ro.InitialDelay
+				ro.MaxDelay = &d
+			}
+			opt.RetryOptions = &ro
+		}
+		cfg.HTTPOptions = opt
 	}
 	return cfg, nil
 }
 
 // NewClient constructs a *genai.Client pinned to this Target's backend.
 func (t Target) NewClient(ctx context.Context, opts ...genai.HTTPOptions) (*genai.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg, err := t.ClientConfig(opts...)
 	if err != nil {
 		return nil, err
@@ -193,7 +239,7 @@ func (t Target) ModelResource(model string) string {
 		return VertexModelResource(t.Project, t.EffectiveLocation(), model)
 	}
 	m := cleanModelID(model)
-	if m == "" {
+	if m == "" || strings.ContainsAny(m, "/\\?#") {
 		return ""
 	}
 	return "models/" + m
@@ -201,6 +247,7 @@ func (t Target) ModelResource(model string) string {
 
 // VertexLiveEndpoint returns the Vertex AI Gemini Live WebSocket endpoint for location.
 // When location is "global", the global aiplatform host is used; otherwise the regional host is used.
+// Invalid location strings containing host/path injection characters return "".
 func VertexLiveEndpoint(location string) string {
 	loc := strings.TrimSpace(location)
 	if loc == "" {
@@ -209,7 +256,27 @@ func VertexLiveEndpoint(location string) string {
 	if strings.EqualFold(loc, "global") {
 		return "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
 	}
+	loc = strings.ToLower(loc)
+	if !isValidVertexLocation(loc) {
+		return ""
+	}
 	return fmt.Sprintf("wss://%s-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent", loc)
+}
+
+func isValidVertexLocation(loc string) bool {
+	if len(loc) == 0 || len(loc) > 63 {
+		return false
+	}
+	if loc[0] == '-' || loc[len(loc)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(loc); i++ {
+		ch := loc[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // VertexModelResource returns the full Vertex AI publisher model resource name:
@@ -220,16 +287,26 @@ func VertexModelResource(project, location, model string) string {
 	if loc == "" {
 		loc = DefaultVertexLocation
 	}
+	if !isValidVertexLocation(strings.ToLower(loc)) {
+		return ""
+	}
 	raw := strings.TrimSpace(model)
 	if strings.HasPrefix(raw, "projects/") {
 		// Only accept full resource names scoped to the exact target project and publisher path.
 		prefix := fmt.Sprintf("projects/%s/locations/", proj)
-		if !strings.HasPrefix(raw, prefix) || !strings.Contains(raw, "/publishers/google/models/") {
+		if !strings.HasPrefix(raw, prefix) {
 			return ""
 		}
-		if idx := strings.LastIndex(raw, "/publishers/google/models/"); idx >= 0 {
-			raw = raw[idx+len("/publishers/google/models/"):]
+		rest := raw[len(prefix):]
+		pubIdx := strings.Index(rest, "/publishers/google/models/")
+		if pubIdx <= 0 {
+			return ""
 		}
+		rawLoc := rest[:pubIdx]
+		if strings.ContainsAny(rawLoc, "/\\?#") || !isValidVertexLocation(strings.ToLower(rawLoc)) {
+			return ""
+		}
+		raw = rest[pubIdx+len("/publishers/google/models/"):]
 	}
 	m := cleanModelID(raw)
 	if proj == "" || m == "" || strings.ContainsAny(m, "/\\?#") {
