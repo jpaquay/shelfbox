@@ -202,7 +202,7 @@ func TestConfigHardeningBoundsAndInvalidEnvValues(t *testing.T) {
 	clearConfigEnv(t)
 
 	// Invalid PORT falls back to DefaultPort; valid boundary ports accepted.
-	for _, badPort := range []string{"0", "-1", "65536", "not-a-port", "8080\n"} {
+	for _, badPort := range []string{"0", "-1", "+8080", "80_80", "65536", "99999999999999999999", "not-a-port", "8080\n"} {
 		t.Setenv("PORT", badPort)
 		if got := Load().Port; got != DefaultPort {
 			t.Fatalf("expected PORT=%q to fall back to %q, got %q", badPort, DefaultPort, got)
@@ -219,8 +219,22 @@ func TestConfigHardeningBoundsAndInvalidEnvValues(t *testing.T) {
 		}
 	}
 
-	// PUBLIC_BASE_URL rejects non-HTTP(S) schemes and control chars.
-	for _, badURL := range []string{"javascript:alert(1)", "ftp://example.com", "https://example.com\r\n", "example.com"} {
+	// PUBLIC_BASE_URL rejects non-HTTP(S) schemes, missing host, userinfo, query/fragment, spaces, bad port, and control chars.
+	for _, badURL := range []string{
+		"javascript:alert(1)",
+		"ftp://example.com",
+		"https://example.com\r\n",
+		"example.com",
+		"https://",
+		"http://   ",
+		"http://:8080",
+		"https://user:pass@example.com",
+		"https://example.com?foo=bar",
+		"https://example.com#frag",
+		"https://evil example.com",
+		"https://example.com:99999",
+		"https://example.com:0",
+	} {
 		t.Setenv("PUBLIC_BASE_URL", badURL)
 		if got := Load().PublicBaseURL; got != "" {
 			t.Fatalf("expected PUBLIC_BASE_URL=%q to be cleared, got %q", badURL, got)
@@ -230,18 +244,37 @@ func TestConfigHardeningBoundsAndInvalidEnvValues(t *testing.T) {
 	if got := Load().PublicBaseURL; got != "http://localhost:8080" {
 		t.Fatalf("expected trimmed http URL, got %q", got)
 	}
+	t.Setenv("PUBLIC_BASE_URL", "https://example.com/shelfbox/")
+	if got := Load().PublicBaseURL; got != "https://example.com/shelfbox" {
+		t.Fatalf("expected trimmed https subpath URL, got %q", got)
+	}
 
-	// Control characters rejected in HOST, GEMINI_LIVE_VOICE, ALLOWED_ORIGINS, UNLIMITED_EMAILS.
+	// Control characters rejected in HOST, DATA_DIR, GCS_BUCKET, FIRESTORE_DATABASE_ID, GEMINI_LIVE_VOICE, ALLOWED_ORIGINS, UNLIMITED_EMAILS.
 	if !hasControlChar("Puck\x00") {
 		t.Fatal("expected hasControlChar to detect NUL byte")
 	}
+	if isValidEmailAddr("") || isValidEmailAddr("bad@example.com\n") {
+		t.Fatal("expected isValidEmailAddr to reject empty and control-char emails")
+	}
 	t.Setenv("HOST", "0.0.0.0\r\n")
+	t.Setenv("DATA_DIR", "/tmp/bad\r\ndir")
+	t.Setenv("GCS_BUCKET", "bad\nbucket")
+	t.Setenv("FIRESTORE_DATABASE_ID", "bad\tdb")
 	t.Setenv("GEMINI_LIVE_VOICE", "Puck\x7f")
 	t.Setenv("ALLOWED_ORIGINS", "https://ok.example.com, https://bad.example.com\n, https://good2.example.com")
 	t.Setenv("UNLIMITED_EMAILS", "ok@example.com, @bad, bad@, a@b@c, ctrl@example.com\x7f, good2@example.com")
 	cfg := Load()
 	if cfg.Host != DefaultHost {
 		t.Fatalf("expected HOST fallback %q, got %q", DefaultHost, cfg.Host)
+	}
+	if cfg.DataDir != DefaultDataDir {
+		t.Fatalf("expected DATA_DIR fallback %q, got %q", DefaultDataDir, cfg.DataDir)
+	}
+	if cfg.GCSBucket != "" {
+		t.Fatalf("expected GCS_BUCKET with control char cleared, got %q", cfg.GCSBucket)
+	}
+	if cfg.FirestoreDatabaseID != "(default)" {
+		t.Fatalf("expected FIRESTORE_DATABASE_ID fallback (default), got %q", cfg.FirestoreDatabaseID)
 	}
 	if cfg.LiveVoice != DefaultLiveVoice {
 		t.Fatalf("expected LiveVoice fallback %q, got %q", DefaultLiveVoice, cfg.LiveVoice)

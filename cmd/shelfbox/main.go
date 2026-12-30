@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,50 +27,204 @@ import (
 	"github.com/jpaquay/shelfbox/web"
 )
 
+const (
+	startupResumeEnrichLimit = 2000
+	defaultShutdownTimeout   = 10 * time.Second
+)
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidPort(port string) bool {
+	if port == "" || hasControlChar(port) {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(port)
+	return err == nil && p >= 1 && p <= 65535
+}
+
 func validateStartupConfig(cfg config.Config) error {
-	if cfg.AuthMode == "firebase" && cfg.StorageBackend != "firestore" {
+	authMode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+	if authMode == "" {
+		authMode = "none"
+	}
+	if authMode != "none" && authMode != "firebase" {
+		return fmt.Errorf("invalid AUTH_MODE %q (expected none or firebase)", cfg.AuthMode)
+	}
+
+	storageBackend := strings.ToLower(strings.TrimSpace(cfg.StorageBackend))
+	if storageBackend == "" {
+		storageBackend = "sqlite"
+	}
+	if storageBackend != "sqlite" && storageBackend != "firestore" {
+		return fmt.Errorf("invalid STORAGE_BACKEND %q (expected sqlite or firestore)", cfg.StorageBackend)
+	}
+
+	if hasControlChar(cfg.Host) {
+		return errors.New("HOST contains invalid control characters")
+	}
+	if hasControlChar(cfg.Port) {
+		return fmt.Errorf("invalid PORT %q (contains control characters)", cfg.Port)
+	}
+	if cfg.Port != "" && !isValidPort(strings.TrimSpace(cfg.Port)) {
+		return fmt.Errorf("invalid PORT %q (expected 1-65535)", cfg.Port)
+	}
+
+	if authMode == "firebase" && storageBackend != "firestore" {
 		return errors.New("AUTH_MODE=firebase requires STORAGE_BACKEND=firestore (SQLite is single-tenant)")
 	}
-	if err := auth.ValidateSessionSecret(cfg.AuthMode, cfg.SessionSecret); err != nil {
+	if err := auth.ValidateSessionSecret(authMode, cfg.SessionSecret); err != nil {
 		return err
 	}
-	vaultRequired := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
+	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
 		return vErr
 	}
 	return nil
 }
 
-func main() {
-	cfg := config.Load()
+func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler) *http.Server {
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" || hasControlChar(host) {
+		host = config.DefaultHost
+	}
+	port := strings.TrimSpace(cfg.Port)
+	if !isValidPort(port) {
+		port = config.DefaultPort
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &http.Server{
+		Addr:              net.JoinHostPort(host, port),
+		Handler:           handler,
+		BaseContext:       func(_ net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      time.Duration(cfg.EffectiveHTTPWriteTimeoutSec()) * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+}
 
-	if err := validateStartupConfig(cfg); err != nil {
-		log.Fatalf("startup config error: %v", err)
+func serveWithShutdown(ctx context.Context, srv *http.Server, ln net.Listener, shutdownTimeout time.Duration) error {
+	if srv == nil || ln == nil {
+		return errors.New("http server and listener are required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownTimeout
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("http server failed: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		log.Println("Shutting down ShelfBox...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		if shutdownErr != nil {
+			_ = srv.Close()
+		}
+		serveErr := <-errCh
+		if shutdownErr != nil {
+			return fmt.Errorf("http server shutdown error: %w", shutdownErr)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return fmt.Errorf("http server failed during shutdown: %w", serveErr)
+		}
+		return nil
+	}
+}
+
+func resumePendingEnrichment(ctx context.Context, wg *sync.WaitGroup, store db.Store, enricher *enrich.Service, limit int) {
+	if store == nil || enricher == nil || limit <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if wg != nil {
+		wg.Add(1)
+	}
+	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		defCtx := db.WithUserID(ctx, db.DefaultUserID)
+		ids, qErr := store.ListItemsNeedingEnrichment(defCtx, limit)
+		if qErr != nil || len(ids) == 0 || ctx.Err() != nil {
+			return
+		}
+		log.Printf("Resuming background enrichment for %d items", len(ids))
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return
+			}
+			enricher.Enqueue(defCtx, id)
+		}
+	}()
+}
+
+func run(ctx context.Context, cfg config.Config) error {
+	if err := validateStartupConfig(cfg); err != nil {
+		return fmt.Errorf("startup config error: %w", err)
+	}
+
+	storageBackend := strings.ToLower(strings.TrimSpace(cfg.StorageBackend))
+	if storageBackend == "" {
+		storageBackend = "sqlite"
+	}
+	authMode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+	if authMode == "" {
+		authMode = "none"
+	}
 
 	var (
 		store db.Store
 		err   error
 	)
-	if cfg.StorageBackend == "firestore" {
+	if storageBackend == "firestore" {
 		store, err = db.OpenFirestore(ctx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
 		if err != nil {
-			log.Fatalf("open firestore: %v", err)
+			return fmt.Errorf("open firestore: %w", err)
 		}
 		log.Printf("Using Firestore backend (project=%s database=%s)", cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
 	} else {
 		if err := os.MkdirAll(cfg.CoversDir, 0o750); err != nil {
-			log.Fatalf("create covers dir: %v", err)
+			return fmt.Errorf("create covers dir: %w", err)
 		}
 		if err := os.MkdirAll(cfg.ScansDir, 0o750); err != nil {
-			log.Fatalf("create scans dir: %v", err)
+			return fmt.Errorf("create scans dir: %w", err)
 		}
 		store, err = db.Open(ctx, cfg.DBPath)
 		if err != nil {
-			log.Fatalf("open sqlite db: %v", err)
+			return fmt.Errorf("open sqlite db: %w", err)
 		}
 		log.Printf("Using SQLite backend (db=%s)", cfg.DBPath)
 	}
@@ -76,7 +234,7 @@ func main() {
 	if cfg.GCSBucket != "" {
 		gcsBlobs, gErr := blob.NewGCSStore(ctx, cfg.GCSBucket)
 		if gErr != nil {
-			log.Fatalf("open gcs blob store: %v", gErr)
+			return fmt.Errorf("open gcs blob store: %w", gErr)
 		}
 		blobs = gcsBlobs
 		log.Printf("Using GCS media bucket (gs://%s)", cfg.GCSBucket)
@@ -88,7 +246,7 @@ func main() {
 	serverTarget, tErr := aiclient.ResolveServer(cfg.AIBackend, cfg.GeminiAPIKey, cfg.VertexProjectID, cfg.VertexLocation)
 	if tErr != nil {
 		if !errors.Is(tErr, aiclient.ErrNoBackendConfigured) {
-			log.Fatalf("AI backend config error: %v", tErr)
+			return fmt.Errorf("AI backend config error: %w", tErr)
 		}
 		log.Printf("No server AI backend configured (users must connect their own Gemini API key in Settings)")
 	} else {
@@ -114,47 +272,33 @@ func main() {
 	defer enricher.Stop()
 
 	// Resume any incomplete/pending enrichment items after pod restarts on single-tenant SQLite.
-	if cfg.StorageBackend == "sqlite" {
-		go func() {
-			defCtx := db.WithUserID(ctx, db.DefaultUserID)
-			if ids, qErr := store.ListItemsNeedingEnrichment(defCtx, 2000); qErr == nil && len(ids) > 0 {
-				log.Printf("Resuming background enrichment for %d items", len(ids))
-				for _, id := range ids {
-					enricher.Enqueue(defCtx, id)
-				}
-			}
-		}()
+	var resumeWG sync.WaitGroup
+	defer resumeWG.Wait()
+	if storageBackend == "sqlite" {
+		resumePendingEnrichment(ctx, &resumeWG, store, enricher, startupResumeEnrichLimit)
 	}
 
 	srv, sErr := api.NewServerWithError(cfg, store, analyzer, enricher, web.Assets, blobs)
 	if sErr != nil {
-		log.Fatalf("server init error: %v", sErr)
+		return fmt.Errorf("server init error: %w", sErr)
 	}
 
-	addr := cfg.Host + ":" + cfg.Port
-	httpServer := &http.Server{
-		Addr:              addr,
-		Handler:           srv.Handler(),
-		BaseContext:       func(_ net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      time.Duration(cfg.EffectiveHTTPWriteTimeoutSec()) * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+	httpServer := newHTTPServer(ctx, cfg, srv.Handler())
+	ln, err := net.Listen("tcp", httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", httpServer.Addr, err)
 	}
 
-	go func() {
-		log.Printf("ShelfBox listening on http://%s (backend=%s auth=%s)", addr, cfg.StorageBackend, cfg.AuthMode)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("http server failed: %v", err)
-		}
-	}()
+	log.Printf("ShelfBox listening on http://%s (backend=%s auth=%s)", httpServer.Addr, storageBackend, authMode)
+	return serveWithShutdown(ctx, httpServer, ln, defaultShutdownTimeout)
+}
 
-	<-ctx.Done()
-	log.Println("Shutting down ShelfBox...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		log.Printf("http server shutdown error: %v", err)
+func main() {
+	cfg := config.Load()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, cfg)
+	stop()
+	if err != nil {
+		log.Fatal(err)
 	}
 }
