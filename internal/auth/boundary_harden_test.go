@@ -2,7 +2,14 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -219,4 +226,158 @@ func TestAuthorizationHeaderBoundaries(t *testing.T) {
 			t.Fatalf("expected 0 unexpected statuses in concurrent auth test, got %d", got)
 		}
 	})
+}
+
+type failingAuthRandReader struct{}
+
+func (failingAuthRandReader) Read([]byte) (int, error) {
+	return 0, errors.New("entropy error")
+}
+
+func TestAuthHardeningBoundsAndNilGuards(t *testing.T) {
+	// Nil request safety
+	if IsRequestHTTPS(nil) {
+		t.Fatal("expected IsRequestHTTPS(nil) == false")
+	}
+	mgr := NewSessionManager("firebase", strings.Repeat("a", MinSessionSecretBytes), nil)
+	if u, fb, ok := mgr.UserFromRequestWithSource(nil); ok || fb || u != nil {
+		t.Fatalf("expected nil request rejected, got u=%+v fb=%v ok=%v", u, fb, ok)
+	}
+
+	// Whitespace-only ProjectID rejected
+	wsVerifier := &FirebaseVerifier{ProjectID: "   \t  "}
+	if _, err := wsVerifier.Verify(context.Background(), "a.b.c"); err == nil {
+		t.Fatal("expected whitespace-only ProjectID to be rejected")
+	}
+
+	// Case-insensitive / whitespace-padded AuthMode enforced consistently
+	if err := ValidateSessionSecret("  FIREBASE ", "short"); !errors.Is(err, ErrInvalidSessionSecret) {
+		t.Fatalf("expected ValidateSessionSecret to reject padded FIREBASE mode, got %v", err)
+	}
+	upperMgr := &SessionManager{AuthMode: "  FIREBASE ", secret: []byte("short")}
+	if _, err := upperMgr.SignToken(User{UID: "u1"}); !errors.Is(err, ErrInvalidSessionSecret) {
+		t.Fatalf("expected SignToken to reject short secret, got %v", err)
+	}
+	rec := httptest.NewRecorder()
+	upperMgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for misconfigured FIREBASE middleware, got %d", rec.Code)
+	}
+
+	// Short secret rejected in SignToken even in none mode when struct constructed directly
+	shortNone := &SessionManager{AuthMode: "none", secret: []byte("short")}
+	if _, err := shortNone.SignToken(User{UID: "u1"}); !errors.Is(err, ErrInvalidSessionSecret) {
+		t.Fatalf("expected SignToken to reject short secret in none mode, got %v", err)
+	}
+
+	// Ephemeral secret generation failure fails closed
+	origReader := rand.Reader
+	rand.Reader = failingAuthRandReader{}
+	failMgr := NewSessionManager("none", "", nil)
+	rand.Reader = origReader
+	if failMgr.Err() == nil {
+		t.Fatal("expected NewSessionManager to fail closed when rand.Read fails")
+	}
+	if _, err := failMgr.SignToken(User{UID: "u1"}); err == nil {
+		t.Fatal("expected SignToken to fail when rand.Read failed")
+	}
+
+	// Negative iat claim rejected and refreshKeys skips bad kids, inverted validity, and weak RSA (<2048) keys
+	now := time.Now()
+	validPriv, validPEM := makeTestRSACert(t, now)
+	weakPriv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey(1024): %v", err)
+	}
+	weakTmpl := x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "weak"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}
+	weakDER, err := x509.CreateCertificate(rand.Reader, &weakTmpl, &weakTmpl, &weakPriv.PublicKey, weakPriv)
+	if err != nil {
+		t.Fatalf("CreateCertificate(weak): %v", err)
+	}
+	weakPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: weakDER}))
+
+	invTmpl := x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "inverted"},
+		NotBefore:    now.Add(time.Hour),
+		NotAfter:     now.Add(-time.Hour),
+	}
+	invDER, err := x509.CreateCertificate(rand.Reader, &invTmpl, &invTmpl, &validPriv.PublicKey, validPriv)
+	if err != nil {
+		t.Fatalf("CreateCertificate(inv): %v", err)
+	}
+	invPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: invDER}))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"   ":                    validPEM,
+			"bad\nkid":               validPEM,
+			strings.Repeat("k", 300): validPEM,
+			"weak-kid":               weakPEM,
+			"inv-kid":                invPEM,
+			"good-kid":               validPEM,
+		})
+	}))
+	defer srv.Close()
+
+	const proj = "proj-bounds-hard"
+	v := NewFirebaseVerifier("  " + proj + "  ")
+	v.CertsURL = srv.URL
+	v.HTTPClient = srv.Client()
+
+	if err := v.refreshKeys(context.Background()); err != nil {
+		t.Fatalf("refreshKeys: %v", err)
+	}
+	v.mu.RLock()
+	keyCount := len(v.keys)
+	_, hasGood := v.keys["good-kid"]
+	v.mu.RUnlock()
+	if keyCount != 1 || !hasGood {
+		t.Fatalf("expected only good-kid cached, got count=%d hasGood=%v", keyCount, hasGood)
+	}
+
+	negIatJWT := signCustomJWT(t, validPriv, map[string]any{"alg": "RS256", "kid": "good-kid"}, map[string]any{
+		"iss": "https://securetoken.google.com/" + proj,
+		"aud": proj,
+		"sub": "uid-neg-iat",
+		"iat": -10,
+		"exp": now.Unix() + 3600,
+	})
+	if _, err := v.Verify(context.Background(), negIatJWT); err == nil {
+		t.Fatal("expected negative iat JWT to be rejected")
+	}
+
+	// Concurrent Verify against cached valid key succeeds cleanly under -race
+	goodJWT := signCustomJWT(t, validPriv, map[string]any{"alg": "RS256", "kid": "good-kid"}, map[string]any{
+		"iss": "https://securetoken.google.com/" + proj,
+		"aud": proj,
+		"sub": "uid-race-good",
+		"iat": now.Unix() - 5,
+		"exp": now.Unix() + 3600,
+	})
+	var wg sync.WaitGroup
+	var verifyErrs atomic.Int32
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if u, err := v.Verify(context.Background(), goodJWT); err != nil || u == nil || u.UID != "uid-race-good" {
+					verifyErrs.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if got := verifyErrs.Load(); got != 0 {
+		t.Fatalf("expected 0 concurrent verify errors, got %d", got)
+	}
 }

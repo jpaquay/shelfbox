@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 func TestConfigEffectiveFallbacksAndHelpers(t *testing.T) {
 	// IsValidScanMode
@@ -193,4 +196,125 @@ func TestConfigEnvHelpersAndPrecedenceEdgeCases(t *testing.T) {
 	if len(cfg.AllowedOrigins) != 0 || len(cfg.UnlimitedEmails) != 0 {
 		t.Fatalf("expected empty lists for delimiter-only env vars, got origins=%#v emails=%#v", cfg.AllowedOrigins, cfg.UnlimitedEmails)
 	}
+}
+
+func TestConfigHardeningBoundsAndInvalidEnvValues(t *testing.T) {
+	clearConfigEnv(t)
+
+	// Invalid PORT falls back to DefaultPort; valid boundary ports accepted.
+	for _, badPort := range []string{"0", "-1", "65536", "not-a-port", "8080\n"} {
+		t.Setenv("PORT", badPort)
+		if got := Load().Port; got != DefaultPort {
+			t.Fatalf("expected PORT=%q to fall back to %q, got %q", badPort, DefaultPort, got)
+		}
+	}
+	for _, okPort := range []string{"1", "65535", " 8443 "} {
+		t.Setenv("PORT", okPort)
+		want := okPort
+		if okPort == " 8443 " {
+			want = "8443"
+		}
+		if got := Load().Port; got != want {
+			t.Fatalf("expected PORT=%q -> %q, got %q", okPort, want, got)
+		}
+	}
+
+	// PUBLIC_BASE_URL rejects non-HTTP(S) schemes and control chars.
+	for _, badURL := range []string{"javascript:alert(1)", "ftp://example.com", "https://example.com\r\n", "example.com"} {
+		t.Setenv("PUBLIC_BASE_URL", badURL)
+		if got := Load().PublicBaseURL; got != "" {
+			t.Fatalf("expected PUBLIC_BASE_URL=%q to be cleared, got %q", badURL, got)
+		}
+	}
+	t.Setenv("PUBLIC_BASE_URL", "http://localhost:8080/")
+	if got := Load().PublicBaseURL; got != "http://localhost:8080" {
+		t.Fatalf("expected trimmed http URL, got %q", got)
+	}
+
+	// Control characters rejected in HOST, GEMINI_LIVE_VOICE, ALLOWED_ORIGINS, UNLIMITED_EMAILS.
+	if !hasControlChar("Puck\x00") {
+		t.Fatal("expected hasControlChar to detect NUL byte")
+	}
+	t.Setenv("HOST", "0.0.0.0\r\n")
+	t.Setenv("GEMINI_LIVE_VOICE", "Puck\x7f")
+	t.Setenv("ALLOWED_ORIGINS", "https://ok.example.com, https://bad.example.com\n, https://good2.example.com")
+	t.Setenv("UNLIMITED_EMAILS", "ok@example.com, @bad, bad@, a@b@c, ctrl@example.com\x7f, good2@example.com")
+	cfg := Load()
+	if cfg.Host != DefaultHost {
+		t.Fatalf("expected HOST fallback %q, got %q", DefaultHost, cfg.Host)
+	}
+	if cfg.LiveVoice != DefaultLiveVoice {
+		t.Fatalf("expected LiveVoice fallback %q, got %q", DefaultLiveVoice, cfg.LiveVoice)
+	}
+	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "https://ok.example.com" || cfg.AllowedOrigins[1] != "https://good2.example.com" {
+		t.Fatalf("unexpected filtered AllowedOrigins: %#v", cfg.AllowedOrigins)
+	}
+	if len(cfg.UnlimitedEmails) != 2 || cfg.UnlimitedEmails[0] != "ok@example.com" || cfg.UnlimitedEmails[1] != "good2@example.com" {
+		t.Fatalf("unexpected filtered UnlimitedEmails: %#v", cfg.UnlimitedEmails)
+	}
+
+	// parseUserQuotaOverrides rejects malformed emails and clamps derived quick scans to 5000.
+	ov := parseUserQuotaOverrides("@bad:1:2, bad@:1:2, a@b@c:1:2, high@example.com:5000:10, zero@example.com:0:0", -50)
+	if len(ov) != 2 {
+		t.Fatalf("expected 2 valid overrides, got %d (%#v)", len(ov), ov)
+	}
+	if high := ov["high@example.com"]; high.Scans != 5000 || high.QuickScans != 5000 {
+		t.Fatalf("expected high override quick scans clamped to 5000, got %+v", high)
+	}
+	if zero := ov["zero@example.com"]; zero.QuickScans != 0 {
+		t.Fatalf("expected negative defaultQuickScans clamped to 0, got %+v", zero)
+	}
+
+	// Direct Config structs with out-of-range fields fall back safely in MaxUploadBytes and Effective*.
+	oob := Config{
+		MaxUploadMB:                  9999,
+		ScanMaxDimSingleShelf:        100,
+		ScanMaxDimFullShelf:          99999,
+		ScanMaxDimQuickIdentify:      -5,
+		ScanMaxDimCover:              50000,
+		ScanPollIntervalMs:           10,
+		ScanStreamKeepaliveSec:       999,
+		VisionTileTimeoutSec:         1,
+		VisionTileRetryBaseMs:        999999,
+		VisionTileWorkers:            99,
+		VisionBooksPerTile:           2,
+		VisionMaxTiles:               100,
+		VisionTriageTimeoutSec:       0,
+		VisionSingleTriageTimeoutSec: 999,
+		HTTPWriteTimeoutSec:          5,
+	}
+	if oob.MaxUploadBytes() != int64(DefaultMaxUploadMB)*1024*1024 ||
+		oob.EffectiveScanMaxDim(ScanModeSingleShelf) != DefaultScanMaxDimSingleShelf ||
+		oob.EffectiveScanMaxDim(ScanModeFullShelf) != DefaultScanMaxDimFullShelf ||
+		oob.EffectiveScanMaxDimQuickIdentify() != DefaultScanMaxDimQuickIdentify ||
+		oob.EffectiveScanMaxDimCover() != DefaultScanMaxDimCover ||
+		oob.EffectiveScanPollIntervalMs() != DefaultScanPollIntervalMs ||
+		oob.EffectiveScanStreamKeepaliveSec() != DefaultScanStreamKeepaliveSec ||
+		oob.EffectiveVisionTileTimeoutSec() != DefaultVisionTileTimeoutSec ||
+		oob.EffectiveVisionTileRetryBaseMs() != DefaultVisionTileRetryBaseMs ||
+		oob.EffectiveVisionTileWorkers() != DefaultVisionTileWorkers ||
+		oob.EffectiveVisionBooksPerTile() != DefaultVisionBooksPerTile ||
+		oob.EffectiveVisionMaxTiles() != DefaultVisionMaxTiles ||
+		oob.EffectiveVisionTriageTimeoutSec() != DefaultVisionTriageTimeoutSec ||
+		oob.EffectiveVisionSingleTriageTimeoutSec() != DefaultVisionSingleTriageTimeoutSec ||
+		oob.EffectiveHTTPWriteTimeoutSec() != DefaultHTTPWriteTimeoutSec {
+		t.Fatalf("expected all out-of-range Config fields to fall back to defaults: %+v", oob)
+	}
+
+	// Concurrent reads of Config Load() and Effective* helpers are race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				c := Load()
+				_ = c.MaxUploadBytes()
+				_ = c.EffectiveScanMaxDim(ScanModeFullShelf)
+				_ = c.EffectiveVisionResolution(ScanModeSingleShelf)
+				_ = c.EffectiveHTTPWriteTimeoutSec()
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -74,6 +74,9 @@ func NewKeyVault(secret string, required bool) (*KeyVault, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive vault key: %w", err)
 	}
+	if len(derived) != 32 {
+		return nil, errors.New("derive vault key: unexpected key length")
+	}
 
 	v := &KeyVault{
 		keyV1:    sha256.Sum256([]byte(secret)),
@@ -103,6 +106,10 @@ func (v *KeyVault) Encrypt(uid, purpose, plaintext string) (string, error) {
 			return "", errors.New("encryption vault not configured")
 		}
 		return plaintext, nil
+	}
+	var zeroKey [32]byte
+	if v.keyV2 == zeroKey {
+		return "", errors.New("encryption vault key not initialized")
 	}
 
 	block, err := aes.NewCipher(v.keyV2[:])
@@ -177,6 +184,13 @@ func (v *KeyVault) Decrypt(uid, purpose, stored string) (string, error) {
 		return stored, nil
 	}
 
+	if len(key) != 32 {
+		return "", errors.New("invalid vault key length")
+	}
+	var zeroKey [32]byte
+	if [32]byte(key) == zeroKey {
+		return "", errors.New("encryption vault key not initialized")
+	}
 	raw, err := base64.RawStdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", errors.New("corrupt encrypted secret")
@@ -190,7 +204,7 @@ func (v *KeyVault) Decrypt(uid, purpose, stored string) (string, error) {
 		return "", err
 	}
 	ns := gcm.NonceSize()
-	if len(raw) <= ns {
+	if len(raw) <= ns+gcm.Overhead() {
 		return "", errors.New("corrupt encrypted secret length")
 	}
 	plain, err := gcm.Open(nil, raw[:ns], raw[ns:], aad)
@@ -212,10 +226,11 @@ func ValidateGeminiKeyFormat(apiKey string) error {
 // Fingerprint returns a masked non-secret identifier such as "AIza…9xQ2".
 func Fingerprint(apiKey string) string {
 	apiKey = strings.TrimSpace(apiKey)
-	if len(apiKey) < 8 {
+	runes := []rune(apiKey)
+	if len(runes) < 8 {
 		return ""
 	}
-	return apiKey[:4] + "…" + apiKey[len(apiKey)-4:]
+	return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
 }
 
 // RedactSecrets strips Google API keys, OAuth/JWT tokens, session cookies, and PEM private keys from error messages and logs.

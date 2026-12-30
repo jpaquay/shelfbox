@@ -305,8 +305,11 @@ func Load() Config {
 	allowServerKey := getEnvBool("ALLOW_SERVER_GEMINI_KEY", true)
 
 	var allowedOrigins []string
-	if raw := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS")); raw != "" {
+	if raw := strings.Trim(os.Getenv("ALLOWED_ORIGINS"), " \t"); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
+			if hasControlChar(part) {
+				continue
+			}
 			if p := strings.TrimSpace(part); p != "" {
 				allowedOrigins = append(allowedOrigins, p)
 			}
@@ -314,12 +317,15 @@ func Load() Config {
 	}
 
 	var unlimitedEmails []string
-	if raw := strings.TrimSpace(os.Getenv("UNLIMITED_EMAILS")); raw != "" {
+	if raw := strings.Trim(os.Getenv("UNLIMITED_EMAILS"), " \t"); raw != "" {
 		parts := strings.FieldsFunc(raw, func(r rune) bool {
 			return r == ',' || r == ';' || r == ' ' || r == '\t'
 		})
 		for _, part := range parts {
-			if e := strings.ToLower(strings.TrimSpace(part)); e != "" {
+			if hasControlChar(part) {
+				continue
+			}
+			if e := strings.ToLower(strings.TrimSpace(part)); isValidEmailAddr(e) {
 				unlimitedEmails = append(unlimitedEmails, e)
 			}
 		}
@@ -329,8 +335,8 @@ func Load() Config {
 	userQuotaOverrides := parseUserQuotaOverrides(os.Getenv("USER_QUOTA_OVERRIDES"), starterQuickScanLimit)
 
 	return Config{
-		Port:                         getEnv("PORT", DefaultPort),
-		Host:                         getEnv("HOST", DefaultHost),
+		Port:                         normalizePort(os.Getenv("PORT")),
+		Host:                         getEnvNoControl("HOST", DefaultHost),
 		DataDir:                      dataDir,
 		CoversDir:                    filepath.Join(dataDir, "covers"),
 		ScansDir:                     filepath.Join(dataDir, "scans"),
@@ -346,7 +352,7 @@ func Load() Config {
 		FirebaseAppID:                strings.TrimSpace(os.Getenv("FIREBASE_APP_ID")),
 		SessionSecret:                strings.TrimSpace(os.Getenv("SESSION_SECRET")),
 		KeyEncryptionSecret:          strings.TrimSpace(os.Getenv("KEY_ENCRYPTION_SECRET")),
-		PublicBaseURL:                strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
+		PublicBaseURL:                normalizePublicBaseURL(os.Getenv("PUBLIC_BASE_URL")),
 		AllowedOrigins:               allowedOrigins,
 		AIBackend:                    aiBackend,
 		VertexProjectID:              vertexProj,
@@ -370,7 +376,7 @@ func Load() Config {
 		VisionModel:                  NormalizeVisionModel(os.Getenv("GEMINI_VISION_MODEL")),
 		SummaryModel:                 NormalizeSummaryModel(os.Getenv("GEMINI_SUMMARY_MODEL")),
 		LiveModel:                    NormalizeLiveModel(os.Getenv("GEMINI_LIVE_MODEL")),
-		LiveVoice:                    getEnv("GEMINI_LIVE_VOICE", DefaultLiveVoice),
+		LiveVoice:                    getEnvNoControl("GEMINI_LIVE_VOICE", DefaultLiveVoice),
 		MaxUploadMB:                  maxUpload,
 		DefaultScanMode:              NormalizeScanMode(os.Getenv("SCAN_DEFAULT_MODE")),
 		ScanMaxDimSingleShelf:        getEnvInt("SCAN_MAX_DIM_SINGLE_SHELF", DefaultScanMaxDimSingleShelf, 512, 10000),
@@ -430,10 +436,7 @@ func getEnvInt(key string, fallback, minVal, maxVal int) int {
 
 // MaxUploadBytes returns the maximum allowed upload size in bytes.
 func (c Config) MaxUploadBytes() int64 {
-	if c.MaxUploadMB <= 0 {
-		return int64(DefaultMaxUploadMB) * 1024 * 1024
-	}
-	return int64(c.MaxUploadMB) * 1024 * 1024
+	return int64(boundedOrDefault(c.MaxUploadMB, 1, 100, DefaultMaxUploadMB)) * 1024 * 1024
 }
 
 // EffectiveDefaultScanMode returns the configured default scan mode or DefaultScanMode.
@@ -444,47 +447,29 @@ func (c Config) EffectiveDefaultScanMode() string {
 // EffectiveScanMaxDim returns the max client resize dimension for the given scan mode.
 func (c Config) EffectiveScanMaxDim(mode string) int {
 	if NormalizeScanMode(mode) == ScanModeFullShelf {
-		if c.ScanMaxDimFullShelf > 0 {
-			return c.ScanMaxDimFullShelf
-		}
-		return DefaultScanMaxDimFullShelf
+		return boundedOrDefault(c.ScanMaxDimFullShelf, 512, 10000, DefaultScanMaxDimFullShelf)
 	}
-	if c.ScanMaxDimSingleShelf > 0 {
-		return c.ScanMaxDimSingleShelf
-	}
-	return DefaultScanMaxDimSingleShelf
+	return boundedOrDefault(c.ScanMaxDimSingleShelf, 512, 10000, DefaultScanMaxDimSingleShelf)
 }
 
 // EffectiveScanMaxDimQuickIdentify returns the max upload dimension for single-cover quick identify.
 func (c Config) EffectiveScanMaxDimQuickIdentify() int {
-	if c.ScanMaxDimQuickIdentify > 0 {
-		return c.ScanMaxDimQuickIdentify
-	}
-	return DefaultScanMaxDimQuickIdentify
+	return boundedOrDefault(c.ScanMaxDimQuickIdentify, 512, 10000, DefaultScanMaxDimQuickIdentify)
 }
 
 // EffectiveScanMaxDimCover returns the max upload dimension for custom cover photos.
 func (c Config) EffectiveScanMaxDimCover() int {
-	if c.ScanMaxDimCover > 0 {
-		return c.ScanMaxDimCover
-	}
-	return DefaultScanMaxDimCover
+	return boundedOrDefault(c.ScanMaxDimCover, 512, 10000, DefaultScanMaxDimCover)
 }
 
 // EffectiveScanPollIntervalMs returns the UI polling interval in milliseconds for active scans.
 func (c Config) EffectiveScanPollIntervalMs() int {
-	if c.ScanPollIntervalMs > 0 {
-		return c.ScanPollIntervalMs
-	}
-	return DefaultScanPollIntervalMs
+	return boundedOrDefault(c.ScanPollIntervalMs, 500, 30000, DefaultScanPollIntervalMs)
 }
 
 // EffectiveScanStreamKeepaliveSec returns the SSE heartbeat interval in seconds.
 func (c Config) EffectiveScanStreamKeepaliveSec() int {
-	if c.ScanStreamKeepaliveSec > 0 {
-		return c.ScanStreamKeepaliveSec
-	}
-	return DefaultScanStreamKeepaliveSec
+	return boundedOrDefault(c.ScanStreamKeepaliveSec, 2, 60, DefaultScanStreamKeepaliveSec)
 }
 
 // EffectiveVisionResolution returns the configured media resolution for the given scan mode.
@@ -497,72 +482,53 @@ func (c Config) EffectiveVisionResolution(mode string) string {
 
 // EffectiveVisionTileTimeoutSec returns the per-tile timeout in seconds.
 func (c Config) EffectiveVisionTileTimeoutSec() int {
-	if c.VisionTileTimeoutSec > 0 {
-		return c.VisionTileTimeoutSec
-	}
-	return DefaultVisionTileTimeoutSec
+	return boundedOrDefault(c.VisionTileTimeoutSec, 10, 300, DefaultVisionTileTimeoutSec)
 }
 
 // EffectiveVisionTileRetryBaseMs returns the base retry delay in milliseconds.
 func (c Config) EffectiveVisionTileRetryBaseMs() int {
-	if c.VisionTileRetryBaseMs > 0 {
-		return c.VisionTileRetryBaseMs
-	}
-	return DefaultVisionTileRetryBaseMs
+	return boundedOrDefault(c.VisionTileRetryBaseMs, 100, 10000, DefaultVisionTileRetryBaseMs)
 }
 
 // EffectiveVisionTileWorkers returns the concurrent tile worker cap.
 func (c Config) EffectiveVisionTileWorkers() int {
-	if c.VisionTileWorkers > 0 {
-		return c.VisionTileWorkers
-	}
-	return DefaultVisionTileWorkers
+	return boundedOrDefault(c.VisionTileWorkers, 1, 12, DefaultVisionTileWorkers)
 }
 
 // EffectiveVisionBooksPerTile returns the target books per tile for tile planning.
 func (c Config) EffectiveVisionBooksPerTile() int {
-	if c.VisionBooksPerTile > 0 {
-		return c.VisionBooksPerTile
-	}
-	return DefaultVisionBooksPerTile
+	return boundedOrDefault(c.VisionBooksPerTile, 8, 60, DefaultVisionBooksPerTile)
 }
 
 // EffectiveVisionMaxTiles returns the maximum planned tiles per shelf scan.
 func (c Config) EffectiveVisionMaxTiles() int {
-	if c.VisionMaxTiles > 0 {
-		return c.VisionMaxTiles
-	}
-	return DefaultVisionMaxTiles
+	return boundedOrDefault(c.VisionMaxTiles, 1, 24, DefaultVisionMaxTiles)
 }
 
 // EffectiveVisionTriageTimeoutSec returns the Pass 0 shelf triage timeout in seconds.
 func (c Config) EffectiveVisionTriageTimeoutSec() int {
-	if c.VisionTriageTimeoutSec > 0 {
-		return c.VisionTriageTimeoutSec
-	}
-	return DefaultVisionTriageTimeoutSec
+	return boundedOrDefault(c.VisionTriageTimeoutSec, 3, 60, DefaultVisionTriageTimeoutSec)
 }
 
 // EffectiveVisionSingleTriageTimeoutSec returns the Pass 0 single-item triage timeout in seconds.
 func (c Config) EffectiveVisionSingleTriageTimeoutSec() int {
-	if c.VisionSingleTriageTimeoutSec > 0 {
-		return c.VisionSingleTriageTimeoutSec
-	}
-	return DefaultVisionSingleTriageTimeoutSec
+	return boundedOrDefault(c.VisionSingleTriageTimeoutSec, 3, 60, DefaultVisionSingleTriageTimeoutSec)
 }
 
 // EffectiveHTTPWriteTimeoutSec returns the HTTP server WriteTimeout in seconds.
 func (c Config) EffectiveHTTPWriteTimeoutSec() int {
-	if c.HTTPWriteTimeoutSec > 0 {
-		return c.HTTPWriteTimeoutSec
-	}
-	return DefaultHTTPWriteTimeoutSec
+	return boundedOrDefault(c.HTTPWriteTimeoutSec, 30, 1800, DefaultHTTPWriteTimeoutSec)
 }
 
 func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQuotaOverride {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil
+	}
+	if defaultQuickScans < 0 {
+		defaultQuickScans = 0
+	} else if defaultQuickScans > 5000 {
+		defaultQuickScans = 5000
 	}
 	out := make(map[string]UserQuotaOverride)
 	entries := strings.FieldsFunc(trimmed, func(r rune) bool {
@@ -574,7 +540,7 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 			continue
 		}
 		email := strings.ToLower(strings.TrimSpace(parts[0]))
-		if email == "" || !strings.Contains(email, "@") {
+		if !isValidEmailAddr(email) {
 			continue
 		}
 		scans, errS := strconv.Atoi(strings.TrimSpace(parts[1]))
@@ -588,7 +554,7 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		if voice > 5000 {
 			voice = 5000
 		}
-		quick := max(defaultQuickScans, scans*5)
+		quick := min(max(defaultQuickScans, scans*5), 5000)
 		if len(parts) == 4 {
 			q, errQ := strconv.Atoi(strings.TrimSpace(parts[3]))
 			if errQ != nil || q < 0 {
@@ -609,6 +575,72 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		return nil
 	}
 	return out
+}
+
+func boundedOrDefault(v, minVal, maxVal, fallback int) int {
+	if v < minVal || v > maxVal {
+		return fallback
+	}
+	return v
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidEmailAddr(email string) bool {
+	if email == "" || hasControlChar(email) {
+		return false
+	}
+	at := strings.IndexByte(email, '@')
+	return at > 0 && at == strings.LastIndexByte(email, '@') && at < len(email)-1
+}
+
+func normalizePort(raw string) string {
+	if hasControlChar(raw) {
+		return DefaultPort
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultPort
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p < 1 || p > 65535 {
+		return DefaultPort
+	}
+	return strconv.Itoa(p)
+}
+
+func normalizePublicBaseURL(raw string) string {
+	if hasControlChar(raw) {
+		return ""
+	}
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "http://") {
+		return ""
+	}
+	return s
+}
+
+func getEnvNoControl(key, fallback string) string {
+	raw := os.Getenv(key)
+	if hasControlChar(raw) {
+		return fallback
+	}
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return fallback
+	}
+	return val
 }
 
 func getEnv(key, fallback string) string {

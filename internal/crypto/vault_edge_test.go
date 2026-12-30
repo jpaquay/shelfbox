@@ -136,6 +136,16 @@ func TestFingerprintEdgeCases(t *testing.T) {
 			input:    "   AI" + "zaSyD1234567890abcdefghijklmnopqr   ",
 			expected: "AIza…opqr",
 		},
+		{
+			name:     "multibyte utf8 shorter than 8 runes",
+			input:    "🔑🔑🔑🔑",
+			expected: "",
+		},
+		{
+			name:     "multibyte utf8 exactly 8 runes",
+			input:    "αβγδεζηθ",
+			expected: "αβγδ…εζηθ",
+		},
 	}
 
 	for _, tc := range tests {
@@ -500,6 +510,28 @@ func TestKeyVaultCorruptAndLegacyPayloads(t *testing.T) {
 			t.Fatalf("expected required vault to reject unknown prefix %q", unknown)
 		}
 	}
+
+	// Truncated payloads at or below nonce+GCM-tag (12+16=28 bytes) fail as corrupt length across v1/v2/v3.
+	for _, prefix := range []string{EncPrefixV1, EncPrefixV2, EncPrefixV3} {
+		for _, sz := range []int{13, 27, 28} {
+			tok := prefix + base64.RawStdEncoding.EncodeToString(make([]byte, sz))
+			if _, err := v.Decrypt("u", "p", tok); err == nil || !strings.Contains(err.Error(), "length") {
+				t.Fatalf("expected length error for prefix=%q size=%d, got %v", prefix, sz, err)
+			}
+		}
+	}
+
+	// Uninitialized zero-key struct literal fails closed on Encrypt and Decrypt.
+	zeroKeyVault := &KeyVault{hasKey: true, Required: true}
+	if _, err := zeroKeyVault.Encrypt("u", "p", "secret"); err == nil {
+		t.Fatal("expected zero-key vault Encrypt to fail closed")
+	}
+	for _, prefix := range []string{EncPrefixV1, EncPrefixV2, EncPrefixV3} {
+		if _, err := zeroKeyVault.Decrypt("u", "p", prefix+base64.RawStdEncoding.EncodeToString(make([]byte, 32))); err == nil {
+			t.Fatalf("expected zero-key vault Decrypt(%q) to fail closed", prefix)
+		}
+	}
+
 	opt, err := NewKeyVault("", false)
 	if err != nil {
 		t.Fatalf("NewKeyVault optional: %v", err)
