@@ -1,8 +1,14 @@
 package crypto
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/base64"
+	"fmt"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -385,5 +391,172 @@ func TestKeyVaultEdgeCases(t *testing.T) {
 		if got := NeedsReencrypt(rc.input); got != rc.want {
 			t.Fatalf("NeedsReencrypt(%q) = %v, want %v", rc.input, got, rc.want)
 		}
+	}
+}
+
+func sealLegacyV1(t *testing.T, v *KeyVault, uid, purpose, plaintext string) string {
+	t.Helper()
+	block, err := aes.NewCipher(v.keyV1[:])
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("cipher.NewGCM: %v", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatalf("rand nonce: %v", err)
+	}
+	aad := []byte(strings.TrimSpace(uid) + ":" + strings.TrimSpace(purpose))
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
+	return EncPrefixV1 + base64.RawStdEncoding.EncodeToString(sealed)
+}
+
+func TestKeyVaultCorruptAndLegacyPayloads(t *testing.T) {
+	v, err := NewKeyVault(strings.Repeat("k", MinVaultSecretBytes), true)
+	if err != nil {
+		t.Fatalf("NewKeyVault: %v", err)
+	}
+	other, err := NewKeyVault(strings.Repeat("z", MinVaultSecretBytes), true)
+	if err != nil {
+		t.Fatalf("NewKeyVault other: %v", err)
+	}
+
+	// Legacy enc:v1: transparent decrypt -> NeedsReencrypt -> re-encrypt to enc:v2:.
+	const legacyPlain = "legacy-test-value-not-a-real-key"
+	encV1 := sealLegacyV1(t, v, "tenant-a", "gemini_key", legacyPlain)
+	if !NeedsReencrypt(encV1) {
+		t.Fatalf("expected NeedsReencrypt=true for %q", encV1)
+	}
+	dec, err := v.Decrypt("tenant-a", "gemini_key", encV1)
+	if err != nil || dec != legacyPlain {
+		t.Fatalf("Decrypt v1 = (%q, %v), want (%q, nil)", dec, err, legacyPlain)
+	}
+	encV2, err := v.Encrypt("tenant-a", "gemini_key", dec)
+	if err != nil {
+		t.Fatalf("re-Encrypt v2: %v", err)
+	}
+	if !strings.HasPrefix(encV2, EncPrefixV2) || NeedsReencrypt(encV2) {
+		t.Fatalf("expected upgraded enc:v2: ciphertext, got %q", encV2)
+	}
+
+	// Legacy v1 rejects wrong key, wrong uid, wrong purpose, and tampered tag.
+	if _, err := other.Decrypt("tenant-a", "gemini_key", encV1); err == nil {
+		t.Fatal("expected v1 wrong key decrypt to fail")
+	}
+	if _, err := v.Decrypt("tenant-b", "gemini_key", encV1); err == nil {
+		t.Fatal("expected v1 wrong uid decrypt to fail")
+	}
+	if _, err := v.Decrypt("tenant-a", "other_purpose", encV1); err == nil {
+		t.Fatal("expected v1 wrong purpose decrypt to fail")
+	}
+	rawV1, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encV1, EncPrefixV1))
+	if err != nil {
+		t.Fatalf("DecodeString v1: %v", err)
+	}
+	rawV1[len(rawV1)-1] ^= 0x01
+	if _, err := v.Decrypt("tenant-a", "gemini_key", EncPrefixV1+base64.RawStdEncoding.EncodeToString(rawV1)); err == nil {
+		t.Fatal("expected tampered v1 auth tag to fail")
+	}
+
+	// v3 edge cases: exact nonce length, tampered tag, padded base64, and newline in base64.
+	if _, err := v.Decrypt("a:b", "c", EncPrefixV3+base64.RawStdEncoding.EncodeToString(make([]byte, 12))); err == nil || !strings.Contains(err.Error(), "length") {
+		t.Fatalf("expected v3 exact-nonce-length error, got %v", err)
+	}
+	encV3, err := v.Encrypt("a:b", "c:d", "v3-edge-secret")
+	if err != nil {
+		t.Fatalf("Encrypt v3: %v", err)
+	}
+	rawV3, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encV3, EncPrefixV3))
+	if err != nil {
+		t.Fatalf("DecodeString v3: %v", err)
+	}
+	rawV3[0] ^= 0x80 // flip nonce bit
+	if _, err := v.Decrypt("a:b", "c:d", EncPrefixV3+base64.RawStdEncoding.EncodeToString(rawV3)); err == nil {
+		t.Fatal("expected v3 nonce-tampered ciphertext to fail")
+	}
+
+	// RawStdEncoding rejects '=' padding and embedded spaces, while Go's stdlib ignores '\n'.
+	padded := EncPrefixV2 + base64.StdEncoding.EncodeToString(make([]byte, 31))
+	if !strings.Contains(padded, "=") {
+		t.Fatal("test setup expected '=' padding")
+	}
+	if _, err := v.Decrypt("u", "p", padded); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("expected padded base64 rejected as corrupt, got %v", err)
+	}
+	withSpace := encV2[:15] + " " + encV2[15:]
+	if _, err := v.Decrypt("tenant-a", "gemini_key", withSpace); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("expected base64 with space rejected as corrupt, got %v", err)
+	}
+	withNewline := encV2[:15] + "\n" + encV2[15:]
+	if got, err := v.Decrypt("tenant-a", "gemini_key", withNewline); err != nil || got != legacyPlain {
+		t.Fatalf("expected Go base64 decoder to ignore newline, got (%q, %v)", got, err)
+	}
+
+	// Unknown version prefixes fail closed when Required=true and pass through when Required=false.
+	for _, unknown := range []string{"enc:v0:AAAA", "enc:v9:AAAA", "enc:v99:payload"} {
+		if _, err := v.Decrypt("u", "p", unknown); err == nil {
+			t.Fatalf("expected required vault to reject unknown prefix %q", unknown)
+		}
+	}
+	opt, err := NewKeyVault("", false)
+	if err != nil {
+		t.Fatalf("NewKeyVault optional: %v", err)
+	}
+	if got, err := opt.Decrypt("u", "p", "enc:v9:plain"); err != nil || got != "enc:v9:plain" {
+		t.Fatalf("optional vault unknown prefix = (%q, %v), want passthrough", got, err)
+	}
+}
+
+func TestKeyVaultConcurrentEncryptDecrypt(t *testing.T) {
+	v, err := NewKeyVault(strings.Repeat("c", MinVaultSecretBytes), true)
+	if err != nil {
+		t.Fatalf("NewKeyVault: %v", err)
+	}
+
+	const workers = 12
+	const iters = 25
+	seen := sync.Map{}
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			uid := fmt.Sprintf("user-%d", id)
+			purpose := "gemini_key"
+			if id%2 == 1 {
+				uid = fmt.Sprintf("org:%d:user", id)
+				purpose = "scope:key"
+			}
+			for i := 0; i < iters; i++ {
+				plain := fmt.Sprintf("payload-%d-%d", id, i)
+				enc, err := v.Encrypt(uid, purpose, plain)
+				if err != nil {
+					errCh <- fmt.Errorf("Encrypt(%d,%d): %w", id, i, err)
+					return
+				}
+				if _, dup := seen.LoadOrStore(enc, struct{}{}); dup {
+					errCh <- fmt.Errorf("duplicate ciphertext generated for (%d,%d)", id, i)
+					return
+				}
+				dec, err := v.Decrypt(uid, purpose, enc)
+				if err != nil || dec != plain {
+					errCh <- fmt.Errorf("Decrypt(%d,%d) = (%q, %v), want %q", id, i, dec, err, plain)
+					return
+				}
+				if _, err := v.Decrypt(uid+"-other", purpose, enc); err == nil {
+					errCh <- fmt.Errorf("cross-tenant decrypt unexpectedly succeeded for (%d,%d)", id, i)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }

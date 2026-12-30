@@ -3,9 +3,12 @@ package db
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -531,5 +534,109 @@ func TestItemsLabelsLocationsAndTenantErrors(t *testing.T) {
 	}
 	if _, err := st.UpdateLocation(ctx, loc.ID, "Root", "", "no-such-parent"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("UpdateLocation missing parent: %v", err)
+	}
+}
+
+func TestSQLiteBackupStripCorruptAndQuotaConcurrency(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Seed a sensitive setting and an item.
+	if err := st.SetSetting(ctx, "gemini_api_key", "synthetic-secret-value"); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	if _, err := st.CreateItem(ctx, ItemInput{Title: "Backup Book"}); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// BackupTo a non-empty directory path fails cleanly.
+	nonEmptyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonEmptyDir, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile keep: %v", err)
+	}
+	if err := st.BackupTo(ctx, nonEmptyDir); err == nil {
+		t.Fatal("expected error backing up into a non-empty directory path")
+	}
+
+	// BackupTo + StripSettingFromSQLiteFile removes secret in backup while preserving live DB.
+	backupPath := filepath.Join(t.TempDir(), "backup.db")
+	if err := st.BackupTo(ctx, backupPath); err != nil {
+		t.Fatalf("BackupTo: %v", err)
+	}
+	if err := StripSettingFromSQLiteFile(ctx, "bad\x00path.db", "gemini_api_key"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for NUL strip path, got %v", err)
+	}
+	if err := StripSettingFromSQLiteFile(ctx, backupPath, "gemini_api_key"); err != nil {
+		t.Fatalf("StripSettingFromSQLiteFile: %v", err)
+	}
+	reopened, err := Open(ctx, backupPath)
+	if err != nil {
+		t.Fatalf("Open backup: %v", err)
+	}
+	defer reopened.Close()
+	if val, err := reopened.GetSetting(ctx, "gemini_api_key"); err != nil || val != "" {
+		t.Fatalf("expected secret stripped from backup, got val=%q err=%v", val, err)
+	}
+	if _, total, err := reopened.ListItems(ctx, ItemFilter{}); err != nil || total != 1 {
+		t.Fatalf("expected 1 item in backup, got total=%d err=%v", total, err)
+	}
+	if val, err := st.GetSetting(ctx, "gemini_api_key"); err != nil || val != "synthetic-secret-value" {
+		t.Fatalf("expected live DB secret preserved, got val=%q err=%v", val, err)
+	}
+
+	// StripSettingFromSQLiteFile fails cleanly on a corrupt non-SQLite file.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.db")
+	if err := os.WriteFile(corruptPath, []byte("this is not a valid sqlite database"), 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt: %v", err)
+	}
+	if err := StripSettingFromSQLiteFile(ctx, corruptPath, "gemini_api_key"); err == nil {
+		t.Fatal("expected error stripping corrupt sqlite file")
+	}
+
+	// Concurrent IncrementQuotaIfUnderLimit enforces exact cap without overshoot.
+	const quotaLimit = 5
+	const quotaWorkers = 16
+	var quotaAllowed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < quotaWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, ok, err := st.IncrementQuotaIfUnderLimit(ctx, "concurrent_quota", quotaLimit)
+			if err != nil {
+				t.Errorf("IncrementQuotaIfUnderLimit err: %v", err)
+				return
+			}
+			if ok {
+				quotaAllowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := quotaAllowed.Load(); got != quotaLimit {
+		t.Fatalf("concurrent quota allowed = %d, want exact cap %d", got, quotaLimit)
+	}
+
+	// Concurrent ReserveGlobalDailyCap enforces exact daily cap without overshoot.
+	const capLimit = 4
+	const capWorkers = 16
+	var capAllowed atomic.Int32
+	for i := 0; i < capWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := st.ReserveGlobalDailyCap(ctx, "concurrent_cap", "2026-12-30", capLimit)
+			if err != nil {
+				t.Errorf("ReserveGlobalDailyCap err: %v", err)
+				return
+			}
+			if ok {
+				capAllowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := capAllowed.Load(); got != capLimit {
+		t.Fatalf("concurrent daily cap allowed = %d, want exact cap %d", got, capLimit)
 	}
 }

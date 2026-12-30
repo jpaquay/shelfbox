@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -465,5 +467,211 @@ func TestMatchesSearchTokensEdgeCases(t *testing.T) {
 				t.Fatalf("matchesSearchTokens(it, %q) = %v, want %v", tc.query, got, tc.wantMatch)
 			}
 		})
+	}
+}
+
+func TestSearchEmptyIndexAndBoundaries(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	loanedTrue := true
+	emptyFilters := []ItemFilter{
+		{},
+		{Query: "asterix"},
+		{Query: "--- *** ???"},
+		{Query: "   \t\n  "},
+		{Query: "dune", ReadingStatus: "read", ItemType: "book", CoverStatus: "with_cover", Loaned: &loanedTrue},
+		{LocationID: "nonexistent-location"},
+		{LabelID: "nonexistent-label"},
+		{SeriesID: "nonexistent-series"},
+		{Offset: -50, Limit: 99999},
+		{Offset: 100, Limit: 10},
+		{Sort: "title_asc"},
+		{Sort: "series_asc"},
+		{Sort: "year_desc"},
+		{Sort: "created_desc"},
+		{Sort: "updated_desc"},
+	}
+
+	for i, f := range emptyFilters {
+		items, total, err := st.ListItems(ctx, f)
+		if err != nil {
+			t.Fatalf("filter[%d] %+v unexpected err: %v", i, f, err)
+		}
+		if total != 0 || len(items) != 0 || items == nil {
+			t.Fatalf("filter[%d] %+v got total=%d len=%d nil=%v, want non-nil empty slice", i, f, total, len(items), items == nil)
+		}
+	}
+
+	if series, err := st.ListSeries(ctx); err != nil || len(series) != 0 {
+		t.Fatalf("ListSeries on empty DB: len=%d err=%v", len(series), err)
+	}
+	if sigs, err := st.ListItemSignatures(ctx); err != nil || len(sigs) != 0 {
+		t.Fatalf("ListItemSignatures on empty DB: len=%d err=%v", len(sigs), err)
+	}
+	if ids, err := st.ListItemsNeedingEnrichment(ctx, 10); err != nil || len(ids) != 0 {
+		t.Fatalf("ListItemsNeedingEnrichment on empty DB: len=%d err=%v", len(ids), err)
+	}
+
+	// Empty Firestore snapshot search returns empty slice without calling loader twice.
+	loadCalls := 0
+	fsStore := &FirestoreStore{
+		cache: make(map[string]*fsUserSnapshot),
+		snapshotLoader: func(_ context.Context, _ string) (*fsUserSnapshot, error) {
+			loadCalls++
+			return &fsUserSnapshot{}, nil
+		},
+	}
+	fsCtx := WithUserID(ctx, "empty-user")
+	for _, q := range []string{"", "missing", "---"} {
+		items, total, err := fsStore.ListItems(fsCtx, ItemFilter{Query: q, Offset: -5, Limit: 5000})
+		if err != nil || total != 0 || len(items) != 0 || items == nil {
+			t.Fatalf("Firestore empty ListItems(%q) = (len=%d, total=%d, nil=%v, err=%v)", q, len(items), total, items == nil, err)
+		}
+	}
+	if loadCalls != 1 {
+		t.Fatalf("expected snapshot cache hit on empty snapshot (loadCalls=1), got %d", loadCalls)
+	}
+}
+
+func TestSearchFTSUpdateDeleteAndUnicode(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	it, err := st.CreateItem(ctx, ItemInput{
+		Title:   "OldAlphaTitle",
+		Authors: "Writer One",
+		Summary: "日本語の漫画テスト",
+	})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Multibyte Unicode query matches via FTS5.
+	if res, total, err := st.ListItems(ctx, ItemFilter{Query: "日本語"}); err != nil || total != 1 || res[0].ID != it.ID {
+		t.Fatalf("unicode search got total=%d err=%v", total, err)
+	}
+
+	// Updating item updates FTS index: old term gone, new term found.
+	if _, err := st.UpdateItem(ctx, it.ID, ItemInput{Title: "NewBetaTitle", Authors: "Writer Two"}); err != nil {
+		t.Fatalf("UpdateItem: %v", err)
+	}
+	if _, total, err := st.ListItems(ctx, ItemFilter{Query: "OldAlphaTitle"}); err != nil || total != 0 {
+		t.Fatalf("expected old title removed from FTS, got total=%d err=%v", total, err)
+	}
+	if res, total, err := st.ListItems(ctx, ItemFilter{Query: "NewBetaTitle"}); err != nil || total != 1 || res[0].ID != it.ID {
+		t.Fatalf("expected new title found in FTS, got total=%d err=%v", total, err)
+	}
+
+	// Deleting item removes it from FTS index immediately.
+	if err := st.DeleteItem(ctx, it.ID); err != nil {
+		t.Fatalf("DeleteItem: %v", err)
+	}
+	if _, total, err := st.ListItems(ctx, ItemFilter{Query: "NewBetaTitle"}); err != nil || total != 0 {
+		t.Fatalf("expected deleted item removed from FTS, got total=%d err=%v", total, err)
+	}
+}
+
+func TestSearchConcurrencySQLiteAndFirestoreCache(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Seed baseline items so concurrent readers immediately exercise FTS.
+	for i := 0; i < 5; i++ {
+		if _, err := st.CreateItem(ctx, ItemInput{
+			Title:   fmt.Sprintf("Seed Chronicle %d", i),
+			Authors: "Seed Author",
+		}); err != nil {
+			t.Fatalf("seed CreateItem: %v", err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				it, err := st.CreateItem(ctx, ItemInput{
+					Title:   fmt.Sprintf("Concurrent Volume %d-%d", id, i),
+					Authors: "Race Author",
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("CreateItem(%d,%d): %w", id, i, err)
+					return
+				}
+				if i%2 == 0 {
+					if _, err := st.UpdateItem(ctx, it.ID, ItemInput{
+						Title:   fmt.Sprintf("Concurrent Revised %d-%d", id, i),
+						Authors: "Race Author",
+					}); err != nil {
+						errCh <- fmt.Errorf("UpdateItem(%d,%d): %w", id, i, err)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			queries := []string{"Seed", "Concurrent", "Revised", "Nonexistent", ""}
+			for i := 0; i < 15; i++ {
+				q := queries[i%len(queries)]
+				if _, _, err := st.ListItems(ctx, ItemFilter{Query: q, Limit: 50}); err != nil {
+					errCh <- fmt.Errorf("ListItems(%q): %w", q, err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	// Concurrent Firestore snapshot reads, invalidations, and generation-guarded writes.
+	fsStore := &FirestoreStore{
+		cache: make(map[string]*fsUserSnapshot),
+		snapshotLoader: func(_ context.Context, _ string) (*fsUserSnapshot, error) {
+			return &fsUserSnapshot{
+				items: []fsItemDoc{{ID: "i1", Title: "Cache Race Book", Authors: "Tester"}},
+			}, nil
+		},
+	}
+	fsCtx := WithUserID(ctx, "race-user")
+	var fsWG sync.WaitGroup
+	fsErr := make(chan error, 12)
+	for i := 0; i < 6; i++ {
+		fsWG.Add(1)
+		go func() {
+			defer fsWG.Done()
+			for j := 0; j < 20; j++ {
+				if _, _, err := fsStore.ListItems(fsCtx, ItemFilter{Query: "cache"}); err != nil {
+					fsErr <- err
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		fsWG.Add(1)
+		go func() {
+			defer fsWG.Done()
+			for j := 0; j < 20; j++ {
+				fsStore.invalidateUser(fsCtx)
+			}
+		}()
+	}
+	fsWG.Wait()
+	close(fsErr)
+	for err := range fsErr {
+		t.Errorf("concurrent Firestore cache error: %v", err)
 	}
 }

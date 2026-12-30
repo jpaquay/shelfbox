@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -503,4 +504,75 @@ func TestHandleEnrichMissingExportAndBackupErrors(t *testing.T) {
 	if bFail.Code != http.StatusInternalServerError {
 		t.Fatalf("backup fail = %d, want 500", bFail.Code)
 	}
+}
+
+func TestHandleExportEmptyFormulaAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	store := openTestAPIStore(t)
+	srv := NewServer(config.Config{AuthMode: "none", DataDir: t.TempDir()}, store, nil, nil, nil)
+
+	// Empty DB exports return valid empty JSON array and header-only CSV.
+	jRec := httptest.NewRecorder()
+	srv.handleExportJSON(jRec, httptest.NewRequest(http.MethodGet, "/api/export/json", nil))
+	if jRec.Code != http.StatusOK {
+		t.Fatalf("empty export json = %d", jRec.Code)
+	}
+	var payload struct {
+		Items []db.Item `json:"items"`
+	}
+	if err := json.Unmarshal(jRec.Body.Bytes(), &payload); err != nil || payload.Items == nil || len(payload.Items) != 0 {
+		t.Fatalf("unexpected empty export json payload: %s err=%v", jRec.Body.String(), err)
+	}
+
+	cRec := httptest.NewRecorder()
+	srv.handleExportCSV(cRec, httptest.NewRequest(http.MethodGet, "/api/export/csv", nil))
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("empty export csv = %d", cRec.Code)
+	}
+	rows, err := csv.NewReader(bytes.NewReader(cRec.Body.Bytes())).ReadAll()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("empty csv rows=%v err=%v", rows, err)
+	}
+
+	// sanitizeCSVCell guards formula triggers including leading whitespace and BOM.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"normal title", "normal title"},
+		{"=SUM(A1:A2)", "'=SUM(A1:A2)"},
+		{"+1+1", "'+1+1"},
+		{"-cmd", "'-cmd"},
+		{"@import", "'@import"},
+		{"  =cmd", "'  =cmd"},
+		{"\ufeff=evil", "'\ufeff=evil"},
+		{"\tplain", "'\tplain"},
+	} {
+		if got := sanitizeCSVCell(tc.in); got != tc.want {
+			t.Fatalf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Concurrent JSON/CSV exports on populated store complete cleanly without races.
+	if _, err := store.CreateItem(ctx, db.ItemInput{Title: "Exported Book", Authors: "Tester"}); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			if idx%2 == 0 {
+				srv.handleExportJSON(rec, httptest.NewRequest(http.MethodGet, "/api/export/json", nil))
+			} else {
+				srv.handleExportCSV(rec, httptest.NewRequest(http.MethodGet, "/api/export/csv", nil))
+			}
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent export %d status = %d", idx, rec.Code)
+			}
+		}(i)
+	}
+	wg.Wait()
 }
