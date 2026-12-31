@@ -50,6 +50,12 @@ type olWork struct {
 }
 
 func (c *OpenLibraryClient) Search(ctx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	base := strings.TrimRight(c.BaseURL, "/")
 	if base == "" {
 		base = "https://openlibrary.org"
@@ -242,22 +248,34 @@ func (c *OpenLibraryClient) fetchByISBN(ctx context.Context, base, coverBase, is
 		pc := ed.NumberOfPages
 		cand.PageCount = &pc
 	}
-	if len(ed.ISBN13) > 0 {
-		cand.ISBN13 = cleanISBN(ed.ISBN13[0])
-	} else if len(isbn) == 13 {
+	for _, raw := range ed.ISBN13 {
+		if v := cleanISBN(raw); len(v) == 13 {
+			cand.ISBN13 = v
+			break
+		}
+	}
+	if cand.ISBN13 == "" && len(isbn) == 13 {
 		cand.ISBN13 = isbn
 	}
-	if len(ed.ISBN10) > 0 {
-		cand.ISBN10 = cleanISBN(ed.ISBN10[0])
-	} else if len(isbn) == 10 {
+	for _, raw := range ed.ISBN10 {
+		if v := cleanISBN(raw); len(v) == 10 {
+			cand.ISBN10 = v
+			break
+		}
+	}
+	if cand.ISBN10 == "" && len(isbn) == 10 {
 		cand.ISBN10 = isbn
 	}
 	if yr := extractYear(ed.PublishDate); yr != nil {
 		cand.PublishedYear = yr
 	}
-	if len(ed.Covers) > 0 && ed.Covers[0] > 0 {
-		cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", coverBase, ed.Covers[0]))
-	} else {
+	for _, cid := range ed.Covers {
+		if cid > 0 {
+			cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", coverBase, cid))
+			break
+		}
+	}
+	if cand.CoverURL == "" {
 		cand.CoverURL = sanitizeCoverURL(fmt.Sprintf("%s/b/isbn/%s-L.jpg?default=false", coverBase, isbn))
 	}
 	if cand.Summary == "" && len(ed.Works) > 0 && ctx.Err() == nil {
@@ -268,8 +286,17 @@ func (c *OpenLibraryClient) fetchByISBN(ctx context.Context, base, coverBase, is
 
 func (c *OpenLibraryClient) fetchWorkDescription(ctx context.Context, base, workKey string) string {
 	workKey = strings.TrimSpace(workKey)
-	if !strings.HasPrefix(workKey, "/works/") || strings.Contains(workKey, "..") || strings.ContainsAny(workKey, " \t\r\n?#@\\") {
+	if !strings.HasPrefix(workKey, "/works/") || strings.Contains(workKey, "..") {
 		return ""
+	}
+	id := strings.TrimPrefix(workKey, "/works/")
+	if id == "" || len(id) > 128 || strings.ContainsAny(id, "/\\%?#@^ \t\r\n") {
+		return ""
+	}
+	for _, r := range id {
+		if r <= 0x20 || r == 0x7f {
+			return ""
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+workKey+".json", nil)
 	if err != nil {

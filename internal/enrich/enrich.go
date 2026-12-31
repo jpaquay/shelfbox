@@ -135,8 +135,13 @@ func sanitizeCoverURL(raw string) string {
 	if raw == "" || len(raw) > maxEnrichURLBytes {
 		return ""
 	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
 		return ""
 	}
 	return raw
@@ -461,6 +466,9 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 	if err != nil {
 		return err
 	}
+	if it == nil {
+		return errors.New("item not found")
+	}
 
 	// If caller already set a cover_source_url (e.g. chosen during guided confirmation), try downloading it first.
 	coverPath := it.CoverPath
@@ -691,11 +699,16 @@ func (s *Service) DownloadAndCacheCover(ctx context.Context, itemID, rawURL stri
 		ctx = context.Background()
 	}
 	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
+	if rawURL == "" || len(rawURL) > maxEnrichURLBytes {
 		return "", errors.New("empty cover URL")
 	}
+	for _, r := range rawURL {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid cover URL")
+		}
+	}
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
 		return "", fmt.Errorf("invalid cover URL")
 	}
 	if isBlockedHostname(u.Hostname()) {
@@ -860,6 +873,9 @@ func compressAndSanitizeCover(data []byte, ext, mimeType string) ([]byte, string
 		if err != nil || len(g.Image) == 0 {
 			return nil, "", "", fmt.Errorf("invalid gif cover image: %v", err)
 		}
+		if g.Config.Width <= 0 || g.Config.Height <= 0 || g.Config.Width > maxCoverSrcDim || g.Config.Height > maxCoverSrcDim || int64(g.Config.Width)*int64(g.Config.Height) > maxCoverSrcPixels {
+			return nil, "", "", fmt.Errorf("gif cover dimensions out of bounds (%dx%d)", g.Config.Width, g.Config.Height)
+		}
 		if len(g.Image) > maxCoverGIFFrames {
 			return nil, "", "", fmt.Errorf("gif cover has too many frames (%d)", len(g.Image))
 		}
@@ -869,6 +885,9 @@ func compressAndSanitizeCover(data []byte, ext, mimeType string) ([]byte, string
 				continue
 			}
 			fb := frame.Bounds()
+			if fb.Dx() <= 0 || fb.Dy() <= 0 {
+				return nil, "", "", fmt.Errorf("gif cover contains empty frame")
+			}
 			totalPixels += int64(fb.Dx()) * int64(fb.Dy())
 			if totalPixels > maxCoverGIFTotalPixels {
 				return nil, "", "", fmt.Errorf("gif cover total pixel budget exceeded")
@@ -886,6 +905,9 @@ func compressAndSanitizeCover(data []byte, ext, mimeType string) ([]byte, string
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || w > maxCoverSrcDim || h > maxCoverSrcDim || int64(w)*int64(h) > maxCoverSrcPixels {
+		return nil, "", "", fmt.Errorf("cover image dimensions out of bounds (%dx%d)", w, h)
+	}
 	const maxW, maxH = 480, 720
 	nw, nh := w, h
 	if w > maxW || h > maxH {
@@ -978,8 +1000,15 @@ func newSSRFSafeClient(timeout time.Duration) *http.Client {
 			if !isAllowedCoverPort(req.URL.Port()) {
 				return errors.New("blocked redirect port")
 			}
-			if req.URL.User != nil || isBlockedHostname(req.URL.Hostname()) {
+			if len(req.URL.String()) > maxEnrichURLBytes {
+				return errors.New("redirect URL too long")
+			}
+			host := req.URL.Hostname()
+			if req.URL.User != nil || host == "" || isBlockedHostname(host) {
 				return errors.New("blocked redirect target")
+			}
+			if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
+				return errors.New("blocked redirect IP")
 			}
 			return nil
 		},
@@ -1078,6 +1107,9 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		c.Language = strings.ToLower(truncateEnrichField(c.Language, maxEnrichLangRunes))
 		c.Summary = cleanSummary(c.Summary)
 		c.CoverURL = sanitizeCoverURL(c.CoverURL)
+		if c.PublishedYear != nil && (*c.PublishedYear <= 1000 || *c.PublishedYear >= 2100) {
+			c.PublishedYear = nil
+		}
 		if c.PageCount != nil && (*c.PageCount <= 0 || *c.PageCount > maxEnrichPageCount) {
 			c.PageCount = nil
 		}

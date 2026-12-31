@@ -42,6 +42,12 @@ type gbVolumesResponse struct {
 }
 
 func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	base := strings.TrimRight(c.BaseURL, "/")
 	if base == "" {
 		base = "https://www.googleapis.com"
@@ -133,9 +139,13 @@ func (c *GoogleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 		for _, id := range vi.IndustryIdentifiers {
 			switch id.Type {
 			case "ISBN_13":
-				cand.ISBN13 = cleanISBN(id.Identifier)
+				if v := cleanISBN(id.Identifier); len(v) == 13 && cand.ISBN13 == "" {
+					cand.ISBN13 = v
+				}
 			case "ISBN_10":
-				cand.ISBN10 = cleanISBN(id.Identifier)
+				if v := cleanISBN(id.Identifier); len(v) == 10 && cand.ISBN10 == "" {
+					cand.ISBN10 = v
+				}
 			}
 		}
 		cand.CoverURL = sanitizeCoverURL(normalizeGoogleCoverURL(firstNonEmpty(

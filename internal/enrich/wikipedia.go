@@ -28,6 +28,12 @@ type wikiSummaryResp struct {
 }
 
 func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	langs := orderedWikiLangs(q.Language)
 	searchText := strings.TrimSpace(q.Title)
 	if q.SeriesName != "" && !strings.Contains(strings.ToLower(searchText), strings.ToLower(q.SeriesName)) {
@@ -93,14 +99,19 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 			// Only attach Wikipedia images when the article is clearly about a book/comic/album
 			// (avoids grabbing unrelated Commons photos for homonyms like "Carton jaune" or "John May").
 			if isLikelyBookArticle(sum.Description, sum.Extract) {
-				imgURL := ""
+				var imgURL string
 				if sum.OriginalImage != nil && sum.OriginalImage.Source != "" {
-					imgURL = sum.OriginalImage.Source
-				} else if sum.Thumbnail != nil && sum.Thumbnail.Source != "" {
-					imgURL = sum.Thumbnail.Source
+					if sanitized := sanitizeCoverURL(sum.OriginalImage.Source); sanitized != "" && !isSVGURL(sanitized) {
+						imgURL = sanitized
+					}
 				}
-				if imgURL != "" && !strings.HasSuffix(strings.ToLower(imgURL), ".svg") {
-					cand.CoverURL = sanitizeCoverURL(imgURL)
+				if imgURL == "" && sum.Thumbnail != nil && sum.Thumbnail.Source != "" {
+					if sanitized := sanitizeCoverURL(sum.Thumbnail.Source); sanitized != "" && !isSVGURL(sanitized) {
+						imgURL = sanitized
+					}
+				}
+				if imgURL != "" {
+					cand.CoverURL = imgURL
 				}
 			}
 			out = append(out, cand)
@@ -166,7 +177,11 @@ func (c *WikipediaClient) openSearch(ctx context.Context, base, query string) ([
 }
 
 func (c *WikipediaClient) fetchSummary(ctx context.Context, base, pageTitle string) (*wikiSummaryResp, error) {
-	escaped := url.PathEscape(strings.ReplaceAll(pageTitle, " ", "_"))
+	trimmed := strings.TrimSpace(pageTitle)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return nil, fmt.Errorf("invalid wikipedia page title")
+	}
+	escaped := url.PathEscape(strings.ReplaceAll(trimmed, " ", "_"))
 	endpoint := fmt.Sprintf("%s/api/rest_v1/page/summary/%s", strings.TrimRight(base, "/"), escaped)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -188,6 +203,14 @@ func (c *WikipediaClient) fetchSummary(ctx context.Context, base, pageTitle stri
 		return nil, err
 	}
 	return &parsed, nil
+}
+
+func isSVGURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.HasSuffix(strings.ToLower(raw), ".svg")
+	}
+	return strings.HasSuffix(strings.ToLower(u.Path), ".svg")
 }
 
 func orderedWikiLangs(preferred string) []string {
