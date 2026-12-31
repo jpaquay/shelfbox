@@ -49,7 +49,7 @@ func TestCryptoEdgesR22_ValidationAndEdgeCases(t *testing.T) {
 	if err := ValidateGeminiKeyFormat(strings.Repeat("x", 45)); err == nil {
 		t.Error("expected error for invalid key format missing proper prefix")
 	}
-	
+
 	// Optional vault with empty secret
 	optVault, err := NewKeyVault("", false)
 	if err != nil {
