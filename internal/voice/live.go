@@ -412,6 +412,7 @@ func (q *outChannel) Abort() {
 	q.aborted = true
 	q.frames = nil
 	q.mediaCnt = 0
+	q.prioCnt = 0
 	q.signalLocked()
 	q.mu.Unlock()
 }
@@ -458,7 +459,7 @@ func (s *Service) isTrustedWSOrigin(r *http.Request) bool {
 		return len(s.cfg.AllowedOriginPatterns) == 0
 	}
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" ||
 		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
@@ -830,6 +831,12 @@ func (b *liveBridge) sendErrorCode(code, msg string) {
 }
 
 func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -851,7 +858,11 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	}
 	resumeHandle := b.resumeHandle
 	target := b.target
-	sessionCtx, sessionCancel := context.WithCancel(b.userCtx)
+	parentCtx := b.userCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	sessionCtx, sessionCancel := context.WithCancel(parentCtx)
 	b.sessionCtx = sessionCtx
 	b.sessionCancel = sessionCancel
 	startEpoch := b.epoch
@@ -939,6 +950,15 @@ func (b *liveBridge) Close() {
 }
 
 func (b *liveBridge) writeConnJSON(ctx context.Context, conn *websocket.Conn, payload any) error {
+	if conn == nil {
+		return fmt.Errorf("voice session is not started")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -961,6 +981,15 @@ func (b *liveBridge) writeUpstreamJSON(ctx context.Context, payload any) error {
 }
 
 func (b *liveBridge) SendAudio(ctx context.Context, pcm []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(pcm) == 0 {
+		return nil
+	}
 	wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	return b.writeUpstreamJSON(wCtx, map[string]any{
@@ -974,6 +1003,12 @@ func (b *liveBridge) SendAudio(ctx context.Context, pcm []byte) error {
 }
 
 func (b *liveBridge) SendAudioEnd(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return b.writeUpstreamJSON(ctx, map[string]any{
 		"realtimeInput": map[string]any{
 			"audioStreamEnd": true,
@@ -982,6 +1017,12 @@ func (b *liveBridge) SendAudioEnd(ctx context.Context) error {
 }
 
 func (b *liveBridge) SendText(ctx context.Context, text string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return b.writeUpstreamJSON(ctx, map[string]any{
 		"realtimeInput": map[string]any{
 			"text": text,
@@ -990,6 +1031,12 @@ func (b *liveBridge) SendText(ctx context.Context, text string) error {
 }
 
 func (b *liveBridge) SendContext(ctx context.Context, text string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	hasConn := b.conn != nil
 	b.mu.Unlock()
@@ -1033,7 +1080,11 @@ func (b *liveBridge) dialAndSetup(ctx context.Context, target aiclient.Target, v
 		}
 		headers.Set("Authorization", "Bearer "+tok)
 	} else {
-		headers.Set("x-goog-api-key", target.APIKey)
+		apiKey := strings.TrimSpace(target.APIKey)
+		if apiKey == "" || strings.ContainsAny(apiKey, "\r\n") {
+			return nil, fmt.Errorf("gemini api key: invalid key")
+		}
+		headers.Set("x-goog-api-key", apiKey)
 	}
 
 	conn, _, err := websocket.Dial(dialCtx, endpoint, &websocket.DialOptions{

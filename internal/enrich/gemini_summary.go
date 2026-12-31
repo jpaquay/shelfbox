@@ -187,6 +187,9 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	if err != nil {
 		return "", err
 	}
+	if client == nil {
+		return "", fmt.Errorf("genai client is nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

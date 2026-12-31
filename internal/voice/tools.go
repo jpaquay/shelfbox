@@ -223,7 +223,10 @@ func ToolDeclarations() []map[string]any {
 // ExecuteTool runs a declared ShelfBox voice tool against store (scoped to ctx's tenant)
 // and returns the JSON-serializable tool result plus an optional UIAction for the browser.
 func ExecuteTool(ctx context.Context, store db.Store, name string, args map[string]any) (map[string]any, *UIAction) {
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return map[string]any{"error": "request canceled"}, nil
 	}
 	if store == nil {
@@ -236,6 +239,9 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		seriesID := strArg(args, "series_id")
 		if len(seriesID) > maxToolIDLen {
 			seriesID = seriesID[:maxToolIDLen]
+		}
+		if seriesID == "." || seriesID == ".." {
+			seriesID = ""
 		}
 		hash := "#/" + page
 		if page == "series" && seriesID != "" {
@@ -347,6 +353,9 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 
 	case "open_item":
 		itemID := strArg(args, "item_id")
+		if len(itemID) > maxToolIDLen {
+			return map[string]any{"found": false, "message": "Invalid item_id."}, nil
+		}
 		var item *db.Item
 		if itemID != "" {
 			if it, err := store.GetItem(ctx, itemID); err == nil {
@@ -467,7 +476,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			} else if len(matches) > 1 && len(exactSeriesIDs) == 1 {
 				navSeriesID = exactSeriesIDs[0]
 			}
-			if navSeriesID != "" {
+			if navSeriesID != "" && navSeriesID != "." && navSeriesID != ".." {
 				ui = &UIAction{
 					Action:  "navigate",
 					Payload: map[string]any{"hash": "#/series/" + url.PathEscape(navSeriesID), "page": "series", "series_id": navSeriesID},
@@ -542,6 +551,9 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 			return map[string]any{"error": "valid reading_status (unread, reading, read, abandoned, wishlist) is required"}, nil
 		}
 		itemID := strArg(args, "item_id")
+		if len(itemID) > maxToolIDLen {
+			return map[string]any{"updated": false, "message": "Invalid item_id."}, nil
+		}
 		var item *db.Item
 		if itemID != "" {
 			if it, err := store.GetItem(ctx, itemID); err == nil {
@@ -611,6 +623,9 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		})
 		if err != nil {
 			return safeToolError(name, err), nil
+		}
+		if updated == nil {
+			return map[string]any{"updated": false, "message": "Unable to update book."}, nil
 		}
 		return map[string]any{
 				"updated":        true,

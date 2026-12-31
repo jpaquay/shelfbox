@@ -37,6 +37,12 @@ type appleSearchResponse struct {
 }
 
 func (c *AppleBooksClient) Search(ctx context.Context, q SearchQuery) ([]MetadataCandidate, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	base := strings.TrimRight(c.BaseURL, "/")
 	if base == "" {
 		base = "https://itunes.apple.com"
