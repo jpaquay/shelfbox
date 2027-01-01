@@ -40,10 +40,38 @@ type Query struct {
 	Tags    []string
 }
 
+// normalizeQuery skips leading whitespace and invalid UTF-8 byte runs without allocating,
+// bounds the remaining slice to MaxQueryBytes without splitting a UTF-8 rune, and replaces
+// any remaining invalid UTF-8 sequences with spaces.
+func normalizeQuery(q string) string {
+	i := 0
+	for i < len(q) {
+		r, size := utf8.DecodeRuneInString(q[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if unicode.IsSpace(r) {
+			i += size
+			continue
+		}
+		break
+	}
+	q = q[i:]
+	if len(q) == 0 {
+		return ""
+	}
+	q = truncateUTF8Bytes(q, MaxQueryBytes)
+	q = strings.ToValidUTF8(q, " ")
+	return strings.TrimSpace(q)
+}
+
 // Tokenize normalizes and tokenizes a search query string into bounded valid UTF-8 tokens.
 func Tokenize(q string) []string {
-	q = strings.ToValidUTF8(strings.TrimSpace(q), " ")
-	q = truncateUTF8Bytes(q, MaxQueryBytes)
+	q = normalizeQuery(q)
+	if q == "" {
+		return nil
+	}
 
 	fields := strings.Fields(q)
 	seen := make(map[string]bool, min(len(fields), MaxQueryTokens))
@@ -66,31 +94,29 @@ func Tokenize(q string) []string {
 	return out
 }
 
-// MatchItem checks whether target text fields match all positive tokens and none of the negative (prefixed with '-') tokens.
-func MatchItem(textFields []string, queryString string) bool {
-	queryString = strings.ToValidUTF8(strings.TrimSpace(queryString), " ")
-	queryString = truncateUTF8Bytes(queryString, MaxQueryBytes)
+func parseMatchTokens(queryString string) (posTokens, negTokens []string) {
+	queryString = normalizeQuery(queryString)
 	rawTokens := strings.Fields(queryString)
 	if len(rawTokens) == 0 {
-		return true
+		return nil, nil
 	}
 	if len(rawTokens) > MaxQueryTokens {
 		rawTokens = rawTokens[:MaxQueryTokens]
 	}
 
-	var posTokens []string
-	var negTokens []string
-
 	for _, t := range rawTokens {
-		t = strings.TrimSpace(t)
-		if t == "" {
-			continue
-		}
 		if strings.HasPrefix(t, "-") && len(t) > 1 {
 			negTokens = append(negTokens, strings.ToLower(strings.TrimPrefix(t, "-")))
 		} else {
 			posTokens = append(posTokens, strings.ToLower(t))
 		}
+	}
+	return posTokens, negTokens
+}
+
+func matchParsed(textFields, posTokens, negTokens []string) bool {
+	if len(posTokens) == 0 && len(negTokens) == 0 {
+		return true
 	}
 
 	combined := strings.ToLower(strings.Join(textFields, " "))
@@ -110,6 +136,12 @@ func MatchItem(textFields []string, queryString string) bool {
 	}
 
 	return true
+}
+
+// MatchItem checks whether target text fields match all positive tokens and none of the negative (prefixed with '-') tokens.
+func MatchItem(textFields []string, queryString string) bool {
+	posTokens, negTokens := parseMatchTokens(queryString)
+	return matchParsed(textFields, posTokens, negTokens)
 }
 
 // SearchEngine provides a concurrency-safe in-memory document/item search index for testing and edge cases.
@@ -154,15 +186,24 @@ func (e *SearchEngine) Search(queryString string) []string {
 	if e == nil {
 		return nil
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	posTokens, negTokens := parseMatchTokens(queryString)
 
+	e.mu.RLock()
 	var matches []string
-	for id, fields := range e.docs {
-		if MatchItem(fields, queryString) {
+	if len(posTokens) == 0 && len(negTokens) == 0 {
+		matches = make([]string, 0, len(e.docs))
+		for id := range e.docs {
 			matches = append(matches, id)
 		}
+	} else {
+		for id, fields := range e.docs {
+			if matchParsed(fields, posTokens, negTokens) {
+				matches = append(matches, id)
+			}
+		}
 	}
+	e.mu.RUnlock()
+
 	slices.Sort(matches)
 	return matches
 }

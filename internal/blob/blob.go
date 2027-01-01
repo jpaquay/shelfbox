@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -120,9 +121,10 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 	if !utf8.ValidString(filename) {
 		return "", "", errors.New("invalid blob filename")
 	}
-	// Reject control characters on the raw input before TrimSpace can strip \t, \r, \n, \v, or \f.
+	// Reject control characters (including C1 controls such as U+0085 NEL) on the raw input
+	// before TrimSpace can strip \t, \r, \n, \v, \f, or U+0085.
 	for _, r := range filename {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return "", "", errors.New("invalid blob filename")
 		}
 	}
@@ -181,6 +183,38 @@ func checkNoSymlinkComponents(root *os.Root, rel string) error {
 		}
 	}
 	return nil
+}
+
+// openRegularFile rejects symlinks and non-regular files (such as FIFOs) before calling
+// root.Open so named pipes cannot block Open, then re-checks the opened fd via f.Stat.
+func openRegularFile(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
+	if err := checkNoSymlinkComponents(root, rel); err != nil {
+		return nil, nil, err
+	}
+	linfo, err := root.Lstat(rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errors.New("blob path contains symlink")
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, errors.New("blob is not a regular file")
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errors.New("blob is not a regular file")
+	}
+	return f, info, nil
 }
 
 func randomTempSuffix() (string, error) {
@@ -273,22 +307,11 @@ func (l *LocalStore) Get(ctx context.Context, kind, filename string) ([]byte, st
 	}
 	defer root.Close()
 
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return nil, "", err
-	}
-	f, err := root.Open(rel)
+	f, _, err := openRegularFile(root, rel)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, "", err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, "", errors.New("blob is not a regular file")
-	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBlobReadBytes+1))
 	if err != nil {
@@ -315,22 +338,12 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	}
 	defer root.Close()
 
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return BlobMeta{}, err
-	}
-	f, err := root.Open(rel)
+	f, info, err := openRegularFile(root, rel)
 	if err != nil {
 		return BlobMeta{}, err
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		return BlobMeta{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return BlobMeta{}, errors.New("blob is not a regular file")
-	}
 	if info.Size() > maxBlobReadBytes {
 		return BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
 	}
@@ -351,7 +364,7 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	}
 	return BlobMeta{
 		ContentType: http.DetectContentType(hdr[:n]),
-		Size:        info.Size(),
+		Size:        int64(n) + copied,
 		ETag:        hex.EncodeToString(h.Sum(nil)),
 	}, nil
 }
@@ -371,21 +384,9 @@ func (l *LocalStore) OpenReader(ctx context.Context, kind, filename string) (io.
 	}
 	defer root.Close()
 
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return nil, BlobMeta{}, err
-	}
-	f, err := root.Open(rel)
+	f, info, err := openRegularFile(root, rel)
 	if err != nil {
 		return nil, BlobMeta{}, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, BlobMeta{}, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, BlobMeta{}, errors.New("blob is not a regular file")
 	}
 	if info.Size() > maxBlobReadBytes {
 		_ = f.Close()
