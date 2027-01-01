@@ -93,7 +93,8 @@ func isRetryableEnrichError(ctx context.Context, err error) bool {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "http 429") ||
+	return strings.Contains(lower, "http 408") ||
+		strings.Contains(lower, "http 429") ||
 		strings.Contains(lower, "http 500") ||
 		strings.Contains(lower, "http 502") ||
 		strings.Contains(lower, "http 503") ||
@@ -200,6 +201,10 @@ func RunBatchSearch(
 			res.Attempts = attempt + 1
 			cands, err = fn(ctx, q)
 			if err == nil {
+				break
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
 				break
 			}
 			if attempt+1 >= cfg.MaxAttempts || !cfg.IsRetryable(ctx, err) {

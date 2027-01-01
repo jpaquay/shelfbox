@@ -490,7 +490,7 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 			}
 			return &SingleItemResult{Book: escBook, Triage: triage}, nil
 		}
-		if err == nil && escErr != nil && isNonRetryableVisionAuthErr(escErr) {
+		if escErr != nil && isNonRetryableVisionAuthErr(escErr) {
 			return &SingleItemResult{Triage: triage}, escErr
 		}
 	}

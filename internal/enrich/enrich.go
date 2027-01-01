@@ -648,6 +648,8 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 						cacheEntryCoverPath = downloaded
 						cacheEntryCoverURL = m.CoverURL
 					}
+				} else if isRetryableEnrichError(ctx, dlErr) {
+					hadTransientErr = true
 				}
 			}
 			if coverPath != "" && summary != "" {

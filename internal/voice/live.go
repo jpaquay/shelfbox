@@ -1382,6 +1382,8 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 			b.sessionCtx = nil
 			b.sessionCancel = nil
 			b.reconnecting = false
+			b.goAwayReconnects = 0
+			b.resumeHandle = ""
 			b.epoch++
 		}
 		b.mu.Unlock()
@@ -1445,10 +1447,19 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessio
 			b.mu.Lock()
 			isCurrent := b.conn == conn && b.epoch == epoch
 			reconnecting := b.reconnecting
+			var cancelToCall context.CancelFunc
 			if isCurrent {
 				b.conn = nil
+				if !reconnecting {
+					cancelToCall = b.sessionCancel
+					b.sessionCtx = nil
+					b.sessionCancel = nil
+				}
 			}
 			b.mu.Unlock()
+			if cancelToCall != nil {
+				cancelToCall()
+			}
 			if isCurrent && !reconnecting {
 				b.sendStatus("idle", "")
 			}
