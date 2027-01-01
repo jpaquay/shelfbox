@@ -104,8 +104,8 @@ type Server struct {
 	revocationStripes  [64]sync.Mutex
 	scanConfirmStripes [64]sync.Mutex
 	revocationCacheMu  sync.RWMutex
-	revocationEpoch   uint64
-	revocationCache   map[string]revocationCacheEntry
+	revocationEpoch    uint64
+	revocationCache    map[string]revocationCacheEntry
 
 	recentScanMu sync.Mutex
 	recentScans  map[string]recentScanEntry
