@@ -12,6 +12,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -33,14 +34,14 @@ const (
 
 var (
 	geminiKeyFormatRe       = regexp.MustCompile(`^AIza[A-Za-z0-9_-]{26,60}$`)
-	geminiKeyRedactRe       = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
+	geminiKeyRedactRe       = regexp.MustCompile(`AIza(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
 	oauthTokenRedactRe      = regexp.MustCompile(`ya29(?:\.|%2[eE])(?:[A-Za-z0-9_.-]|%2[dDeE]|%5[fF]){16,}`)
 	refreshTokenRedactRe    = regexp.MustCompile(`(?i)1(?://|%2f%2f)(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
 	bearerRedactRe          = regexp.MustCompile(`(?i)\bBearer(?:\s+|%20|\+)+(?:[A-Za-z0-9._~+/-]|%2[bBdDeEfF]|%5[fF]|%7[eE]){16,}(?:=|%3[dD])*`)
-	jwtRedactRe             = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	jwtRedactRe             = regexp.MustCompile(`eyJ(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}`)
 	sessionCookieRedactRe   = regexp.MustCompile(`(?i)\bshelfbox_session(?:=|%3d)(?:\\"(?:\\[^"\r\n;]|[^"\\\r\n;])+\\"|\\'(?:\\[^'\r\n;]|[^'\\\r\n;])+\\'|"(?:\\[^\r\n;]|[^"\\\r\n;])+"|'(?:\\[^\r\n;]|[^'\\\r\n;])+'|(?:\\["']|["'])?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>\\]+|\\[^"';\s,&)#\]}>][^;\s,"'&)#\]}>]*)`)
-	pemKeyRedactRe          = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	pemKeyTruncatedRedactRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)
+	pemKeyRedactRe          = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	pemKeyTruncatedRedactRe = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)
 )
 
 // KeyVault encrypts and decrypts per-user secrets (e.g. Gemini API keys) using
@@ -60,7 +61,7 @@ type KeyVault struct {
 // When required is true (multi-tenant / Firestore mode), an empty secret or
 // unencrypted stored secret is rejected.
 func NewKeyVault(secret string, required bool) (*KeyVault, error) {
-	secret = strings.TrimSpace(secret)
+	secret = strings.Trim(secret, " \t\r\n")
 	if secret == "" {
 		if required {
 			return nil, errors.New("KEY_ENCRYPTION_SECRET is required in firestore/firebase mode")
@@ -239,7 +240,7 @@ func Fingerprint(apiKey string) string {
 
 func hasControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}

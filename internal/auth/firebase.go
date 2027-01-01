@@ -189,7 +189,7 @@ func validateUID(uid string) bool {
 
 func hasControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}
@@ -714,9 +714,9 @@ func IsRequestHTTPS(r *http.Request) bool {
 	if len(values) != 1 || hasControlChar(values[0]) {
 		return false
 	}
-	proto := strings.TrimSpace(values[0])
+	proto := strings.Trim(values[0], " ")
 	if idx := strings.IndexByte(proto, ','); idx >= 0 {
-		proto = strings.TrimSpace(proto[:idx])
+		proto = strings.Trim(proto[:idx], " ")
 	}
 	return strings.EqualFold(proto, "https")
 }

@@ -36,7 +36,7 @@ const (
 
 func hasControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}
@@ -128,8 +128,35 @@ func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.DataDir) {
 		return errors.New("DATA_DIR contains invalid control characters")
 	}
+	if hasControlChar(cfg.CoversDir) {
+		return errors.New("COVERS_DIR contains invalid control characters")
+	}
+	if hasControlChar(cfg.ScansDir) {
+		return errors.New("SCANS_DIR contains invalid control characters")
+	}
 	if hasControlChar(cfg.DBPath) {
 		return errors.New("DB_PATH contains invalid control characters")
+	}
+	if hasControlChar(cfg.FirebaseProjectID) {
+		return errors.New("FIREBASE_PROJECT_ID contains invalid control characters")
+	}
+	if fbProjID := strings.TrimSpace(cfg.FirebaseProjectID); fbProjID != "" && strings.IndexFunc(fbProjID, unicode.IsSpace) >= 0 {
+		return errors.New("FIREBASE_PROJECT_ID contains invalid whitespace")
+	}
+	if hasControlChar(cfg.VertexProjectID) {
+		return errors.New("VERTEX_PROJECT_ID contains invalid control characters")
+	}
+	if vProjID := strings.TrimSpace(cfg.VertexProjectID); vProjID != "" && strings.IndexFunc(vProjID, unicode.IsSpace) >= 0 {
+		return errors.New("VERTEX_PROJECT_ID contains invalid whitespace")
+	}
+	if hasControlChar(cfg.VertexLocation) {
+		return errors.New("VERTEX_LOCATION contains invalid control characters")
+	}
+	if vLoc := strings.TrimSpace(cfg.VertexLocation); vLoc != "" && strings.IndexFunc(vLoc, unicode.IsSpace) >= 0 {
+		return errors.New("VERTEX_LOCATION contains invalid whitespace")
+	}
+	if hasControlChar(cfg.AIBackend) {
+		return fmt.Errorf("invalid AI_BACKEND %q (contains control characters)", crypto.RedactSecrets(cfg.AIBackend))
 	}
 	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
@@ -290,11 +317,13 @@ func run(ctx context.Context, cfg config.Config) error {
 		err   error
 	)
 	if storageBackend == "firestore" {
-		store, err = db.OpenFirestore(runCtx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
+		fsProjID := strings.TrimSpace(cfg.FirestoreProjectID)
+		fsDBID := strings.TrimSpace(cfg.FirestoreDatabaseID)
+		store, err = db.OpenFirestore(runCtx, fsProjID, fsDBID)
 		if err != nil {
 			return redactStartupErr("open firestore", err)
 		}
-		log.Printf("Using Firestore backend (project=%s database=%s)", cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
+		log.Printf("Using Firestore backend (project=%s database=%s)", fsProjID, fsDBID)
 	} else {
 		if err := os.MkdirAll(cfg.CoversDir, 0o750); err != nil {
 			return redactStartupErr("create covers dir", err)

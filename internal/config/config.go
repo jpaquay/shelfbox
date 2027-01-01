@@ -308,12 +308,12 @@ func Load() Config {
 	allowServerKey := getEnvBool("ALLOW_SERVER_GEMINI_KEY", true)
 
 	var allowedOrigins []string
-	if raw := strings.Trim(os.Getenv("ALLOWED_ORIGINS"), " \t"); raw != "" {
+	if raw := strings.Trim(os.Getenv("ALLOWED_ORIGINS"), " "); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
 			if hasControlChar(part) {
 				continue
 			}
-			if p := strings.Trim(part, " \t"); p != "" && strings.IndexFunc(p, unicode.IsSpace) < 0 {
+			if p := strings.Trim(part, " "); p != "" && strings.IndexFunc(p, unicode.IsSpace) < 0 {
 				allowedOrigins = append(allowedOrigins, p)
 			}
 		}
@@ -608,7 +608,7 @@ func boundedOrDefault(v, minVal, maxVal, fallback int) int {
 
 func hasControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}
@@ -690,7 +690,7 @@ func getEnvNoControl(key, fallback string) string {
 }
 
 func getEnvSecretNoControl(key string) string {
-	val := strings.TrimSpace(os.Getenv(key))
+	val := strings.Trim(os.Getenv(key), " \t\r\n")
 	if hasControlChar(val) {
 		return ""
 	}
