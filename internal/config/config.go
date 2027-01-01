@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -536,6 +537,9 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		return r == ',' || r == ';' || r == ' ' || r == '\t'
 	})
 	for _, entry := range entries {
+		if hasControlChar(entry) {
+			continue
+		}
 		parts := strings.Split(entry, ":")
 		if len(parts) < 3 || len(parts) > 4 {
 			continue
@@ -643,8 +647,15 @@ func normalizePublicBaseURL(raw string) string {
 	if scheme != "https" && scheme != "http" {
 		return ""
 	}
-	if port := u.Port(); port != "" && !isValidPort(port) {
-		return ""
+	if port := u.Port(); port != "" {
+		if !isValidPort(port) {
+			return ""
+		}
+		p, _ := strconv.Atoi(port)
+		if canonicalPort := strconv.Itoa(p); canonicalPort != port {
+			u.Host = net.JoinHostPort(u.Hostname(), canonicalPort)
+			return strings.TrimRight(u.String(), "/")
+		}
 	}
 	return s
 }

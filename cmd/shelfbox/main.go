@@ -55,6 +55,9 @@ func isValidPort(port string) bool {
 }
 
 func validateStartupConfig(cfg config.Config) error {
+	if hasControlChar(cfg.AuthMode) {
+		return fmt.Errorf("invalid AUTH_MODE %q (contains control characters)", cfg.AuthMode)
+	}
 	authMode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
 	if authMode == "" {
 		authMode = "none"
@@ -63,6 +66,9 @@ func validateStartupConfig(cfg config.Config) error {
 		return fmt.Errorf("invalid AUTH_MODE %q (expected none or firebase)", cfg.AuthMode)
 	}
 
+	if hasControlChar(cfg.StorageBackend) {
+		return fmt.Errorf("invalid STORAGE_BACKEND %q (contains control characters)", cfg.StorageBackend)
+	}
 	storageBackend := strings.ToLower(strings.TrimSpace(cfg.StorageBackend))
 	if storageBackend == "" {
 		storageBackend = "sqlite"
@@ -104,6 +110,10 @@ func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler)
 	host := strings.TrimSpace(cfg.Host)
 	if host == "" || hasControlChar(cfg.Host) {
 		host = config.DefaultHost
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		if ip := net.ParseIP(host[1 : len(host)-1]); ip != nil && ip.To4() == nil {
+			host = host[1 : len(host)-1]
+		}
 	}
 	port := strings.TrimSpace(cfg.Port)
 	if hasControlChar(cfg.Port) || !isValidPort(port) {
@@ -203,6 +213,10 @@ func resumePendingEnrichment(ctx context.Context, wg *sync.WaitGroup, store db.S
 	}()
 }
 
+func redactStartupErr(prefix string, err error) error {
+	return fmt.Errorf("%s: %s", prefix, crypto.RedactSecrets(err.Error()))
+}
+
 func run(ctx context.Context, cfg config.Config) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -232,19 +246,19 @@ func run(ctx context.Context, cfg config.Config) error {
 	if storageBackend == "firestore" {
 		store, err = db.OpenFirestore(runCtx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
 		if err != nil {
-			return fmt.Errorf("open firestore: %w", err)
+			return redactStartupErr("open firestore", err)
 		}
 		log.Printf("Using Firestore backend (project=%s database=%s)", cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
 	} else {
 		if err := os.MkdirAll(cfg.CoversDir, 0o750); err != nil {
-			return fmt.Errorf("create covers dir: %w", err)
+			return redactStartupErr("create covers dir", err)
 		}
 		if err := os.MkdirAll(cfg.ScansDir, 0o750); err != nil {
-			return fmt.Errorf("create scans dir: %w", err)
+			return redactStartupErr("create scans dir", err)
 		}
 		store, err = db.Open(runCtx, cfg.DBPath)
 		if err != nil {
-			return fmt.Errorf("open sqlite db: %w", err)
+			return redactStartupErr("open sqlite db", err)
 		}
 		log.Printf("Using SQLite backend (db=%s)", cfg.DBPath)
 	}
@@ -254,7 +268,7 @@ func run(ctx context.Context, cfg config.Config) error {
 	if cfg.GCSBucket != "" {
 		gcsBlobs, gErr := blob.NewGCSStore(runCtx, cfg.GCSBucket)
 		if gErr != nil {
-			return fmt.Errorf("open gcs blob store: %w", gErr)
+			return redactStartupErr("open gcs blob store", gErr)
 		}
 		blobs = gcsBlobs
 		log.Printf("Using GCS media bucket (gs://%s)", cfg.GCSBucket)
@@ -266,7 +280,7 @@ func run(ctx context.Context, cfg config.Config) error {
 	serverTarget, tErr := aiclient.ResolveServer(cfg.AIBackend, cfg.GeminiAPIKey, cfg.VertexProjectID, cfg.VertexLocation)
 	if tErr != nil {
 		if !errors.Is(tErr, aiclient.ErrNoBackendConfigured) {
-			return fmt.Errorf("AI backend config error: %w", tErr)
+			return redactStartupErr("AI backend config error", tErr)
 		}
 		log.Printf("No server AI backend configured (users must connect their own Gemini API key in Settings)")
 	} else {
@@ -302,7 +316,7 @@ func run(ctx context.Context, cfg config.Config) error {
 
 	srv, sErr := api.NewServerWithError(cfg, store, analyzer, enricher, web.Assets, blobs)
 	if sErr != nil {
-		return fmt.Errorf("server init error: %w", sErr)
+		return redactStartupErr("server init error", sErr)
 	}
 
 	// Keep HTTP BaseContext alive during graceful shutdown drain; cancel it only after run() exits.
@@ -312,7 +326,7 @@ func run(ctx context.Context, cfg config.Config) error {
 	httpServer := newHTTPServer(httpBaseCtx, cfg, srv.Handler())
 	ln, err := net.Listen("tcp", httpServer.Addr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", httpServer.Addr, err)
+		return redactStartupErr("listen "+httpServer.Addr, err)
 	}
 
 	log.Printf("ShelfBox listening on http://%s (backend=%s auth=%s)", httpServer.Addr, storageBackend, authMode)
@@ -325,6 +339,6 @@ func main() {
 	err := run(ctx, cfg)
 	stop()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(crypto.RedactSecrets(err.Error()))
 	}
 }

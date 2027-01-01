@@ -229,8 +229,11 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return nil, errors.New("invalid JWT header JSON")
 	}
+	if hdr.Alg != "RS256" || len(hdr.Kid) > maxJWTKidLen || hasControlChar(hdr.Kid) {
+		return nil, errors.New("unsupported JWT algorithm or invalid kid")
+	}
 	kid := strings.TrimSpace(hdr.Kid)
-	if hdr.Alg != "RS256" || kid == "" || len(kid) > maxJWTKidLen || hasControlChar(kid) {
+	if kid == "" {
 		return nil, errors.New("unsupported JWT algorithm or invalid kid")
 	}
 
@@ -275,6 +278,9 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	expectedIss := "https://securetoken.google.com/" + projectID
 	if subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(expectedIss)) != 1 {
 		return nil, fmt.Errorf("invalid issuer %q", claims.Iss)
+	}
+	if hasControlChar(claims.Sub) || hasControlChar(claims.UserID) {
+		return nil, errors.New("invalid or missing subject uid")
 	}
 	sub := strings.TrimSpace(claims.Sub)
 	userID := strings.TrimSpace(claims.UserID)
@@ -443,8 +449,11 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 	now := v.now()
 	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
 	for rawKid, pemStr := range rawMap {
+		if len(rawKid) > maxJWTKidLen || hasControlChar(rawKid) {
+			continue
+		}
 		kid := strings.TrimSpace(rawKid)
-		if kid == "" || len(kid) > maxJWTKidLen || hasControlChar(kid) {
+		if kid == "" {
 			continue
 		}
 		block, _ := pem.Decode([]byte(pemStr))
