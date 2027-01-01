@@ -153,9 +153,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10))
-			if err == nil {
-				s.invalidateRevocationCache(user.UID)
-			}
+			s.invalidateRevocationCache(user.UID)
 			revMu.Unlock()
 			if err != nil {
 				log.Printf("auth logout session revocation persist failed: %v", crypto.RedactSecrets(err.Error()))

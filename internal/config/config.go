@@ -632,11 +632,11 @@ func normalizePublicBaseURL(raw string) string {
 		return ""
 	}
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if s == "" || strings.ContainsAny(s, " \t") {
+	if s == "" || strings.ContainsAny(s, " \t\\") {
 		return ""
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)

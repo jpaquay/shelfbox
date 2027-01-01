@@ -223,31 +223,43 @@ func clientIPFromRequest(r *http.Request) string {
 		return ""
 	}
 	// Walk X-Forwarded-For right-to-left only when the immediate peer is a trusted proxy
-	// (Cloud Run / GFE / private ingress), preventing direct-client XFF spoofing.
+	// (Cloud Run / GFE / private ingress), preventing direct-client XFF spoofing and
+	// avoiding full header joining/splitting allocations on oversized headers.
 	if isTrustedProxyRemoteAddr(r.RemoteAddr) {
 		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
-			xff := strings.TrimSpace(strings.Join(vals, ","))
-			if xff != "" {
-				parts := strings.Split(xff, ",")
-				var fallback string
-				hops := 0
-				for i := len(parts) - 1; i >= 0 && hops < maxXFFHops; i-- {
+			var fallback string
+			hops := 0
+			for vi := len(vals) - 1; vi >= 0 && hops < maxXFFHops; vi-- {
+				rem := strings.TrimSpace(vals[vi])
+				if rem == "" {
+					continue
+				}
+				for hops < maxXFFHops {
+					var raw string
+					if idx := strings.LastIndexByte(rem, ','); idx >= 0 {
+						raw = strings.TrimSpace(rem[idx+1:])
+						rem = rem[:idx]
+					} else {
+						raw = strings.TrimSpace(rem)
+						rem = ""
+					}
 					hops++
-					raw := strings.TrimSpace(parts[i])
 					ip := net.ParseIP(raw)
-					if ip == nil || ip.IsUnspecified() {
-						continue
+					if ip != nil && !ip.IsUnspecified() {
+						if fallback == "" {
+							fallback = normalizeClientIP(ip)
+						}
+						if !isNonPublicClientIP(ip) {
+							return normalizeClientIP(ip)
+						}
 					}
-					if fallback == "" {
-						fallback = normalizeClientIP(ip)
-					}
-					if !isNonPublicClientIP(ip) {
-						return normalizeClientIP(ip)
+					if rem == "" {
+						break
 					}
 				}
-				if fallback != "" {
-					return fallback
-				}
+			}
+			if fallback != "" {
+				return fallback
 			}
 		}
 	}

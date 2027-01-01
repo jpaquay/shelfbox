@@ -106,6 +106,9 @@ func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler)
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if handler == nil {
+		handler = http.NewServeMux()
+	}
 	return &http.Server{
 		Addr:              net.JoinHostPort(host, port),
 		Handler:           handler,
@@ -293,7 +296,11 @@ func run(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("server init error: %w", sErr)
 	}
 
-	httpServer := newHTTPServer(runCtx, cfg, srv.Handler())
+	// Keep HTTP BaseContext alive during graceful shutdown drain; cancel it only after run() exits.
+	httpBaseCtx, cancelHTTPBase := context.WithCancel(context.Background())
+	defer cancelHTTPBase()
+
+	httpServer := newHTTPServer(httpBaseCtx, cfg, srv.Handler())
 	ln, err := net.Listen("tcp", httpServer.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", httpServer.Addr, err)
