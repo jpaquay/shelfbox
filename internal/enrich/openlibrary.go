@@ -89,7 +89,10 @@ func (c *OpenLibraryClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 	}
 
 	cands, err := c.searchDocs(ctx, base, coverBase, q)
-	if len(cands) == 0 && err == nil && isbnErr != nil && isRetryableEnrichError(ctx, isbnErr) {
+	if ctxErr := ctx.Err(); ctxErr != nil && len(cands) == 0 {
+		return nil, ctxErr
+	}
+	if len(cands) == 0 && isbnErr != nil && isRetryableEnrichError(ctx, isbnErr) && (err == nil || !isRetryableEnrichError(ctx, err)) {
 		return nil, isbnErr
 	}
 	return cands, err

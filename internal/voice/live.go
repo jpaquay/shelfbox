@@ -775,6 +775,8 @@ type liveBridge struct {
 	epoch            uint64
 	activeVoice      string
 	activeRoute      string
+	activeTarget     aiclient.Target
+	activeKeySource  string
 	resumeHandle     string
 	reconnecting     bool
 	goAwayReconnects int
@@ -871,7 +873,7 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 		b.mu.Unlock()
 		return fmt.Errorf("bridge closed")
 	}
-	if b.conn != nil && !b.reconnecting && b.activeVoice == voice {
+	if b.conn != nil && !b.reconnecting && b.activeVoice == voice && b.activeTarget == b.target && b.activeKeySource == b.keySource {
 		b.activeRoute = route
 		b.mu.Unlock()
 		b.sendStatus("ready", voice)
@@ -883,11 +885,12 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	b.reconnecting = false
 	b.goAwayReconnects = 0
 	b.epoch++
-	if b.activeVoice != voice {
+	if b.activeVoice != voice || b.activeTarget != b.target || b.activeKeySource != b.keySource {
 		b.resumeHandle = ""
 	}
 	resumeHandle := b.resumeHandle
 	target := b.target
+	keySource := b.keySource
 	parentCtx := b.userCtx
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -942,6 +945,8 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	b.conn = newConn
 	b.activeVoice = voice
 	b.activeRoute = route
+	b.activeTarget = target
+	b.activeKeySource = keySource
 	epoch := b.epoch
 	b.wg.Add(1)
 	b.mu.Unlock()
@@ -1419,6 +1424,8 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	}
 	oldConn := b.conn
 	b.conn = newConn
+	b.activeTarget = target
+	b.activeKeySource = keySource
 	b.reconnecting = false
 	b.epoch++
 	newEpoch := b.epoch
@@ -1478,8 +1485,14 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessio
 			continue
 		}
 
-		if sru := msg.SessionResumptionUpdate; sru != nil && sru.NewHandle != "" && (sru.Resumable == nil || *sru.Resumable) {
-			if isValidResumeHandle(sru.NewHandle) {
+		if sru := msg.SessionResumptionUpdate; sru != nil {
+			if sru.Resumable != nil && !*sru.Resumable {
+				b.mu.Lock()
+				if b.epoch == epoch {
+					b.resumeHandle = ""
+				}
+				b.mu.Unlock()
+			} else if sru.NewHandle != "" && isValidResumeHandle(sru.NewHandle) {
 				b.mu.Lock()
 				if b.epoch == epoch {
 					b.resumeHandle = sru.NewHandle

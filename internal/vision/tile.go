@@ -460,7 +460,10 @@ func isRetryableTileError(parentCtx context.Context, err error) bool {
 		return isRetryableHTTPStatus(genaiErrPtr.Code)
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "status 429") ||
+	return strings.Contains(lower, "status 408") ||
+		strings.Contains(lower, "http 408") ||
+		strings.Contains(lower, "request timeout") ||
+		strings.Contains(lower, "status 429") ||
 		strings.Contains(lower, "status 503") ||
 		strings.Contains(lower, "status 502") ||
 		strings.Contains(lower, "status 504") ||
@@ -794,6 +797,9 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 	if workers < 1 {
 		workers = 1
 	}
+	tileCtx, cancelTiles := context.WithCancel(ctx)
+	defer cancelTiles()
+
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	var progMu sync.Mutex
@@ -869,7 +875,10 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 		wg.Add(1)
 		go func(idx int, tp tilePlan) {
 			defer wg.Done()
-			if err := ctx.Err(); err != nil {
+			if err := tileCtx.Err(); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
 				results[idx] = tileRes{err: err}
 				progMu.Lock()
 				completedTiles++
@@ -881,8 +890,12 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
-				results[idx] = tileRes{err: ctx.Err()}
+			case <-tileCtx.Done():
+				err := tileCtx.Err()
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
+				results[idx] = tileRes{err: err}
 				progMu.Lock()
 				completedTiles++
 				failedTiles++
@@ -890,7 +903,10 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Unlock()
 				return
 			}
-			if err := ctx.Err(); err != nil {
+			if err := tileCtx.Err(); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
 				results[idx] = tileRes{err: err}
 				progMu.Lock()
 				completedTiles++
@@ -910,13 +926,16 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Unlock()
 				return
 			}
-			outText, retries, err := g.executeTileWithRetry(ctx, tilePrompt, cropBytes, apiKey, readerModel, res, func() {
+			outText, retries, err := g.executeTileWithRetry(tileCtx, tilePrompt, cropBytes, apiKey, readerModel, res, func() {
 				progMu.Lock()
 				retriedTiles++
 				enqueueReadingLocked()
 				progMu.Unlock()
 			})
 			if err != nil {
+				if isNonRetryableVisionAuthErr(err) {
+					cancelTiles()
+				}
 				results[idx] = tileRes{retries: retries, err: err}
 				progMu.Lock()
 				completedTiles++
@@ -946,10 +965,14 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 	failedCount := 0
 	totalRetries := 0
 	var firstErr error
+	var firstAuthErr error
 	for i, r := range results {
 		totalRetries += r.retries
 		if r.err != nil {
 			failedCount++
+			if firstAuthErr == nil && isNonRetryableVisionAuthErr(r.err) {
+				firstAuthErr = r.err
+			}
 			if firstErr == nil {
 				firstErr = r.err
 			}
@@ -992,6 +1015,14 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				FailedTiles: failedCount,
 				TileRetries: totalRetries,
 			}, ctxErr
+		}
+		if firstAuthErr != nil {
+			return &ScanResult{
+				Triage:      triage,
+				TileCount:   len(tiles),
+				FailedTiles: failedCount,
+				TileRetries: totalRetries,
+			}, firstAuthErr
 		}
 		if firstErr != nil {
 			return &ScanResult{
