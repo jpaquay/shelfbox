@@ -190,38 +190,6 @@ func checkNoSymlinkComponents(root *os.Root, rel string) error {
 	return nil
 }
 
-// openRegularFile rejects symlinks and non-regular files (such as FIFOs) before calling
-// root.Open so named pipes cannot block Open, then re-checks the opened fd via f.Stat.
-func openRegularFile(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return nil, nil, err
-	}
-	linfo, err := root.Lstat(rel)
-	if err != nil {
-		return nil, nil, err
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, nil, errors.New("blob path contains symlink")
-	}
-	if !linfo.Mode().IsRegular() {
-		return nil, nil, errors.New("blob is not a regular file")
-	}
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, errors.New("blob is not a regular file")
-	}
-	return f, info, nil
-}
-
 func randomTempSuffix() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -306,13 +274,8 @@ func (l *LocalStore) Get(ctx context.Context, kind, filename string) ([]byte, st
 	if err != nil {
 		return nil, "", err
 	}
-	root, err := l.openRoot()
-	if err != nil {
-		return nil, "", err
-	}
-	defer root.Close()
 
-	f, info, err := openRegularFile(root, rel)
+	f, info, err := openRegularFileAt(l.dataDir, rel)
 	if err != nil {
 		return nil, "", err
 	}
@@ -340,13 +303,8 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	if err != nil {
 		return BlobMeta{}, err
 	}
-	root, err := l.openRoot()
-	if err != nil {
-		return BlobMeta{}, err
-	}
-	defer root.Close()
 
-	f, info, err := openRegularFile(root, rel)
+	f, info, err := openRegularFileAt(l.dataDir, rel)
 	if err != nil {
 		return BlobMeta{}, err
 	}
@@ -386,13 +344,8 @@ func (l *LocalStore) OpenReader(ctx context.Context, kind, filename string) (io.
 	if err != nil {
 		return nil, BlobMeta{}, err
 	}
-	root, err := l.openRoot()
-	if err != nil {
-		return nil, BlobMeta{}, err
-	}
-	defer root.Close()
 
-	f, info, err := openRegularFile(root, rel)
+	f, info, err := openRegularFileAt(l.dataDir, rel)
 	if err != nil {
 		return nil, BlobMeta{}, err
 	}

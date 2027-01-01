@@ -175,7 +175,7 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 	if len(data) > maxBlobReadBytes {
 		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	}
-	ct := strings.TrimSpace(r.Attrs.ContentType)
+	ct := sanitizeGCSContentType(r.Attrs.ContentType)
 	if ct == "" {
 		ct = http.DetectContentType(data)
 	}
@@ -217,7 +217,7 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 		etag = strconv.FormatInt(attrs.Generation, 10)
 	}
 	return BlobMeta{
-		ContentType: strings.TrimSpace(attrs.ContentType),
+		ContentType: sanitizeGCSContentType(attrs.ContentType),
 		Size:        attrs.Size,
 		ETag:        etag,
 	}, nil
@@ -243,7 +243,7 @@ func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.Re
 		}
 		return nil, BlobMeta{}, err
 	}
-	ct := strings.TrimSpace(r.Attrs.ContentType)
+	ct := sanitizeGCSContentType(r.Attrs.ContentType)
 	size := r.Attrs.Size
 	limitMsg := fmt.Sprintf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	if size > maxBlobReadBytes {
@@ -266,8 +266,12 @@ func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.Re
 		return nil, BlobMeta{}, readErr
 	}
 	ct = http.DetectContentType(hdr[:n])
+	var bodyReader io.Reader = bytes.NewReader(hdr[:n])
+	if readErr == nil {
+		bodyReader = io.MultiReader(bodyReader, r)
+	}
 	rc := &boundedReadCloser{
-		r:         io.MultiReader(bytes.NewReader(hdr[:n]), r),
+		r:         bodyReader,
 		c:         r,
 		remaining: maxBlobReadBytes,
 		errMsg:    limitMsg,
@@ -322,6 +326,15 @@ func isValidGCSContentType(ct string) bool {
 		}
 	}
 	return true
+}
+
+func sanitizeGCSContentType(ct string) string {
+	// Validate before TrimSpace so control characters like \u0085 (NEL) or \r/\n
+	// cannot be stripped away into an apparently valid content type.
+	if !isValidGCSContentType(ct) {
+		return ""
+	}
+	return strings.TrimSpace(ct)
 }
 
 // Close closes the underlying GCS client.
