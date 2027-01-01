@@ -351,14 +351,14 @@ func Load() Config {
 		FirebaseAPIKey:               getEnvNoControl("FIREBASE_API_KEY", ""),
 		FirebaseAuthDomain:           getEnvNoControl("FIREBASE_AUTH_DOMAIN", ""),
 		FirebaseAppID:                getEnvNoControl("FIREBASE_APP_ID", ""),
-		SessionSecret:                strings.TrimSpace(os.Getenv("SESSION_SECRET")),
-		KeyEncryptionSecret:          strings.TrimSpace(os.Getenv("KEY_ENCRYPTION_SECRET")),
+		SessionSecret:                getEnvSecretNoControl("SESSION_SECRET"),
+		KeyEncryptionSecret:          getEnvSecretNoControl("KEY_ENCRYPTION_SECRET"),
 		PublicBaseURL:                normalizePublicBaseURL(os.Getenv("PUBLIC_BASE_URL")),
 		AllowedOrigins:               allowedOrigins,
 		AIBackend:                    aiBackend,
 		VertexProjectID:              vertexProj,
 		VertexLocation:               vertexLoc,
-		GeminiAPIKey:                 strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiAPIKey:                 getEnvSecretNoControl("GEMINI_API_KEY"),
 		AllowServerGeminiKey:         allowServerKey,
 		StarterScanLimit:             getEnvInt("STARTER_SCAN_LIMIT", 5, 0, 1000),
 		StarterVoiceLimit:            getEnvInt("STARTER_VOICE_LIMIT", 5, 0, 1000),
@@ -636,7 +636,7 @@ func normalizePublicBaseURL(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(s, "?#") || strings.HasSuffix(u.Host, ":") {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -657,6 +657,14 @@ func getEnvNoControl(key, fallback string) string {
 	val := strings.TrimSpace(raw)
 	if val == "" {
 		return fallback
+	}
+	return val
+}
+
+func getEnvSecretNoControl(key string) string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if hasControlChar(val) {
+		return ""
 	}
 	return val
 }

@@ -87,6 +87,12 @@ func validateStartupConfig(cfg config.Config) error {
 	if err := auth.ValidateSessionSecret(authMode, cfg.SessionSecret); err != nil {
 		return err
 	}
+	if hasControlChar(cfg.SessionSecret) {
+		return errors.New("SESSION_SECRET contains invalid control characters")
+	}
+	if hasControlChar(cfg.KeyEncryptionSecret) {
+		return errors.New("KEY_ENCRYPTION_SECRET contains invalid control characters")
+	}
 	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
 		return vErr
@@ -102,6 +108,9 @@ func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler)
 	port := strings.TrimSpace(cfg.Port)
 	if hasControlChar(cfg.Port) || !isValidPort(port) {
 		port = config.DefaultPort
+	} else {
+		p, _ := strconv.Atoi(port)
+		port = strconv.Itoa(p)
 	}
 	if ctx == nil {
 		ctx = context.Background()
