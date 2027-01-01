@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -171,24 +172,35 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "failed to secure API key")
 				return
 			}
+			uid := db.UserIDFromContext(r.Context())
+			if uid == "" {
+				uid = db.DefaultUserID
+			}
+			uidMu := s.userQuotaLock(uid)
+			uidMu.Lock()
 			if err := s.Store.SetSetting(r.Context(), settingGeminiKey, encKey); err != nil {
+				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
 			}
 			if err := s.Store.SetSetting(r.Context(), settingGeminiFingerprint, crypto.Fingerprint(rawKey)); err != nil {
+				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
 			}
 			if err := s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid"); err != nil {
+				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
 			}
 			// Always overwrite gemini_key_tier (clearing to "" when unverified) so stale
 			// tier metadata from a previous key never persists across key rotation.
 			if err := s.Store.SetSetting(r.Context(), settingGeminiTier, tier); err != nil {
+				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
 			}
+			uidMu.Unlock()
 		}
 	}
 	if autoVisionModel != "" {
@@ -259,25 +271,48 @@ func (s *Server) handleTestAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	res := vision.ProbeGeminiAPIKey(r.Context(), key, s.ProbeBaseURL)
 	if usingSaved {
-		if res.Valid {
-			_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid")
-			if res.Tier != "" {
-				_ = s.Store.SetSetting(r.Context(), settingGeminiTier, res.Tier)
-			}
-		} else if res.Code == "INVALID_KEY" || res.Code == "KEY_RESTRICTED" {
-			_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "invalid")
+		uid := db.UserIDFromContext(r.Context())
+		if uid == "" {
+			uid = db.DefaultUserID
 		}
+		uidMu := s.userQuotaLock(uid)
+		uidMu.Lock()
+		matchesSaved := false
+		if curKey, kErr := s.Store.GetSetting(r.Context(), settingGeminiKey); kErr == nil && strings.TrimSpace(curKey) != "" {
+			if plain, dErr := s.decryptUserAPIKey(r.Context(), curKey); dErr == nil && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(plain)), []byte(key)) == 1 {
+				matchesSaved = true
+			}
+		}
+		if matchesSaved {
+			if res.Valid {
+				_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid")
+				if res.Tier != "" {
+					_ = s.Store.SetSetting(r.Context(), settingGeminiTier, res.Tier)
+				}
+			} else if res.Code == "INVALID_KEY" || res.Code == "KEY_RESTRICTED" {
+				_ = s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "invalid")
+			}
+		}
+		uidMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	uidMu := s.userQuotaLock(uid)
+	uidMu.Lock()
 	for _, k := range []string{settingGeminiKey, settingGeminiFingerprint, settingGeminiTier, settingGeminiKeyStatus} {
 		if err := s.Store.SetSetting(r.Context(), k, ""); err != nil {
+			uidMu.Unlock()
 			writeStoreError(w, err)
 			return
 		}
 	}
+	uidMu.Unlock()
 	s.handleGetSettings(w, r)
 }
 
@@ -616,7 +651,7 @@ func (s *Server) handleQuickIdentify(w http.ResponseWriter, r *http.Request) {
 		detected, err = s.Vision.IdentifySingleItem(r.Context(), imageBytes, mimeType, apiKey, visionModel)
 	}
 	if err != nil {
-		if s.markUserKeyInvalidIfAuthError(r.Context(), keySource, err) {
+		if s.markUserKeyInvalidIfMatching(r.Context(), keySource, apiKey, err) {
 			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
 			return
 		}

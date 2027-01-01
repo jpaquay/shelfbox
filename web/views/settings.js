@@ -59,6 +59,8 @@ export async function renderSettings(container, signal) {
       : t('settings.backendSqliteLocal');
   }
 
+  const keyUnreadable = quota.user_key_status === 'unreadable';
+  const keyNeedsFix = quota.user_key_status === 'invalid' || keyUnreadable;
   const vaultCard = quota.has_user_key ? `
     <div class="byok-card">
       <div class="byok-card-head">
@@ -70,9 +72,9 @@ export async function renderSettings(container, signal) {
         </div>
         ${renderQuotaPill(quota)}
       </div>
-      ${quota.user_key_status === 'invalid' ? `
+      ${keyNeedsFix ? `
         <div class="byok-banner danger settings-invalid-banner">
-          <span>${esc(t('settings.vaultInvalidBanner'))}</span>
+          <span>${esc(keyUnreadable ? t('byok.reasonKeyUnreadableBody') : t('settings.vaultInvalidBanner'))}</span>
         </div>
       ` : ''}
       <div class="row-actions settings-card-actions">
@@ -207,7 +209,7 @@ export async function renderSettings(container, signal) {
 
   document.getElementById('btn-open-byok-wizard')?.addEventListener('click', () => {
     openByokWizard({
-      reason: quota.user_key_status === 'invalid' ? 'USER_KEY_INVALID' : '',
+      reason: keyUnreadable ? 'USER_KEY_UNREADABLE' : (quota.user_key_status === 'invalid' ? 'USER_KEY_INVALID' : ''),
       onConnected: () => { if (!signal?.aborted) renderSettings(container, signal); },
     });
   });

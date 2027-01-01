@@ -528,7 +528,9 @@ async function renderUploadView(container, signal) {
 
   const hasAI = Boolean(safeSettings.has_api_key || quota.server_key_available || quota.has_user_key);
   const demo = isDemoMode();
-  const needsSetup = !demo && (!hasAI || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit));
+  const keyUnreadable = quota.user_key_status === 'unreadable';
+  const keyNeedsFix = quota.user_key_status === 'invalid' || keyUnreadable;
+  const needsSetup = !demo && (!hasAI || keyNeedsFix || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit));
   const safeLocations = Array.isArray(state.locations) ? state.locations : [];
 
   container.innerHTML = `
@@ -538,9 +540,9 @@ async function renderUploadView(container, signal) {
           <h1 class="page-heading">${esc(t('scan.landingTitle'))}</h1>
           <div class="scan-landing-badges">
             ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : renderQuotaPill(quota)}
-            ${!demo && ((!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid') ? `
+            ${!demo && ((!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || keyNeedsFix) ? `
               <button type="button" class="btn btn-sm btn-secondary" id="scan-btn-byok">
-                ${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}
+                ${esc(keyNeedsFix ? t('voice.fixKey') : t('voice.connectKey'))}
               </button>
             ` : ''}
           </div>
@@ -548,9 +550,9 @@ async function renderUploadView(container, signal) {
         <p class="muted">${esc(demo ? t('demo.readOnlyError') : t('scan.landingDesc'))}</p>
 
         ${needsSetup ? `
-          <div class="byok-banner ${quota.user_key_status === 'invalid' ? 'danger' : 'warn'}">
+          <div class="byok-banner ${keyNeedsFix ? 'danger' : 'warn'}">
             <div>
-              <strong>${esc(quota.user_key_status === 'invalid' ? t('scan.keyRejected') : t('scan.keyRequired'))}</strong>
+              <strong>${esc(keyUnreadable ? t('byok.reasonKeyUnreadableTitle') : (quota.user_key_status === 'invalid' ? t('scan.keyRejected') : t('scan.keyRequired')))}</strong>
               <span class="scan-setup-hint">${esc(t('scan.connectKeyShort'))}</span>
             </div>
             <button type="button" class="btn btn-sm btn-primary" id="scan-banner-byok">${esc(t('scan.guidedSetup'))}</button>
@@ -747,9 +749,11 @@ async function renderUploadView(container, signal) {
   };
 
   const openWizardForScan = () => {
-    const r = quota.user_key_status === 'invalid'
-      ? 'USER_KEY_INVALID'
-      : (!quota.has_user_key && !quota.unlimited && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
+    const r = keyUnreadable
+      ? 'USER_KEY_UNREADABLE'
+      : (quota.user_key_status === 'invalid'
+        ? 'USER_KEY_INVALID'
+        : (!quota.has_user_key && !quota.unlimited && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit ? 'STARTER_QUOTA_EXCEEDED' : ''));
     openByokWizard({ reason: r, onConnected: () => { if (!signal?.aborted) renderUploadView(container, signal); } });
   };
   document.getElementById('scan-btn-byok')?.addEventListener('click', openWizardForScan);

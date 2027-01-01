@@ -412,7 +412,7 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 			_ = s.Store.SetScanProgress(persistCtx, sess.ID, string(rawProg))
 		}
 		_, _ = s.Store.SaveScanResults(persistCtx, sess.ID, "failed", crypto.RedactSecrets(err.Error()), nil)
-		if s.markUserKeyInvalidIfAuthError(persistCtx, keySource, err) {
+		if s.markUserKeyInvalidIfMatching(persistCtx, keySource, apiKey, err) {
 			respondScanErr(http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
 			return
 		}
@@ -680,8 +680,16 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 	if s.Enrich != nil && (item.CoverPath == "" || item.Summary == "") {
 		if in.CoverSourceURL != "" && in.Summary != "" {
 			if cp, dlErr := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, in.CoverSourceURL); dlErr == nil {
-				_ = s.Store.SetItemCover(r.Context(), item.ID, cp, in.CoverSourceURL)
-				if refreshed, err := s.Store.GetItem(r.Context(), item.ID); err == nil {
+				if sErr := s.Store.SetItemCover(r.Context(), item.ID, cp, in.CoverSourceURL); sErr != nil {
+					if s.Blobs != nil && cp != "" && !strings.HasPrefix(cp, "shared:") && cp != item.CoverPath {
+						if base := filepath.Base(cp); isSafeBlobFilename(base) {
+							cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+							_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, base)
+							cancelCleanup()
+						}
+					}
+					s.Enrich.Enqueue(r.Context(), item.ID)
+				} else if refreshed, err := s.Store.GetItem(r.Context(), item.ID); err == nil {
 					item = refreshed
 				}
 			} else {
@@ -1106,6 +1114,12 @@ func (s *Server) handleAddScanCandidate(w http.ResponseWriter, r *http.Request) 
 		len(body.ISBN) > maxItemCodeLen {
 		writeError(w, http.StatusBadRequest, "candidate field exceeds max length")
 		return
+	}
+	for _, f := range []string{body.Title, body.SeriesName, body.VolumeNumber, body.Authors, body.Publisher, body.ItemType, body.Language, body.ISBN} {
+		if hasInvalidUTF8OrNUL(f) {
+			writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
+			return
+		}
 	}
 	if !isValidBox2D(body.Box2D) {
 		writeError(w, http.StatusBadRequest, "invalid box_2d bounds")
