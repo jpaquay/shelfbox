@@ -30,6 +30,9 @@ type KeyProbeResult struct {
 // ProbeGeminiAPIKey tests apiKey live against gemini-4-helium (Free+Paid) and gemini-4-neon (Paid only).
 // Optional baseURL overrides the Gemini API host for offline unit tests.
 func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) KeyProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	apiKey = strings.TrimSpace(apiKey)
 	if err := crypto.ValidateGeminiKeyFormat(apiKey); err != nil {
 		return KeyProbeResult{
@@ -99,6 +102,9 @@ func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) Ke
 }
 
 func probeModel(ctx context.Context, client *http.Client, host, apiKey, model string) (int, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	payload := []byte(`{"contents":[{"parts":[{"text":"OK"}]}],"generationConfig":{"maxOutputTokens":2}}`)
 	endpoint := host + "/v1beta/models/" + model + ":generateContent"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))

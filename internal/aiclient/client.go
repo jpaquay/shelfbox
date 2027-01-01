@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"google.golang.org/genai"
@@ -181,18 +182,18 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 			}
 			if ro.InitialDelay != nil {
 				d := *ro.InitialDelay
-				if d < 0 {
+				if math.IsNaN(d) || d < 0 {
 					d = 0
-				} else if d > maxClientRetryDelaySec {
+				} else if math.IsInf(d, 1) || d > maxClientRetryDelaySec {
 					d = maxClientRetryDelaySec
 				}
 				ro.InitialDelay = &d
 			}
 			if ro.MaxDelay != nil {
 				d := *ro.MaxDelay
-				if d < 0 {
+				if math.IsNaN(d) || d < 0 {
 					d = 0
-				} else if d > maxClientRetryDelaySec {
+				} else if math.IsInf(d, 1) || d > maxClientRetryDelaySec {
 					d = maxClientRetryDelaySec
 				}
 				ro.MaxDelay = &d
@@ -239,7 +240,7 @@ func (t Target) ModelResource(model string) string {
 		return VertexModelResource(t.Project, t.EffectiveLocation(), model)
 	}
 	m := cleanModelID(model)
-	if m == "" || strings.ContainsAny(m, "/\\?#") {
+	if !isCleanPathSegment(m) {
 		return ""
 	}
 	return "models/" + m
@@ -309,10 +310,22 @@ func VertexModelResource(project, location, model string) string {
 		raw = rest[pubIdx+len("/publishers/google/models/"):]
 	}
 	m := cleanModelID(raw)
-	if proj == "" || m == "" || strings.ContainsAny(m, "/\\?#") {
+	if !isCleanPathSegment(proj) || !isCleanPathSegment(m) {
 		return ""
 	}
 	return fmt.Sprintf("projects/%s/locations/%s/publishers/google/models/%s", proj, loc, m)
+}
+
+func isCleanPathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\?#") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func cleanModelID(model string) string {

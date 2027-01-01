@@ -122,6 +122,12 @@ func NewService(cfg Config, store db.Store) *Service {
 }
 
 func (s *Service) resolveTarget(ctx context.Context) (aiclient.Target, bool) {
+	if s == nil {
+		return aiclient.Target{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.cfg.ResolveTarget != nil {
 		return s.cfg.ResolveTarget(ctx)
 	}
@@ -142,6 +148,12 @@ func (s *Service) resolveTarget(ctx context.Context) (aiclient.Target, bool) {
 }
 
 func (s *Service) reserveTarget(ctx context.Context, r *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
+	if s == nil {
+		return aiclient.Target{}, "", nil, nil, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", aiclient.ErrNoBackendConfigured.Error()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.cfg.ReserveTarget != nil {
 		target, keySource, commit, release, status, errCode, errMsg := s.cfg.ReserveTarget(ctx, r)
 		if status != 0 {
@@ -224,6 +236,9 @@ func defaultVertexAccessToken(ctx context.Context) (string, error) {
 
 // HandleStatus returns non-secret voice capability metadata for the web UI.
 func (s *Service) HandleStatus(w http.ResponseWriter, r *http.Request) {
+	if s == nil || w == nil || r == nil {
+		return
+	}
 	target, _ := s.resolveTarget(r.Context())
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -484,6 +499,9 @@ func (s *Service) isTrustedWSOrigin(r *http.Request) bool {
 
 // HandleWS upgrades a client WebSocket and bridges audio, text, and tool calls with Gemini Live.
 func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
+	if s == nil || w == nil || r == nil {
+		return
+	}
 	if s.cfg.CheckRevoked != nil && s.cfg.CheckRevoked(r.Context()) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -1196,6 +1214,9 @@ func (b *liveBridge) triggerGoAwayReconnect(epoch uint64, timeLeft string) {
 	if sessionCtx == nil {
 		sessionCtx = b.userCtx
 	}
+	if sessionCtx == nil {
+		sessionCtx = context.Background()
+	}
 	b.wg.Add(1)
 	b.mu.Unlock()
 
@@ -1205,6 +1226,9 @@ func (b *liveBridge) triggerGoAwayReconnect(epoch uint64, timeLeft string) {
 
 func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uint64, target aiclient.Target, keySource, voice, route, initialHandle string) {
 	defer b.wg.Done()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	if b.cfg.CheckRevoked != nil && b.cfg.CheckRevoked(ctx) {
 		b.mu.Lock()
@@ -1311,7 +1335,11 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 		}
 		if stillCurrent && lastErr != nil && ctx.Err() == nil {
 			if b.cfg.OnUpstreamError != nil {
-				b.cfg.OnUpstreamError(b.userCtx, keySource, lastErr)
+				cbCtx := b.userCtx
+				if cbCtx == nil {
+					cbCtx = context.Background()
+				}
+				b.cfg.OnUpstreamError(cbCtx, keySource, lastErr)
 			}
 			b.sendError(crypto.RedactSecrets(lastErr.Error()))
 			b.sendStatus("idle", "")

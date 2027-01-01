@@ -236,10 +236,7 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	switch name {
 	case "navigate_to":
 		page := normalizeNavigatePage(strArg(args, "page"))
-		seriesID := strArg(args, "series_id")
-		if len(seriesID) > maxToolIDLen {
-			seriesID = seriesID[:maxToolIDLen]
-		}
+		seriesID := truncateRunes(strArg(args, "series_id"), maxToolIDLen)
 		if seriesID == "." || seriesID == ".." {
 			seriesID = ""
 		}
@@ -360,6 +357,8 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		if itemID != "" {
 			if it, err := store.GetItem(ctx, itemID); err == nil {
 				item = it
+			} else if ctx.Err() != nil {
+				return map[string]any{"error": "request canceled"}, nil
 			}
 		}
 		if item == nil {
@@ -558,6 +557,8 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		if itemID != "" {
 			if it, err := store.GetItem(ctx, itemID); err == nil {
 				item = it
+			} else if ctx.Err() != nil {
+				return map[string]any{"error": "request canceled"}, nil
 			}
 		}
 		if item == nil {
@@ -640,6 +641,13 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 	default:
 		return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil
 	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return string([]rune(s)[:maxRunes])
 }
 
 func strArg(args map[string]any, key string) string {

@@ -409,8 +409,14 @@ func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt 
 }
 
 func sleepWithContext(ctx context.Context, delay time.Duration, sleepFn func(context.Context, time.Duration) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if delay <= 0 {
+		return nil
 	}
 	if sleepFn != nil {
 		return sleepFn(ctx, delay)
@@ -426,7 +432,7 @@ func sleepWithContext(ctx context.Context, delay time.Duration, sleepFn func(con
 }
 
 func isRetryableTileError(parentCtx context.Context, err error) bool {
-	if err == nil || parentCtx.Err() != nil {
+	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
 		return false
 	}
 	if errors.Is(err, ErrMissingAPIKey) || errors.Is(err, context.Canceled) {

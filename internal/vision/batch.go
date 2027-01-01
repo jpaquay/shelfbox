@@ -12,6 +12,7 @@ const (
 	maxBatchMaxAttempts     = 10
 	defaultBatchBaseDelay   = 100 * time.Millisecond
 	defaultBatchMaxDelay    = 5 * time.Second
+	maxBatchMaxDelay        = 30 * time.Second
 	maxBatchExtractionItems = 100
 	maxBatchExtractionTotal = 2000
 	maxBatchVisionWorkers   = 4
@@ -78,9 +79,13 @@ func (o BatchOptions) normalized() BatchOptions {
 	}
 	if o.BaseDelay <= 0 {
 		o.BaseDelay = defaultBatchBaseDelay
+	} else if o.BaseDelay > maxBatchMaxDelay {
+		o.BaseDelay = maxBatchMaxDelay
 	}
 	if o.MaxDelay <= 0 {
 		o.MaxDelay = defaultBatchMaxDelay
+	} else if o.MaxDelay > maxBatchMaxDelay {
+		o.MaxDelay = maxBatchMaxDelay
 	}
 	if o.MaxDelay < o.BaseDelay {
 		o.MaxDelay = o.BaseDelay
@@ -95,8 +100,14 @@ func (o BatchOptions) normalized() BatchOptions {
 }
 
 func deterministicBackoff(attempt int, baseDelay, maxDelay time.Duration) time.Duration {
+	if baseDelay <= 0 || maxDelay <= 0 {
+		return 0
+	}
+	if maxDelay < baseDelay {
+		return maxDelay
+	}
 	if attempt <= 0 {
-		return min(baseDelay, maxDelay)
+		return baseDelay
 	}
 	delay := baseDelay
 	for i := 0; i < attempt; i++ {
