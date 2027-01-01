@@ -333,6 +333,12 @@ func validateImportRefs(locID string, labelIDs []string, validLocs, validLabels 
 // Rows referencing unknown location_id, label_id, or scan_candidate_id are marked invalid
 // instead of aborting the entire batch on a foreign-key violation.
 func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow) (BulkImportResult, error) {
+	if s == nil || s.db == nil {
+		return BulkImportResult{}, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(rows) > MaxBulkImportRows {
 		return BulkImportResult{}, fmt.Errorf("%w: import batch exceeds maximum of %d rows", ErrInvalid, MaxBulkImportRows)
 	}
@@ -433,6 +439,9 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 	now := nowRFC3339()
 	createdAny := false
 	for idx, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return BulkImportResult{}, err
+		}
 		line, in, isbn10, isbn13, errMsg := prepareImportItem(row, idx+1)
 		pref := preferredISBN(isbn10, isbn13)
 		if errMsg != "" {
@@ -492,10 +501,11 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 					if _, uErr := tx.ExecContext(ctx,
 						`UPDATE series SET publisher = ?, updated_at = ? WHERE id = ?`,
 						in.Publisher, now, seriesID,
-					); uErr == nil {
-						existing.publisher = in.Publisher
-						seriesByLower[lower] = existing
+					); uErr != nil {
+						return BulkImportResult{}, uErr
 					}
+					existing.publisher = in.Publisher
+					seriesByLower[lower] = existing
 				}
 			} else {
 				seriesID = newID()
@@ -601,6 +611,9 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 	}
 	if !isValidTenantUID(uid) {
 		return BulkImportResult{}, ErrInvalid
+	}
+	if s == nil {
+		return BulkImportResult{}, fmt.Errorf("%w: firestore store not initialized", ErrInvalid)
 	}
 
 	res := BulkImportResult{

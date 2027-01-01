@@ -350,6 +350,9 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 	if len(keys) == 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleanPath, err := validateSQLiteFilePath(dbPath)
 	if err != nil {
 		return fmt.Errorf("%w: invalid sqlite file path", ErrInvalid)
@@ -367,6 +370,12 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 		return err
 	}
 	defer tmpDB.Close()
+	// Pin to a single connection so connection-scoped PRAGMA secure_delete applies to DELETE and VACUUM.
+	tmpDB.SetMaxOpenConns(1)
+	tmpDB.SetMaxIdleConns(1)
+	if _, err := tmpDB.ExecContext(ctx, `PRAGMA busy_timeout = 5000;`); err != nil {
+		return err
+	}
 	if _, err := tmpDB.ExecContext(ctx, `PRAGMA secure_delete = ON;`); err != nil {
 		return err
 	}
@@ -386,6 +395,9 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
 	if s == nil || s.db == nil {
 		return 0, false, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if limit <= 0 {
 		cur, err := s.GetSetting(ctx, key)
@@ -438,6 +450,9 @@ func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string
 func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if capLimit <= 0 {
 		return false, nil
