@@ -934,13 +934,17 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 
 	b.mu.Lock()
 	if b.closed || ctx.Err() != nil || sessionCtx.Err() != nil || b.epoch != startEpoch {
-		if !b.closed && b.epoch == startEpoch {
+		isCurrent := !b.closed && b.epoch == startEpoch
+		if isCurrent {
 			b.sessionCtx = nil
 			b.sessionCancel = nil
 		}
 		b.mu.Unlock()
 		sessionCancel()
 		_ = newConn.Close(websocket.StatusNormalClosure, "closed")
+		if isCurrent {
+			b.sendStatus("idle", "")
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -1338,6 +1342,8 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 			} else {
 				keySource = "settings"
 			}
+		} else if !fromServer && keySource != "settings" {
+			keySource = "settings"
 		}
 		target = freshTarget
 	}
@@ -1394,6 +1400,10 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 					handle = b.resumeHandle
 				}
 				b.mu.Unlock()
+				if handle != "" && attempts < 3 {
+					// Ensure a clean fresh-session fallback if a newly received handle is rejected.
+					attempts = 3
+				}
 			} else {
 				// Final fallback without resumeHandle in case the handle expired.
 				handle = ""

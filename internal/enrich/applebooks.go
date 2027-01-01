@@ -61,6 +61,9 @@ func (c *AppleBooksClient) Search(ctx context.Context, q SearchQuery) ([]Metadat
 		}
 		cands, err := c.runSearch(ctx, base, country, q.Language, term)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return out, ctxErr
+			}
 			return out, err
 		}
 		if len(cands) > 0 {

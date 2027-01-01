@@ -264,11 +264,20 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		}
 		var resolvedLocationName string
 		if locName := strArg(args, "location_name"); locName != "" {
+			lower := foldLatin(locName)
+			if lower == "" {
+				return map[string]any{
+					"total":             0,
+					"returned":          0,
+					"resolved_location": "",
+					"items":             []map[string]any{},
+					"message":           fmt.Sprintf("No location matching %q found.", sanitizeToolText(locName, 80)),
+				}, nil
+			}
 			locs, err := store.ListLocations(ctx)
 			if err != nil {
 				return safeToolError(name, err), nil
 			}
-			lower := foldLatin(locName)
 			var exactMatches, partialMatches []db.Location
 			for _, l := range locs {
 				if foldLatin(l.Name) == lower || foldLatin(l.Path) == lower {
@@ -429,12 +438,18 @@ func ExecuteTool(ctx context.Context, store db.Store, name string, args map[stri
 		}, nil
 
 	case "get_series_gaps":
+		rawQ := strArg(args, "series_name")
+		q := foldLatin(rawQ)
+		if rawQ != "" && q == "" {
+			return map[string]any{
+				"count":  0,
+				"series": []map[string]any{},
+			}, nil
+		}
 		allSeries, err := store.ListSeries(ctx)
 		if err != nil {
 			return safeToolError(name, err), nil
 		}
-		rawQ := strArg(args, "series_name")
-		q := foldLatin(rawQ)
 		var matches []map[string]any
 		var exactSeriesIDs []string
 		var firstSeriesID string

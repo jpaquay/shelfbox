@@ -451,7 +451,7 @@ func isRetryableTileError(parentCtx context.Context, err error) bool {
 		return true
 	}
 	var interactionsErr *apierrors.APIError
-	if errors.As(err, &interactionsErr) {
+	if errors.As(err, &interactionsErr) && interactionsErr != nil {
 		return isRetryableHTTPStatus(interactionsErr.StatusCode)
 	}
 	var genaiErr genai.APIError
@@ -502,7 +502,7 @@ func computeRetryDelay(err error, attempt int, baseDelay time.Duration) time.Dur
 		baseDelay = defaultTileRetryBase
 	}
 	var interactionsErr *apierrors.APIError
-	if errors.As(err, &interactionsErr) && interactionsErr.RawResponse != nil {
+	if errors.As(err, &interactionsErr) && interactionsErr != nil && interactionsErr.RawResponse != nil {
 		if ra := strings.TrimSpace(interactionsErr.RawResponse.Header.Get("Retry-After")); ra != "" {
 			if secs, convErr := strconv.ParseInt(ra, 10, 64); convErr == nil && secs > 0 {
 				maxSecs := int64(maxTileRetryDelay / time.Second)
@@ -546,7 +546,7 @@ func isNonRetryableVisionAuthErr(err error) bool {
 		return true
 	}
 	var interactionsErr *apierrors.APIError
-	if errors.As(err, &interactionsErr) && (interactionsErr.StatusCode == http.StatusUnauthorized || interactionsErr.StatusCode == http.StatusForbidden) {
+	if errors.As(err, &interactionsErr) && interactionsErr != nil && (interactionsErr.StatusCode == http.StatusUnauthorized || interactionsErr.StatusCode == http.StatusForbidden) {
 		return true
 	}
 	var genaiErr genai.APIError

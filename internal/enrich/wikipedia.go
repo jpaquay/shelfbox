@@ -124,6 +124,9 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 			break
 		}
 	}
+	if err := ctx.Err(); err != nil && len(out) == 0 {
+		return nil, err
+	}
 	if len(out) == 0 && lastErr != nil {
 		return nil, lastErr
 	}
