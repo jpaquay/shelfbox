@@ -143,13 +143,18 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 			revMu := s.revocationLock(user.UID)
 			revMu.Lock()
 			revokedAfter := time.Now().UnixNano()
-			if prevRaw, gErr := s.Store.GetSetting(uCtx, settingSessionRevokedAfter); gErr == nil {
-				if prev, pErr := strconv.ParseInt(strings.TrimSpace(prevRaw), 10, 64); pErr == nil && prev >= revokedAfter {
-					if prev < math.MaxInt64 {
-						revokedAfter = prev + 1
-					} else {
-						revokedAfter = math.MaxInt64
-					}
+			prevRaw, gErr := s.Store.GetSetting(uCtx, settingSessionRevokedAfter)
+			if gErr != nil {
+				revMu.Unlock()
+				log.Printf("auth logout session revocation read failed: %v", crypto.RedactSecrets(gErr.Error()))
+				writeError(w, http.StatusServiceUnavailable, "failed to revoke session")
+				return
+			}
+			if prev, pErr := strconv.ParseInt(strings.TrimSpace(prevRaw), 10, 64); pErr == nil && prev >= revokedAfter {
+				if prev < math.MaxInt64 {
+					revokedAfter = prev + 1
+				} else {
+					revokedAfter = math.MaxInt64
 				}
 			}
 			err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10))

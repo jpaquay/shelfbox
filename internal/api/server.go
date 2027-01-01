@@ -251,16 +251,19 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				s.Enrich.GeminiSummary.SummaryMaxOutputTokens = cfg.GeminiSummaryMaxOutputTokens
 			}
 			s.Enrich.GeminiSummary.OnSearchQueries = func(qCtx context.Context, count int) {
-				if s.DailyGroundingLimiter == nil || count <= 0 {
+				if s.DailyGroundingLimiter == nil || s.DailyGroundingLimiter.limit <= 0 || count <= 0 {
 					return
 				}
 				if _, source, _, _, _ := s.resolveGeminiConfig(qCtx); source == "settings" {
 					return
 				}
+				if count > s.DailyGroundingLimiter.limit {
+					count = s.DailyGroundingLimiter.limit
+				}
 				atomicStore, _ := s.Store.(db.AtomicQuotaStore)
 				day := time.Now().UTC().Format("2006-01-02")
 				for i := 0; i < count; i++ {
-					if atomicStore != nil && s.DailyGroundingLimiter.limit > 0 {
+					if atomicStore != nil {
 						pCtx, cancel := context.WithTimeout(context.WithoutCancel(qCtx), 5*time.Second)
 						if _, dErr := atomicStore.ReserveGlobalDailyCap(pCtx, "global:grounding", day, s.DailyGroundingLimiter.limit); dErr != nil {
 							log.Printf("grounding daily cap reserve error: %s", crypto.RedactSecrets(dErr.Error()))
@@ -277,7 +280,10 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				return "", summaryModel
 			}
 			if source == "settings" {
-				if st, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus); st == "invalid" {
+				if s.Store == nil {
+					return "", summaryModel
+				}
+				if st, sErr := s.Store.GetSetting(ctx, settingGeminiKeyStatus); sErr != nil || st == "invalid" {
 					return "", summaryModel
 				}
 				return apiKey, summaryModel
@@ -305,10 +311,10 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		s.Enrich.ResolveGeminiTarget = func(ctx context.Context) (aiclient.Target, string) {
 			apiKey, source, _, summaryModel, _ := s.resolveGeminiConfig(ctx)
 			if source == "settings" {
-				if strings.TrimSpace(apiKey) == "" {
+				if strings.TrimSpace(apiKey) == "" || s.Store == nil {
 					return aiclient.Target{}, summaryModel
 				}
-				if st, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus); st == "invalid" {
+				if st, sErr := s.Store.GetSetting(ctx, settingGeminiKeyStatus); sErr != nil || st == "invalid" {
 					return aiclient.Target{}, summaryModel
 				}
 				return aiclient.ForAPIKey(apiKey), summaryModel
@@ -880,6 +886,9 @@ func (s *Server) isAllowedModel(model string) bool {
 }
 
 func (s *Server) resolveGeminiConfigStatus(ctx context.Context) (apiKey, source, visionModel, summaryModel, prefLang string, keyUnreadable bool) {
+	if s == nil {
+		return
+	}
 	if s.Cfg.AllowServerGeminiKey {
 		if envKey := strings.TrimSpace(s.Cfg.GeminiAPIKey); envKey != "" {
 			apiKey = envKey
@@ -889,6 +898,11 @@ func (s *Server) resolveGeminiConfigStatus(ctx context.Context) (apiKey, source,
 		}
 	} else if s.ServerTarget.IsVertex() && (strings.EqualFold(strings.TrimSpace(s.Cfg.AIBackend), "vertex") || strings.EqualFold(strings.TrimSpace(s.Cfg.AIBackend), "vertexai")) {
 		source = "vertex"
+	}
+	visionModel = s.Cfg.VisionModel
+	summaryModel = s.Cfg.SummaryModel
+	if s.Store == nil {
+		return
 	}
 	if dbKey, err := s.Store.GetSetting(ctx, "gemini_api_key"); err == nil && strings.TrimSpace(dbKey) != "" {
 		source = "settings"
@@ -904,11 +918,9 @@ func (s *Server) resolveGeminiConfigStatus(ctx context.Context) (apiKey, source,
 			keyUnreadable = true
 		}
 	}
-	visionModel = s.Cfg.VisionModel
 	if m, err := s.Store.GetSetting(ctx, "vision_model"); err == nil && s.isAllowedModel(m) {
 		visionModel = strings.TrimSpace(m)
 	}
-	summaryModel = s.Cfg.SummaryModel
 	if m, err := s.Store.GetSetting(ctx, "summary_model"); err == nil && s.isAllowedModel(m) {
 		summaryModel = strings.TrimSpace(m)
 	}

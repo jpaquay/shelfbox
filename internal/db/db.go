@@ -305,6 +305,9 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleanDest, err := validateSQLiteFilePath(destPath)
 	if err != nil {
 		return fmt.Errorf("%w: invalid backup destination path", ErrInvalid)
