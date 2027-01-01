@@ -257,3 +257,23 @@ func (e *SearchEngine) Search(queryString string) []string {
 	slices.Sort(matches)
 	return matches
 }
+
+// Count returns the number of documents in the index.
+func (e *SearchEngine) Count() int {
+	if e == nil {
+		return 0
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.docs)
+}
+
+// Clear removes all documents from the index.
+func (e *SearchEngine) Clear() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	clear(e.docs)
+}
