@@ -194,9 +194,14 @@ self.addEventListener('fetch', (event) => {
             : '';
           const isUnsafeApiType = contentType.includes('text/html')
             || contentType.includes('application/xhtml+xml')
-            || contentType.includes('image/svg+xml')
+            || contentType.includes('image/svg')
             || contentType.includes('text/xml')
             || contentType.includes('application/xml')
+            || contentType.includes('+xml')
+            || contentType.includes('text/xsl')
+            || contentType.includes('text/css')
+            || contentType.includes('text/csv')
+            || contentType.includes('multipart/')
             || contentType.includes('javascript')
             || contentType.includes('ecmascript')
             || contentDisp.includes('attachment');
@@ -215,8 +220,14 @@ self.addEventListener('fetch', (event) => {
         .catch(async () => {
           if (reqGen === dataCacheGeneration) {
             const dataCache = await caches.open(DATA_CACHE);
+            if (reqGen !== dataCacheGeneration) {
+              return new Response(
+                JSON.stringify({ error: 'Offline: read-only cached data unavailable for this request.' }),
+                { status: 503, headers: { 'Content-Type': 'application/json; charset=utf-8' } },
+              );
+            }
             const cached = await dataCache.match(request);
-            if (cached) return cached;
+            if (cached && reqGen === dataCacheGeneration) return cached;
           }
           return new Response(
             JSON.stringify({ error: 'Offline: read-only cached data unavailable for this request.' }),
@@ -231,7 +242,10 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetchWithTimeout(request, SHELL_FETCH_TIMEOUT_MS)
       .then((res) => {
-        if (!pathInfo.unsafe && !hasAuthHeader && res.ok && res.status === 200 && !res.redirected && res.type === 'basic') {
+        const shellDisp = res.headers && typeof res.headers.get === 'function'
+          ? String(res.headers.get('Content-Disposition') || '').toLowerCase()
+          : '';
+        if (!pathInfo.unsafe && !hasAuthHeader && !shellDisp.includes('attachment') && res.ok && res.status === 200 && !res.redirected && res.type === 'basic') {
           const copy = res.clone();
           caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
         }

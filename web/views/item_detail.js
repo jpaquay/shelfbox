@@ -19,14 +19,24 @@ function safeRating(v) {
   return Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0;
 }
 
+let activeItemModalGen = 0;
+let activeItemModalCleanup = null;
+let activeAddModalCleanup = null;
+
 export async function openItemModal(itemId, onChanged) {
   const modal = document.getElementById('item-modal');
   const body = document.getElementById('item-modal-body');
   if (!modal || !body) return;
+  if (typeof activeItemModalCleanup === 'function') {
+    activeItemModalCleanup();
+    activeItemModalCleanup = null;
+  }
+  const modalGen = ++activeItemModalGen;
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const openerItemId = itemId;
 
   const item = await api('/api/items/' + encodeURIComponent(itemId));
+  if (modalGen !== activeItemModalGen) return;
   if (!item || typeof item !== 'object' || !item.id) {
     toast(t('app.requestFailed'), true);
     return;
@@ -34,12 +44,20 @@ export async function openItemModal(itemId, onChanged) {
   let modalKeyHandler = null;
   let modalClosed = false;
 
-  const restoreOpenerFocus = () => {
+  const cleanupListeners = () => {
     modalClosed = true;
     if (modalKeyHandler) {
       document.removeEventListener('keydown', modalKeyHandler);
       modalKeyHandler = null;
     }
+    modal.removeEventListener('close', restoreOpenerFocus);
+    if (activeItemModalCleanup === cleanupListeners) {
+      activeItemModalCleanup = null;
+    }
+  };
+
+  const restoreOpenerFocus = () => {
+    cleanupListeners();
     if (openerEl && openerEl.isConnected) {
       openerEl.focus();
       return;
@@ -51,6 +69,8 @@ export async function openItemModal(itemId, onChanged) {
       }
     }
   };
+
+  activeItemModalCleanup = cleanupListeners;
 
   if (!modal.dataset.backdropBound) {
     modal.dataset.backdropBound = '1';
@@ -579,6 +599,10 @@ export function openAddItemModal(defaults = {}, onCreated) {
   const modal = document.getElementById('add-modal');
   const body = document.getElementById('add-modal-body');
   if (!modal || !body) return;
+  if (typeof activeAddModalCleanup === 'function') {
+    activeAddModalCleanup();
+    activeAddModalCleanup = null;
+  }
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const dflt = defaults && typeof defaults === 'object' ? defaults : {};
   const locations = validObjects(state.locations);
@@ -758,16 +782,25 @@ export function openAddItemModal(defaults = {}, onCreated) {
     if (box) box.hidden = true;
   };
 
-  modal.addEventListener('close', () => {
+  const cleanupAddModal = () => {
     addModalClosed = true;
     stopBarcodeScanner();
     clearPendingCover();
+    modal.removeEventListener('close', onAddModalClose);
+    if (activeAddModalCleanup === cleanupAddModal) {
+      activeAddModalCleanup = null;
+    }
+  };
+
+  const onAddModalClose = () => {
+    cleanupAddModal();
     if (openerEl && openerEl.isConnected) openerEl.focus();
-  }, { once: true });
+  };
+
+  activeAddModalCleanup = cleanupAddModal;
+  modal.addEventListener('close', onAddModalClose, { once: true });
   document.getElementById('btn-close-add-modal').addEventListener('click', () => {
-    addModalClosed = true;
-    stopBarcodeScanner();
-    clearPendingCover();
+    cleanupAddModal();
     modal.close();
   });
   document.getElementById('btn-clear-add-cover').addEventListener('click', clearPendingCover);

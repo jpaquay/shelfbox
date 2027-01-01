@@ -84,7 +84,7 @@ func validateCoverSourceURL(raw string) error {
 		return fmt.Errorf("cover_source_url exceeds max length")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
 		return fmt.Errorf("invalid cover_source_url")
 	}
 	return nil

@@ -1208,7 +1208,7 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 		return strings.EqualFold(secFetchSite, "same-origin")
 	}
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" ||
 		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}

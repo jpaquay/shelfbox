@@ -138,11 +138,14 @@ func (s *Server) effectiveStarterLimits(ctx context.Context) (scans, voice, quic
 
 func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 	_, source, _, _, _, keyUnreadable := s.resolveGeminiConfigStatus(ctx)
-	fp, _ := s.Store.GetSetting(ctx, settingGeminiFingerprint)
-	tier, _ := s.Store.GetSetting(ctx, settingGeminiTier)
-	status, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus)
-
 	hasUserKey := source == "settings"
+	var fp, tier, status string
+	if s.Store != nil && (hasUserKey || keyUnreadable) {
+		fp, _ = s.Store.GetSetting(ctx, settingGeminiFingerprint)
+		tier, _ = s.Store.GetSetting(ctx, settingGeminiTier)
+		status, _ = s.Store.GetSetting(ctx, settingGeminiKeyStatus)
+	}
+
 	if keyUnreadable {
 		status = "unreadable"
 	} else if hasUserKey && status == "" {
@@ -151,12 +154,19 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 
 	scanLimit, voiceLimit, quickLimit := s.effectiveStarterLimits(ctx)
 
+	var scansUsed, voiceUsed, quickUsed int
+	if s.Store != nil {
+		scansUsed = s.getIntSetting(ctx, settingStarterScansUsed)
+		voiceUsed = s.getIntSetting(ctx, settingStarterVoiceUsed)
+		quickUsed = s.getIntSetting(ctx, settingStarterQuickScansUsed)
+	}
+
 	return QuotaStatus{
-		StarterScansUsed:       s.getIntSetting(ctx, settingStarterScansUsed),
+		StarterScansUsed:       scansUsed,
 		StarterScansLimit:      scanLimit,
-		StarterVoiceUsed:       s.getIntSetting(ctx, settingStarterVoiceUsed),
+		StarterVoiceUsed:       voiceUsed,
 		StarterVoiceLimit:      voiceLimit,
-		StarterQuickScansUsed:  s.getIntSetting(ctx, settingStarterQuickScansUsed),
+		StarterQuickScansUsed:  quickUsed,
 		StarterQuickScansLimit: quickLimit,
 		HasUserKey:             hasUserKey,
 		UserKeyFingerprint:     fp,
