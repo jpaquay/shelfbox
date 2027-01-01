@@ -314,7 +314,8 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 	expiresAt := v.expiresAt
 	expired := now.After(expiresAt)
 	fetchedAt := v.fetchedAt
-	recentlyFetched := now.Sub(fetchedAt) < 30*time.Second
+	age := now.Sub(fetchedAt)
+	recentlyFetched := !fetchedAt.IsZero() && age >= 0 && age < 30*time.Second
 	v.mu.RUnlock()
 
 	if key != nil && !expired {
@@ -519,7 +520,8 @@ func isFirebaseMode(authMode string) bool {
 // ValidateSessionSecret checks whether secret satisfies the minimum length requirement for authMode.
 func ValidateSessionSecret(authMode, secret string) error {
 	if isFirebaseMode(authMode) {
-		if len(strings.TrimSpace(secret)) < MinSessionSecretBytes {
+		trimmed := strings.TrimSpace(secret)
+		if len(trimmed) < MinSessionSecretBytes || hasControlChar(trimmed) {
 			return ErrInvalidSessionSecret
 		}
 	}
@@ -543,8 +545,8 @@ func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *Ses
 	mode := strings.ToLower(strings.TrimSpace(authMode))
 	key := []byte(strings.TrimSpace(secret))
 	if isFirebaseMode(mode) {
-		if len(key) < MinSessionSecretBytes {
-			log.Println("ERROR: SESSION_SECRET is empty or shorter than 32 bytes in firebase mode; failing closed")
+		if len(key) < MinSessionSecretBytes || hasControlChar(string(key)) {
+			log.Println("ERROR: SESSION_SECRET is empty, shorter than 32 bytes, or contains control characters in firebase mode; failing closed")
 			return &SessionManager{
 				AuthMode:  mode,
 				Verifier:  verifier,
@@ -592,14 +594,21 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 	if len(m.secret) < MinSessionSecretBytes {
 		return "", ErrInvalidSessionSecret
 	}
+	if !validateUID(user.UID) {
+		return "", errors.New("invalid user uid")
+	}
 	ttl := m.TTL
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
 	now := time.Now()
+	exp := now.Add(ttl).Unix()
+	if exp <= now.Unix() {
+		exp = now.Unix() + 1
+	}
 	payload, err := json.Marshal(sessionPayload{
 		User:    user,
-		Exp:     now.Add(ttl).Unix(),
+		Exp:     exp,
 		IatNano: now.UnixNano(),
 	})
 	if err != nil {
@@ -699,11 +708,15 @@ func (m *SessionManager) SetSessionCookie(w http.ResponseWriter, r *http.Request
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
+	maxAge := int(ttl / time.Second)
+	if maxAge < 1 {
+		maxAge = 1
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    tok,
 		Path:     "/",
-		MaxAge:   int(ttl.Seconds()),
+		MaxAge:   maxAge,
 		HttpOnly: true,
 		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteLaxMode,
