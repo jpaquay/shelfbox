@@ -282,6 +282,9 @@ func parseImportCSV(raw string, defs bulkImportDefaults) parsedImportBatch {
 				line = batch.totalCount + 1
 			}
 			batch.totalCount++
+			if batch.totalCount > db.MaxBulkImportRows {
+				return batch
+			}
 			batch.invalid = append(batch.invalid, db.ImportRowResult{
 				Line:   line,
 				Status: db.ImportStatusInvalid,
@@ -502,6 +505,15 @@ func parseImportEntries(entries []bulkImportEntry, defs bulkImportDefaults) pars
 			LocationID:    strings.TrimSpace(e.LocationID),
 			ReadingStatus: strings.TrimSpace(e.ReadingStatus),
 			Rating:        e.Rating,
+		}
+		if hasInvalidUTF8OrNUL(e.ISBN) {
+			batch.invalid = append(batch.invalid, db.ImportRowResult{
+				Line:   line,
+				Status: db.ImportStatusInvalid,
+				Title:  in.Title,
+				Reason: "invalid text encoding or NUL byte",
+			})
+			continue
 		}
 		if strings.TrimSpace(e.ISBN) != "" {
 			assignSingleISBN(&in, e.ISBN)
