@@ -60,6 +60,16 @@ func NewLocalStore(dataDir string) *LocalStore {
 	return &LocalStore{dataDir: dataDir}
 }
 
+// CleanKind sanitizes and validates a blob kind string.
+func CleanKind(kind string) (string, error) {
+	switch kind {
+	case KindCovers, KindSharedCovers, KindScans:
+		return kind, nil
+	default:
+		return "", fmt.Errorf("invalid blob kind: %q", kind)
+	}
+}
+
 func normalizeContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
