@@ -94,6 +94,7 @@ type Server struct {
 	quotaMu          sync.Mutex
 	inFlightStarter  map[string]int
 	inFlightDaily    map[string]int
+	inFlightSummary  map[string]int
 
 	backupSem            chan struct{}
 	importSem            chan struct{}
@@ -224,6 +225,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		mux:                   http.NewServeMux(),
 		inFlightStarter:       make(map[string]int),
 		inFlightDaily:         make(map[string]int),
+		inFlightSummary:       make(map[string]int),
 		backupSem:             make(chan struct{}, 2),
 		importSem:             make(chan struct{}, 4),
 		importSemWaitTimeout:  2 * time.Second,
@@ -288,32 +290,8 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				}
 				return apiKey, summaryModel
 			}
-			if isFirebaseAuthMode(s.Cfg.AuthMode) {
-				if !auth.IsEmailVerified(ctx) {
-					return "", summaryModel
-				}
-				uid := db.UserIDFromContext(ctx)
-				if uid == "" {
-					uid = db.DefaultUserID
-				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
-					return "", summaryModel
-				}
-				if s.SummaryLimiter != nil && !s.SummaryLimiter.CanAllow("summary:"+uid) {
-					return "", summaryModel
-				}
-				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
-					day := time.Now().UTC().Format("2006-01-02")
-					if allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, "global:summary", day, s.DailySummaryLimiter.limit); dErr != nil || !allowed {
-						return "", summaryModel
-					}
-				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
-					return "", summaryModel
-				}
-				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
-					return "", summaryModel
-				}
+			if isFirebaseAuthMode(s.Cfg.AuthMode) && !s.reserveSummaryQuota(ctx) {
+				return "", summaryModel
 			}
 			return apiKey, summaryModel
 		}
@@ -331,32 +309,8 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			if !s.ServerTarget.IsConfigured() {
 				return aiclient.Target{}, summaryModel
 			}
-			if isFirebaseAuthMode(s.Cfg.AuthMode) {
-				if !auth.IsEmailVerified(ctx) {
-					return aiclient.Target{}, summaryModel
-				}
-				uid := db.UserIDFromContext(ctx)
-				if uid == "" {
-					uid = db.DefaultUserID
-				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
-					return aiclient.Target{}, summaryModel
-				}
-				if s.SummaryLimiter != nil && !s.SummaryLimiter.CanAllow("summary:"+uid) {
-					return aiclient.Target{}, summaryModel
-				}
-				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
-					day := time.Now().UTC().Format("2006-01-02")
-					if allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, "global:summary", day, s.DailySummaryLimiter.limit); dErr != nil || !allowed {
-						return aiclient.Target{}, summaryModel
-					}
-				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
-					return aiclient.Target{}, summaryModel
-				}
-				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
-					return aiclient.Target{}, summaryModel
-				}
+			if isFirebaseAuthMode(s.Cfg.AuthMode) && !s.reserveSummaryQuota(ctx) {
+				return aiclient.Target{}, summaryModel
 			}
 			return s.ServerTarget, summaryModel
 		}
@@ -940,7 +894,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch strings.ToLower(path.Ext(cleanPath)) {
-	case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".map", ".json", ".txt", ".xml", ".html", ".htm", ".yml", ".yaml", ".toml", ".env":
+	case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".map", ".json", ".webmanifest", ".txt", ".xml", ".html", ".htm", ".yml", ".yaml", ".toml", ".env":
 		http.NotFound(w, r)
 		return
 	}

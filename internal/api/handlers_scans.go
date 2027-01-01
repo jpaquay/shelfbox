@@ -598,6 +598,10 @@ func (s *Server) handleLookupCandidate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
 		return
 	}
+	if s.LookupLimiter != nil && !s.LookupLimiter.Allow("lookup:"+rateLimitKeyForRequest(r)) {
+		writeCodeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many lookup requests. Please wait before trying again.")
+		return
+	}
 	cand, err := s.Store.GetScanCandidate(r.Context(), sid, cid)
 	if err != nil {
 		writeStoreError(w, err)
@@ -686,7 +690,9 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 	// Fetch/cache cover & summary right away if cover URL was picked or missing, otherwise background queue handles it.
 	if s.Enrich != nil && (item.CoverPath == "" || item.Summary == "") {
 		if in.CoverSourceURL != "" && in.Summary != "" {
-			if cp, dlErr := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, in.CoverSourceURL); dlErr == nil {
+			if s.CoverFetchLimiter != nil && !s.CoverFetchLimiter.Allow("coverfetch:"+rateLimitKeyForRequest(r)) {
+				s.Enrich.Enqueue(r.Context(), item.ID)
+			} else if cp, dlErr := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, in.CoverSourceURL); dlErr == nil {
 				if sErr := s.Store.SetItemCover(r.Context(), item.ID, cp, in.CoverSourceURL); sErr != nil {
 					if s.Blobs != nil && cp != "" && !strings.HasPrefix(cp, "shared:") && cp != item.CoverPath {
 						if base := filepath.Base(cp); isSafeBlobFilename(base) {

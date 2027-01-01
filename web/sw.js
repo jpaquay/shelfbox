@@ -250,15 +250,24 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Static app shell: network-first with bounded timeout and shell cache fallback for offline reads.
+  const waitUntilShell = (p) => {
+    if (typeof event.waitUntil === 'function') {
+      event.waitUntil(p.catch(() => {}));
+    }
+  };
   event.respondWith(
     fetchWithTimeout(request, SHELL_FETCH_TIMEOUT_MS)
       .then((res) => {
         const shellDisp = res.headers && typeof res.headers.get === 'function'
           ? String(res.headers.get('Content-Disposition') || '').toLowerCase()
           : '';
-        if (!pathInfo.unsafe && !hasAuthHeader && !shellDisp.includes('attachment') && res.ok && res.status === 200 && !res.redirected && res.type === 'basic') {
+        const shellCC = res.headers && typeof res.headers.get === 'function'
+          ? String(res.headers.get('Cache-Control') || '').toLowerCase()
+          : '';
+        const isUncacheableShell = shellCC.includes('no-store') || shellCC.includes('private');
+        if (!pathInfo.unsafe && !hasAuthHeader && !shellDisp.includes('attachment') && !isUncacheableShell && res.ok && res.status === 200 && !res.redirected && res.type === 'basic') {
           const copy = res.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
+          waitUntilShell(caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy)));
         }
         return res;
       })

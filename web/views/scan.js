@@ -294,6 +294,7 @@ export async function postScanWithProgress(formData, onProgress, signal) {
       if (signal?.aborted) break;
       const { value, done } = await reader.read();
       if (done) {
+        buf += decoder.decode();
         streamDone = true;
         break;
       }
@@ -327,6 +328,11 @@ export async function postScanWithProgress(formData, onProgress, signal) {
     }
   }
 
+  if (signal?.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   if (completedSession) {
     return { session: completedSession };
   }

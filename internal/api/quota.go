@@ -184,6 +184,89 @@ func (s *Server) userQuotaLock(uid string) *sync.Mutex {
 	return &s.userQuotaStripes[h.Sum32()%uint32(len(s.userQuotaStripes))]
 }
 
+// reserveSummaryQuota atomically reserves both per-user and global daily summary quota
+// across in-flight calls so concurrent requests cannot double-burn Firestore global daily
+// cap or leave DailySummaryLimiter drained when SummaryLimiter rejects a peer call.
+func (s *Server) reserveSummaryQuota(ctx context.Context) bool {
+	if s == nil || !auth.IsEmailVerified(ctx) {
+		return false
+	}
+	uid := db.UserIDFromContext(ctx)
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	const dailyKey = "global:summary"
+	userKey := "summary:" + uid
+
+	s.quotaMu.Lock()
+	if s.DailySummaryLimiter != nil && s.DailySummaryLimiter.Remaining(dailyKey) <= s.inFlightDaily[dailyKey] {
+		s.quotaMu.Unlock()
+		return false
+	}
+	if s.SummaryLimiter != nil && s.SummaryLimiter.Remaining(userKey) <= s.inFlightSummary[userKey] {
+		s.quotaMu.Unlock()
+		return false
+	}
+	if s.inFlightDaily == nil {
+		s.inFlightDaily = make(map[string]int)
+	}
+	if s.inFlightSummary == nil {
+		s.inFlightSummary = make(map[string]int)
+	}
+	if s.DailySummaryLimiter != nil {
+		s.inFlightDaily[dailyKey]++
+	}
+	if s.SummaryLimiter != nil {
+		s.inFlightSummary[userKey]++
+	}
+	s.quotaMu.Unlock()
+
+	releaseInFlight := func() {
+		if s.DailySummaryLimiter != nil {
+			if d := s.inFlightDaily[dailyKey]; d <= 1 {
+				delete(s.inFlightDaily, dailyKey)
+			} else {
+				s.inFlightDaily[dailyKey] = d - 1
+			}
+		}
+		if s.SummaryLimiter != nil {
+			if n := s.inFlightSummary[userKey]; n <= 1 {
+				delete(s.inFlightSummary, userKey)
+			} else {
+				s.inFlightSummary[userKey] = n - 1
+			}
+		}
+	}
+
+	if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
+		day := time.Now().UTC().Format("2006-01-02")
+		allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, dailyKey, day, s.DailySummaryLimiter.limit)
+		if dErr != nil || !allowed {
+			s.quotaMu.Lock()
+			releaseInFlight()
+			s.quotaMu.Unlock()
+			return false
+		}
+	}
+
+	s.quotaMu.Lock()
+	defer s.quotaMu.Unlock()
+	releaseInFlight()
+	if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow(dailyKey) {
+		return false
+	}
+	if s.SummaryLimiter != nil && !s.SummaryLimiter.CanAllow(userKey) {
+		return false
+	}
+	if s.DailySummaryLimiter != nil {
+		s.DailySummaryLimiter.Allow(dailyKey)
+	}
+	if s.SummaryLimiter != nil {
+		s.SummaryLimiter.Allow(userKey)
+	}
+	return true
+}
+
 func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kind string) (apiKey string, keySource string, commit func(), release func(), block *quotaBlockError) {
 	noop := func() {}
 	var keyUnreadable bool
