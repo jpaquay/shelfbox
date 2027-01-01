@@ -55,7 +55,7 @@ func NewGCSStore(ctx context.Context, bucketName string) (*GCSStore, error) {
 	if bucketName == "" {
 		return nil, errors.New("GCS_BUCKET is required")
 	}
-	if !isValidBucketName(bucketName) || strings.ContainsFunc(rawBucketName, isUnsafeControlOrFormat) {
+	if !isValidBucketName(bucketName) || strings.ContainsFunc(rawBucketName, isUnsafeControlFormatOrNonASCIISpace) {
 		return nil, errors.New("invalid GCS_BUCKET name")
 	}
 	client, err := storage.NewClient(ctx)

@@ -131,6 +131,10 @@ func isUnsafeControlOrFormat(r rune) bool {
 	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
 }
 
+func isUnsafeControlFormatOrNonASCIISpace(r rune) bool {
+	return isUnsafeControlOrFormat(r) || (unicode.IsSpace(r) && r != ' ')
+}
+
 func validateKindAndBase(kind, filename string) (string, string, error) {
 	switch kind {
 	case KindCovers, KindSharedCovers, KindScans:
@@ -140,10 +144,10 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 	if !utf8.ValidString(filename) {
 		return "", "", errors.New("invalid blob filename")
 	}
-	// Reject control, format/bidi-override, and Unicode line/paragraph separator characters
-	// on the raw input before TrimSpace can strip \t, \r, \n, \v, \f, or U+0085.
+	// Reject control, format/bidi-override, line/paragraph separator, and non-ASCII
+	// whitespace characters on the raw input before TrimSpace can strip them.
 	for _, r := range filename {
-		if isUnsafeControlOrFormat(r) {
+		if isUnsafeControlFormatOrNonASCIISpace(r) {
 			return "", "", errors.New("invalid blob filename")
 		}
 	}
@@ -158,7 +162,7 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 }
 
 func (l *LocalStore) relPath(kind, filename string) (string, error) {
-	if l == nil || strings.TrimSpace(l.dataDir) == "" || strings.ContainsRune(l.dataDir, 0) {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" || !utf8.ValidString(l.dataDir) || strings.ContainsFunc(l.dataDir, isUnsafeControlOrFormat) {
 		return "", errors.New("blob data dir not configured")
 	}
 	k, base, err := validateKindAndBase(kind, filename)

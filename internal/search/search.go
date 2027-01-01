@@ -41,9 +41,18 @@ type Query struct {
 }
 
 func isQuerySeparator(r rune) bool {
-	return unicode.IsSpace(r) || unicode.IsControl(r) ||
-		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
-		r == '\ufeff' || r == '\u200b'
+	if unicode.IsSpace(r) || unicode.IsControl(r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+		return true
+	}
+	switch r {
+	case '\ufeff', '\u200b', '\u2060',
+		'\u061c', '\u200e', '\u200f',
+		'\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+		'\u2066', '\u2067', '\u2068', '\u2069':
+		return true
+	}
+	return false
 }
 
 // normalizeQuery skips leading whitespace, control/separator characters, and invalid UTF-8 byte runs without allocating,
