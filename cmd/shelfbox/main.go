@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/api"
@@ -43,8 +44,38 @@ func hasControlChar(s string) bool {
 	return false
 }
 
+func hasEdgeUnicodeSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(s)
+	last, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsSpace(first) || unicode.IsSpace(last)
+}
+
+func validateNoControlOrBadUTF8(name, value string) error {
+	if hasControlChar(value) {
+		return fmt.Errorf("%s contains invalid control characters", name)
+	}
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%s contains invalid UTF-8", name)
+	}
+	return nil
+}
+
+func validateTokenField(name, value string) error {
+	if err := validateNoControlOrBadUTF8(name, value); err != nil {
+		return err
+	}
+	trimmed := strings.Trim(value, " ")
+	if trimmed != "" && (hasEdgeUnicodeSpace(trimmed) || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0) {
+		return fmt.Errorf("%s contains invalid whitespace", name)
+	}
+	return nil
+}
+
 func isValidPort(port string) bool {
-	if port == "" || hasControlChar(port) {
+	if port == "" || hasControlChar(port) || !utf8.ValidString(port) {
 		return false
 	}
 	for i := 0; i < len(port); i++ {
@@ -60,7 +91,13 @@ func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.AuthMode) {
 		return fmt.Errorf("invalid AUTH_MODE %q (contains control characters)", crypto.RedactSecrets(cfg.AuthMode))
 	}
-	authMode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+	if !utf8.ValidString(cfg.AuthMode) {
+		return errors.New("AUTH_MODE contains invalid UTF-8")
+	}
+	if hasEdgeUnicodeSpace(strings.Trim(cfg.AuthMode, " ")) {
+		return errors.New("AUTH_MODE contains invalid whitespace")
+	}
+	authMode := strings.ToLower(strings.Trim(cfg.AuthMode, " "))
 	if authMode == "" {
 		authMode = "none"
 	}
@@ -71,7 +108,13 @@ func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.StorageBackend) {
 		return fmt.Errorf("invalid STORAGE_BACKEND %q (contains control characters)", crypto.RedactSecrets(cfg.StorageBackend))
 	}
-	storageBackend := strings.ToLower(strings.TrimSpace(cfg.StorageBackend))
+	if !utf8.ValidString(cfg.StorageBackend) {
+		return errors.New("STORAGE_BACKEND contains invalid UTF-8")
+	}
+	if hasEdgeUnicodeSpace(strings.Trim(cfg.StorageBackend, " ")) {
+		return errors.New("STORAGE_BACKEND contains invalid whitespace")
+	}
+	storageBackend := strings.ToLower(strings.Trim(cfg.StorageBackend, " "))
 	if storageBackend == "" {
 		storageBackend = "sqlite"
 	}
@@ -79,16 +122,16 @@ func validateStartupConfig(cfg config.Config) error {
 		return fmt.Errorf("invalid STORAGE_BACKEND %q (expected sqlite or firestore)", crypto.RedactSecrets(cfg.StorageBackend))
 	}
 
-	if hasControlChar(cfg.Host) {
-		return errors.New("HOST contains invalid control characters")
-	}
-	if strings.IndexFunc(strings.TrimSpace(cfg.Host), unicode.IsSpace) >= 0 {
-		return errors.New("HOST contains invalid whitespace")
+	if err := validateTokenField("HOST", cfg.Host); err != nil {
+		return err
 	}
 	if hasControlChar(cfg.Port) {
 		return fmt.Errorf("invalid PORT %q (contains control characters)", crypto.RedactSecrets(cfg.Port))
 	}
-	if cfg.Port != "" && !isValidPort(strings.TrimSpace(cfg.Port)) {
+	if !utf8.ValidString(cfg.Port) {
+		return errors.New("PORT contains invalid UTF-8")
+	}
+	if cfg.Port != "" && !isValidPort(strings.Trim(cfg.Port, " ")) {
 		return fmt.Errorf("invalid PORT %q (expected 1-65535)", crypto.RedactSecrets(cfg.Port))
 	}
 
@@ -98,89 +141,61 @@ func validateStartupConfig(cfg config.Config) error {
 	if err := auth.ValidateSessionSecret(authMode, cfg.SessionSecret); err != nil {
 		return err
 	}
-	if hasControlChar(cfg.SessionSecret) {
-		return errors.New("SESSION_SECRET contains invalid control characters")
+	if err := validateNoControlOrBadUTF8("SESSION_SECRET", cfg.SessionSecret); err != nil {
+		return err
 	}
-	if hasControlChar(cfg.KeyEncryptionSecret) {
-		return errors.New("KEY_ENCRYPTION_SECRET contains invalid control characters")
+	if err := validateNoControlOrBadUTF8("KEY_ENCRYPTION_SECRET", cfg.KeyEncryptionSecret); err != nil {
+		return err
 	}
-	if hasControlChar(cfg.GCSBucket) {
-		return errors.New("GCS_BUCKET contains invalid control characters")
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"GCS_BUCKET", cfg.GCSBucket},
+		{"FIRESTORE_PROJECT_ID", cfg.FirestoreProjectID},
+		{"FIRESTORE_DATABASE_ID", cfg.FirestoreDatabaseID},
+		{"FIREBASE_PROJECT_ID", cfg.FirebaseProjectID},
+		{"VERTEX_PROJECT_ID", cfg.VertexProjectID},
+		{"VERTEX_LOCATION", cfg.VertexLocation},
+		{"FIREBASE_AUTH_DOMAIN", cfg.FirebaseAuthDomain},
+		{"FIREBASE_APP_ID", cfg.FirebaseAppID},
+		{"PUBLIC_BASE_URL", cfg.PublicBaseURL},
+	} {
+		if err := validateTokenField(field.name, field.value); err != nil {
+			return err
+		}
 	}
-	if gcsBucket := strings.TrimSpace(cfg.GCSBucket); gcsBucket != "" && strings.IndexFunc(gcsBucket, unicode.IsSpace) >= 0 {
-		return errors.New("GCS_BUCKET contains invalid whitespace")
-	}
-	if hasControlChar(cfg.FirestoreProjectID) {
-		return errors.New("FIRESTORE_PROJECT_ID contains invalid control characters")
-	}
-	if projID := strings.TrimSpace(cfg.FirestoreProjectID); projID != "" && strings.IndexFunc(projID, unicode.IsSpace) >= 0 {
-		return errors.New("FIRESTORE_PROJECT_ID contains invalid whitespace")
-	}
-	if hasControlChar(cfg.FirestoreDatabaseID) {
-		return errors.New("FIRESTORE_DATABASE_ID contains invalid control characters")
-	}
-	if dbID := strings.TrimSpace(cfg.FirestoreDatabaseID); dbID != "" && strings.IndexFunc(dbID, unicode.IsSpace) >= 0 {
-		return errors.New("FIRESTORE_DATABASE_ID contains invalid whitespace")
-	}
-	if hasControlChar(cfg.GeminiAPIKey) {
-		return errors.New("GEMINI_API_KEY contains invalid control characters")
-	}
-	if hasControlChar(cfg.DataDir) {
-		return errors.New("DATA_DIR contains invalid control characters")
-	}
-	if hasControlChar(cfg.CoversDir) {
-		return errors.New("COVERS_DIR contains invalid control characters")
-	}
-	if hasControlChar(cfg.ScansDir) {
-		return errors.New("SCANS_DIR contains invalid control characters")
-	}
-	if hasControlChar(cfg.DBPath) {
-		return errors.New("DB_PATH contains invalid control characters")
-	}
-	if hasControlChar(cfg.FirebaseProjectID) {
-		return errors.New("FIREBASE_PROJECT_ID contains invalid control characters")
-	}
-	if fbProjID := strings.TrimSpace(cfg.FirebaseProjectID); fbProjID != "" && strings.IndexFunc(fbProjID, unicode.IsSpace) >= 0 {
-		return errors.New("FIREBASE_PROJECT_ID contains invalid whitespace")
-	}
-	if hasControlChar(cfg.VertexProjectID) {
-		return errors.New("VERTEX_PROJECT_ID contains invalid control characters")
-	}
-	if vProjID := strings.TrimSpace(cfg.VertexProjectID); vProjID != "" && strings.IndexFunc(vProjID, unicode.IsSpace) >= 0 {
-		return errors.New("VERTEX_PROJECT_ID contains invalid whitespace")
-	}
-	if hasControlChar(cfg.VertexLocation) {
-		return errors.New("VERTEX_LOCATION contains invalid control characters")
-	}
-	if vLoc := strings.TrimSpace(cfg.VertexLocation); vLoc != "" && strings.IndexFunc(vLoc, unicode.IsSpace) >= 0 {
-		return errors.New("VERTEX_LOCATION contains invalid whitespace")
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"GEMINI_API_KEY", cfg.GeminiAPIKey},
+		{"DATA_DIR", cfg.DataDir},
+		{"COVERS_DIR", cfg.CoversDir},
+		{"SCANS_DIR", cfg.ScansDir},
+		{"DB_PATH", cfg.DBPath},
+		{"FIREBASE_API_KEY", cfg.FirebaseAPIKey},
+		{"GEMINI_LIVE_VOICE", cfg.LiveVoice},
+	} {
+		if err := validateNoControlOrBadUTF8(field.name, field.value); err != nil {
+			return err
+		}
 	}
 	if hasControlChar(cfg.AIBackend) {
 		return fmt.Errorf("invalid AI_BACKEND %q (contains control characters)", crypto.RedactSecrets(cfg.AIBackend))
 	}
-	if hasControlChar(cfg.FirebaseAPIKey) {
-		return errors.New("FIREBASE_API_KEY contains invalid control characters")
+	if !utf8.ValidString(cfg.AIBackend) {
+		return errors.New("AI_BACKEND contains invalid UTF-8")
 	}
-	if hasControlChar(cfg.FirebaseAuthDomain) {
-		return errors.New("FIREBASE_AUTH_DOMAIN contains invalid control characters")
+	for _, origin := range cfg.AllowedOrigins {
+		if err := validateTokenField("ALLOWED_ORIGINS", origin); err != nil {
+			return err
+		}
 	}
-	if authDomain := strings.TrimSpace(cfg.FirebaseAuthDomain); authDomain != "" && strings.IndexFunc(authDomain, unicode.IsSpace) >= 0 {
-		return errors.New("FIREBASE_AUTH_DOMAIN contains invalid whitespace")
-	}
-	if hasControlChar(cfg.FirebaseAppID) {
-		return errors.New("FIREBASE_APP_ID contains invalid control characters")
-	}
-	if appID := strings.TrimSpace(cfg.FirebaseAppID); appID != "" && strings.IndexFunc(appID, unicode.IsSpace) >= 0 {
-		return errors.New("FIREBASE_APP_ID contains invalid whitespace")
-	}
-	if hasControlChar(cfg.PublicBaseURL) {
-		return errors.New("PUBLIC_BASE_URL contains invalid control characters")
-	}
-	if pubURL := strings.TrimSpace(cfg.PublicBaseURL); pubURL != "" && strings.IndexFunc(pubURL, unicode.IsSpace) >= 0 {
-		return errors.New("PUBLIC_BASE_URL contains invalid whitespace")
-	}
-	if hasControlChar(cfg.LiveVoice) {
-		return errors.New("GEMINI_LIVE_VOICE contains invalid control characters")
+	for _, email := range cfg.UnlimitedEmails {
+		if err := validateTokenField("UNLIMITED_EMAILS", email); err != nil {
+			return err
+		}
 	}
 	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
@@ -190,16 +205,16 @@ func validateStartupConfig(cfg config.Config) error {
 }
 
 func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler) *http.Server {
-	host := strings.TrimSpace(cfg.Host)
-	if host == "" || hasControlChar(cfg.Host) || strings.IndexFunc(host, unicode.IsSpace) >= 0 {
+	host := strings.Trim(cfg.Host, " ")
+	if host == "" || hasControlChar(cfg.Host) || !utf8.ValidString(cfg.Host) || hasEdgeUnicodeSpace(host) || strings.IndexFunc(host, unicode.IsSpace) >= 0 {
 		host = config.DefaultHost
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		if addr, err := netip.ParseAddr(host[1 : len(host)-1]); err == nil && addr.Is6() && !addr.Is4In6() {
 			host = host[1 : len(host)-1]
 		}
 	}
-	port := strings.TrimSpace(cfg.Port)
-	if hasControlChar(cfg.Port) || !isValidPort(port) {
+	port := strings.Trim(cfg.Port, " ")
+	if hasControlChar(cfg.Port) || !utf8.ValidString(cfg.Port) || !isValidPort(port) {
 		port = config.DefaultPort
 	} else {
 		p, _ := strconv.Atoi(port)

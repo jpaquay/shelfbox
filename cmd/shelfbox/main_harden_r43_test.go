@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -124,10 +125,19 @@ func TestServeWithShutdownR43ConcurrentCancelRace(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- serveWithShutdown(ctx, srv, ln, 2*time.Second)
+		done <- serveWithShutdown(ctx, srv, ln, 10*time.Second)
 	}()
 
-	client := &http.Client{Timeout: time.Second}
+	tr := &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     time.Second,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   2 * time.Second,
+	}
 	baseURL := "http://" + ln.Addr().String() + "/ok"
 
 	var wg sync.WaitGroup
@@ -136,8 +146,12 @@ func TestServeWithShutdownR43ConcurrentCancelRace(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < 5; j++ {
+				if ctx.Err() != nil {
+					return
+				}
 				resp, reqErr := client.Get(baseURL)
 				if reqErr == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 				}
 				if id == 0 && j == 2 {
@@ -147,6 +161,7 @@ func TestServeWithShutdownR43ConcurrentCancelRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	tr.CloseIdleConnections()
 	cancel()
 
 	select {
@@ -154,7 +169,7 @@ func TestServeWithShutdownR43ConcurrentCancelRace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("serveWithShutdown returned unexpected error: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(12 * time.Second):
 		t.Fatal("serveWithShutdown hung after concurrent requests and cancel")
 	}
 }

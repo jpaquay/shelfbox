@@ -311,7 +311,7 @@ func Load() Config {
 	var allowedOrigins []string
 	if raw := strings.Trim(os.Getenv("ALLOWED_ORIGINS"), " "); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
-			if hasControlChar(part) {
+			if hasControlChar(part) || !utf8.ValidString(part) {
 				continue
 			}
 			if p := strings.Trim(part, " "); p != "" && strings.IndexFunc(p, unicode.IsSpace) < 0 {
@@ -326,7 +326,7 @@ func Load() Config {
 			return r == ',' || r == ';' || r == ' ' || r == '\t'
 		})
 		for _, part := range parts {
-			if hasControlChar(part) {
+			if hasControlChar(part) || !utf8.ValidString(part) {
 				continue
 			}
 			if e := strings.ToLower(strings.Trim(part, " \t")); isValidEmailAddr(e) {
@@ -546,7 +546,7 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		return r == ',' || r == ';' || r == ' ' || r == '\t'
 	})
 	for _, entry := range entries {
-		if hasControlChar(entry) {
+		if hasControlChar(entry) || !utf8.ValidString(entry) {
 			continue
 		}
 		parts := strings.Split(entry, ":")
@@ -617,7 +617,7 @@ func hasControlChar(s string) bool {
 }
 
 func isValidEmailAddr(email string) bool {
-	if email == "" || hasControlChar(email) || strings.IndexFunc(email, unicode.IsSpace) >= 0 {
+	if email == "" || hasControlChar(email) || !utf8.ValidString(email) || strings.IndexFunc(email, unicode.IsSpace) >= 0 {
 		return false
 	}
 	at := strings.IndexByte(email, '@')
@@ -650,7 +650,7 @@ func normalizePort(raw string) string {
 }
 
 func normalizePublicBaseURL(raw string) string {
-	if hasControlChar(raw) {
+	if hasControlChar(raw) || !utf8.ValidString(raw) {
 		return ""
 	}
 	s := strings.TrimRight(strings.Trim(raw, " \t"), "/")
@@ -689,7 +689,7 @@ func hasEdgeUnicodeSpace(s string) bool {
 
 func getEnvNoControl(key, fallback string) string {
 	raw := os.Getenv(key)
-	if hasControlChar(raw) {
+	if hasControlChar(raw) || !utf8.ValidString(raw) {
 		return fallback
 	}
 	val := strings.Trim(raw, " ")
@@ -701,7 +701,7 @@ func getEnvNoControl(key, fallback string) string {
 
 func getEnvSecretNoControl(key string) string {
 	val := strings.Trim(os.Getenv(key), " \t\r\n")
-	if hasControlChar(val) || hasEdgeUnicodeSpace(val) {
+	if hasControlChar(val) || !utf8.ValidString(val) || hasEdgeUnicodeSpace(val) {
 		return ""
 	}
 	return val
