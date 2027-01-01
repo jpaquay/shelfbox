@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"path"
 	"strconv"
@@ -190,6 +191,9 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if v == nil {
 		return nil, errors.New("firebase project ID not configured")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	projectID := strings.TrimSpace(v.ProjectID)
 	if projectID == "" {
 		return nil, errors.New("firebase project ID not configured")
@@ -288,7 +292,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 }
 
 func (v *FirebaseVerifier) now() time.Time {
-	if v.Now != nil {
+	if v != nil && v.Now != nil {
 		return v.Now()
 	}
 	return time.Now()
@@ -330,6 +334,9 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 // refreshKeysCoalesced ensures concurrent callers share a single in-flight HTTP fetch
 // to Google's Firebase certificate endpoint (singleflight coalescing).
 func (v *FirebaseVerifier) refreshKeysCoalesced(ctx context.Context, prevFetchedAt time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	v.refreshMu.Lock()
 	if call := v.inFlight; call != nil {
 		v.refreshMu.Unlock()
@@ -375,6 +382,9 @@ func (v *FirebaseVerifier) refreshKeysCoalesced(ctx context.Context, prevFetched
 }
 
 func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	certsURL := v.CertsURL
 	if certsURL == "" {
 		certsURL = DefaultFirebaseCertsURL
@@ -720,9 +730,13 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 			raw := strings.TrimSpace(authHdr[7:])
 			if raw != "" && len(raw) <= maxIDTokenLen && m.Verifier != nil {
 				if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
-					iatNs := u.IssuedAt*1_000_000_000 + 999_999_999
-					if u.IssuedAt <= 0 {
-						iatNs = 0
+					const maxSafeIatSec = (math.MaxInt64 - 999_999_999) / 1_000_000_000
+					var iatNs int64
+					switch {
+					case u.IssuedAt > maxSafeIatSec:
+						iatNs = math.MaxInt64
+					case u.IssuedAt > 0:
+						iatNs = u.IssuedAt*1_000_000_000 + 999_999_999
 					}
 					if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNs) {
 						return nil, 0, false, false

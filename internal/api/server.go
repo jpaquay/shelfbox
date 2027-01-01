@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -512,6 +514,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
 	if err := s.Store.Ping(r.Context()); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
@@ -939,6 +945,9 @@ func (s *Server) getSessionRevokedAfter(ctx context.Context, uid string) (int64,
 		if pErr != nil {
 			return 0, pErr
 		}
+		if parsed < 0 {
+			return 0, fmt.Errorf("corrupt %s value", settingSessionRevokedAfter)
+		}
 		if parsed > 0 {
 			revokedAfter = parsed
 		}
@@ -993,7 +1002,14 @@ func (s *Server) isIDTokenRevoked(ctx context.Context, user *auth.User) bool {
 	if user.IssuedAt <= 0 {
 		return true
 	}
-	return user.IssuedAt*1_000_000_000+999_999_999 < revokedAfter
+	const maxSafeIatSec = (math.MaxInt64 - 999_999_999) / 1_000_000_000
+	var issuedAtEnd int64
+	if user.IssuedAt > maxSafeIatSec {
+		issuedAtEnd = math.MaxInt64
+	} else {
+		issuedAtEnd = user.IssuedAt*1_000_000_000 + 999_999_999
+	}
+	return issuedAtEnd < revokedAfter
 }
 
 func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
