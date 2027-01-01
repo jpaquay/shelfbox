@@ -651,7 +651,14 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		}
 		if (singleErr != nil || !usableSingleBook(item)) && readerModel != escalationModel {
 			escBytes, escMime := downscaleForPass01(img, workBytes, workMime, 1280)
-			if escItem, escErr := g.runSingleItemPass(ctx, singleItemPrompt, escBytes, escMime, apiKey, escalationModel, interactions.MediaResolutionHigh, 768); escErr == nil && usableSingleBook(escItem) {
+			escItem, escErr := g.runSingleItemPass(ctx, singleItemPrompt, escBytes, escMime, apiKey, escalationModel, interactions.MediaResolutionHigh, 768)
+			if escErr != nil && isNonRetryableVisionAuthErr(escErr) {
+				return &ScanResult{Triage: triage}, escErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return &ScanResult{Triage: triage}, ctxErr
+			}
+			if escErr == nil && usableSingleBook(escItem) {
 				item = escItem
 				singleErr = nil
 				if triage != nil {

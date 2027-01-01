@@ -518,6 +518,8 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 	if coverPath == "" && coverSource != "" {
 		if downloaded, dlErr := s.DownloadAndCacheCover(ctx, it.ID, coverSource); dlErr == nil {
 			coverPath = downloaded
+		} else if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -668,6 +670,9 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	status := "enriched"
 	errMsg := ""
 	if coverPath == "" && summary == "" {

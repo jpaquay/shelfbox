@@ -479,6 +479,9 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 	if (err != nil || !usableSingleBook(book)) && readerModel != escalationModel {
 		escBytes, escMime := downscaleForPass01(img, normBytes, normMime, 1280)
 		escBook, escErr := g.runSingleItemPass(ctx, prompt, escBytes, escMime, apiKey, escalationModel, interactions.MediaResolutionHigh, 768)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return &SingleItemResult{Triage: triage}, ctxErr
+		}
 		if escErr == nil && usableSingleBook(escBook) {
 			if triage != nil {
 				triage.Escalated = true

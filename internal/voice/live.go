@@ -681,6 +681,7 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 				}
 				newTarget, newSrc, newCommit, newRelease, st, code, msg := s.reserveTarget(wsCtx, r)
 				if st != 0 {
+					bridge.Stop()
 					bridge.sendErrorCode(code, crypto.RedactSecrets(msg))
 					continue
 				}
@@ -898,12 +899,15 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	if err != nil {
 		sessionCancel()
 		b.mu.Lock()
-		if b.epoch == startEpoch {
+		isCurrent := !b.closed && b.epoch == startEpoch
+		if isCurrent {
 			b.sessionCtx = nil
 			b.sessionCancel = nil
 		}
 		b.mu.Unlock()
-		b.sendStatus("idle", "")
+		if isCurrent {
+			b.sendStatus("idle", "")
+		}
 		return err
 	}
 
