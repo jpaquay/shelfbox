@@ -128,15 +128,15 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		blobStore = blob.NewLocalStore(cfg.DataDir)
 	}
 	var verifier *auth.FirebaseVerifier
-	if cfg.AuthMode == "firebase" && cfg.FirebaseProjectID != "" {
+	if isFirebaseAuthMode(cfg.AuthMode) && cfg.FirebaseProjectID != "" {
 		verifier = auth.NewFirebaseVerifier(cfg.FirebaseProjectID)
 	}
 	authMgr := auth.NewSessionManager(cfg.AuthMode, cfg.SessionSecret, verifier)
-	if strings.HasPrefix(strings.ToLower(cfg.PublicBaseURL), "https://") {
+	if isHTTPSURL(cfg.PublicBaseURL) {
 		authMgr.ForceSecureCookie = true
 	}
 
-	vaultReq := cfg.AuthMode == "firebase" || cfg.StorageBackend == "firestore"
+	vaultReq := isFirebaseAuthMode(cfg.AuthMode) || strings.EqualFold(strings.TrimSpace(cfg.StorageBackend), "firestore")
 	vault, vaultErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultReq)
 	if cfg.StarterScanLimit == 0 {
 		if _, set := os.LookupEnv("STARTER_SCAN_LIMIT"); !set {
@@ -416,7 +416,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		},
 	}, store)
 	s.registerRoutes()
-	if vaultErr == nil && cfg.AuthMode == "firebase" && strings.EqualFold(strings.TrimSpace(cfg.StorageBackend), "sqlite") {
+	if vaultErr == nil && isFirebaseAuthMode(cfg.AuthMode) && strings.EqualFold(strings.TrimSpace(cfg.StorageBackend), "sqlite") {
 		return s, errors.New("AUTH_MODE=firebase requires STORAGE_BACKEND=firestore")
 	}
 	return s, vaultErr
@@ -660,7 +660,17 @@ func buildStaticAssets(webFS fs.FS) (map[string]string, map[string]staticAssetEn
 	rawFiles := make(map[string][]byte)
 	var jsPaths []string
 	_ = fs.WalkDir(webFS, ".", func(name string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if name != "." && strings.HasPrefix(path.Base(name), ".") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		base := path.Base(name)
+		if strings.HasPrefix(base, ".") || strings.HasSuffix(strings.ToLower(base), ".go") {
 			return nil
 		}
 		data, rErr := fs.ReadFile(webFS, name)
@@ -799,13 +809,23 @@ func (s *Server) handleSecurityTxt(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	normPath := path.Clean("/" + strings.ReplaceAll(r.URL.Path, `\`, `/`))
-	if strings.HasPrefix(normPath, "/api/") {
+	if normPath == "/api" || strings.HasPrefix(normPath, "/api/") || normPath == "/ws" || strings.HasPrefix(normPath, "/ws/") {
 		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if s == nil || s.WebFS == nil {
+		writeError(w, http.StatusNotFound, "ui not found")
 		return
 	}
 	cleanPath := strings.TrimPrefix(normPath, "/")
 	if cleanPath == "" || cleanPath == "." {
 		cleanPath = "index.html"
+	}
+	for _, seg := range strings.Split(cleanPath, "/") {
+		if strings.HasPrefix(seg, ".") {
+			http.NotFound(w, r)
+			return
+		}
 	}
 
 	serveIndex := func() {
@@ -842,7 +862,12 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f, err := s.WebFS.Open(cleanPath); err == nil {
+		info, statErr := f.Stat()
 		_ = f.Close()
+		if statErr != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
 		if cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
 			w.Header().Set("Cache-Control", "no-cache")
 		} else if expected, ok := s.assetHashes[cleanPath]; ok && expected != "" && r.URL.Query().Get("v") == expected {
@@ -1047,17 +1072,25 @@ func (s *Server) isIDTokenRevoked(ctx context.Context, user *auth.User) bool {
 	return issuedAtEnd < revokedAfter
 }
 
+func isFirebaseAuthMode(mode string) bool {
+	return strings.EqualFold(strings.TrimSpace(mode), "firebase")
+}
+
+func isHTTPSURL(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "https://")
+}
+
 func (s *Server) csrfOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleanPath := path.Clean("/" + strings.ReplaceAll(r.URL.Path, `\`, `/`))
-		if s.Cfg.AuthMode == "firebase" {
+		if isFirebaseAuthMode(s.Cfg.AuthMode) {
 			checkCSRF := false
-			if strings.HasPrefix(cleanPath, "/api/") {
+			if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") {
 				switch r.Method {
 				case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
 					checkCSRF = true
 				}
-			} else if cleanPath == "/ws/voice" {
+			} else if cleanPath == "/ws" || strings.HasPrefix(cleanPath, "/ws/") {
 				checkCSRF = true
 			}
 			if checkCSRF {
@@ -1099,12 +1132,12 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 			return
 		}
 		u, err := url.Parse("https://" + clean)
-		if err != nil || u.Host != clean || u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || u.Host != clean || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return
 		}
 		if port := u.Port(); port != "" {
 			p, pErr := strconv.Atoi(port)
-			if pErr != nil || p < 1 || p > 65535 {
+			if pErr != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
 				return
 			}
 		}
@@ -1127,11 +1160,15 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 	if s == nil || r == nil {
 		return false
 	}
-	if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Sec-Fetch-Site")) > 1 {
+	originVals := r.Header.Values("Origin")
+	if len(originVals) > 1 || len(r.Header.Values("Sec-Fetch-Site")) > 1 {
 		return false
 	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if len(originVals) == 1 && origin == "" {
+		return false
+	}
 	if origin == "" {
 		return strings.EqualFold(secFetchSite, "same-origin")
 	}
@@ -1140,7 +1177,7 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	if (strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") || auth.IsRequestHTTPS(r)) && u.Scheme != "https" {
+	if (isHTTPSURL(s.Cfg.PublicBaseURL) || auth.IsRequestHTTPS(r)) && u.Scheme != "https" {
 		return false
 	}
 	allowedPatterns := sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins)
@@ -1160,7 +1197,7 @@ func (s *Server) contentSecurityPolicy() string {
 	for _, host := range sanitizeOriginPatterns(s.Cfg.PublicBaseURL, s.Cfg.AllowedOrigins) {
 		connectWS.WriteString(" wss://")
 		connectWS.WriteString(host)
-		if !strings.HasPrefix(strings.ToLower(s.Cfg.PublicBaseURL), "https://") {
+		if !isHTTPSURL(s.Cfg.PublicBaseURL) {
 			connectWS.WriteString(" ws://")
 			connectWS.WriteString(host)
 		}
@@ -1194,7 +1231,8 @@ func securityHeaders(csp string, next http.Handler) http.Handler {
 		if auth.IsRequestHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 		}
-		if strings.HasPrefix(path.Clean("/"+strings.ReplaceAll(r.URL.Path, `\`, `/`)), "/api/") {
+		normPath := path.Clean("/" + strings.ReplaceAll(r.URL.Path, `\`, `/`))
+		if normPath == "/api" || strings.HasPrefix(normPath, "/api/") || normPath == "/ws" || strings.HasPrefix(normPath, "/ws/") {
 			h.Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)

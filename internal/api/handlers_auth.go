@@ -19,10 +19,14 @@ import (
 const maxFirebaseIDTokenLen = 16 << 10
 
 func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
-	resp := map[string]any{
-		"auth_mode": s.Cfg.AuthMode,
+	mode := strings.ToLower(strings.TrimSpace(s.Cfg.AuthMode))
+	if mode == "" {
+		mode = s.Cfg.AuthMode
 	}
-	if s.Cfg.AuthMode == "firebase" {
+	resp := map[string]any{
+		"auth_mode": mode,
+	}
+	if isFirebaseAuthMode(s.Cfg.AuthMode) {
 		authDomain := strings.TrimSpace(s.Cfg.FirebaseAuthDomain)
 		if authDomain == "" && s.Cfg.FirebaseProjectID != "" {
 			authDomain = s.Cfg.FirebaseProjectID + ".firebaseapp.com"
@@ -38,7 +42,7 @@ func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	if s.Cfg.AuthMode != "firebase" {
+	if !isFirebaseAuthMode(s.Cfg.AuthMode) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"auth_mode":     "none",
 			"authenticated": true,
@@ -60,7 +64,7 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
-	if s.Cfg.AuthMode != "firebase" || s.Auth == nil || s.Auth.Verifier == nil {
+	if !isFirebaseAuthMode(s.Cfg.AuthMode) || s.Auth == nil || s.Auth.Verifier == nil {
 		writeError(w, http.StatusBadRequest, "firebase authentication is not enabled")
 		return
 	}
@@ -129,7 +133,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "authentication unavailable")
 		return
 	}
-	if s.Cfg.AuthMode == "firebase" && s.Store != nil {
+	if isFirebaseAuthMode(s.Cfg.AuthMode) && s.Store != nil {
 		user := auth.UserFromContext(r.Context())
 		if user == nil && s.Auth != nil {
 			if u, ok := s.Auth.UserFromRequest(r); ok {
