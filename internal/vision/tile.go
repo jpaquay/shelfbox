@@ -474,7 +474,8 @@ func isRetryableTileError(parentCtx context.Context, err error) bool {
 
 func isRetryableHTTPStatus(code int) bool {
 	switch code {
-	case http.StatusTooManyRequests,
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
