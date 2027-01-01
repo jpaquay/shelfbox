@@ -157,13 +157,6 @@ func (l *LocalStore) relPath(kind, filename string) (string, error) {
 	return filepath.Join(k, base), nil
 }
 
-func (l *LocalStore) openRoot() (*os.Root, error) {
-	if l == nil || strings.TrimSpace(l.dataDir) == "" || strings.ContainsRune(l.dataDir, 0) {
-		return nil, errors.New("blob data dir not configured")
-	}
-	return os.OpenRoot(l.dataDir)
-}
-
 func checkNoSymlinkComponents(root *os.Root, rel string) error {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	cur := ""
@@ -210,59 +203,7 @@ func (l *LocalStore) Put(ctx context.Context, kind, filename string, data []byte
 	if len(data) > maxBlobWriteBytes {
 		return fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobWriteBytes)
 	}
-	if err := os.MkdirAll(l.dataDir, 0o755); err != nil {
-		return err
-	}
-	root, err := l.openRoot()
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return err
-	}
-	dir := filepath.Dir(rel)
-	if err := root.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	suffix, err := randomTempSuffix()
-	if err != nil {
-		return err
-	}
-	tmpRel := filepath.Join(dir, "."+filepath.Base(rel)+".tmp-"+suffix)
-	tmpFile, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = root.Remove(tmpRel)
-		}
-	}()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Chmod(0o644); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if err := root.Rename(tmpRel, rel); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return putFileAtomicAt(ctx, l.dataDir, rel, data)
 }
 
 // Get reads the blob bytes and detected content type from local disk, bounded by maxBlobReadBytes.
@@ -363,8 +304,12 @@ func (l *LocalStore) OpenReader(ctx context.Context, kind, filename string) (io.
 		ContentType: http.DetectContentType(hdr[:n]),
 		Size:        info.Size(),
 	}
+	var bodyReader io.Reader = bytes.NewReader(hdr[:n])
+	if err == nil {
+		bodyReader = io.MultiReader(bodyReader, f)
+	}
 	rc := &boundedReadCloser{
-		r:         io.MultiReader(bytes.NewReader(hdr[:n]), f),
+		r:         bodyReader,
 		c:         f,
 		remaining: maxBlobReadBytes,
 		errMsg:    fmt.Sprintf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes),
@@ -381,20 +326,15 @@ func (l *LocalStore) Exists(ctx context.Context, kind, filename string) bool {
 	if err != nil {
 		return false
 	}
-	root, err := l.openRoot()
+	f, info, err := openRegularFileAt(l.dataDir, rel)
 	if err != nil {
 		return false
 	}
-	defer root.Close()
-
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return false
-	}
-	info, err := root.Lstat(rel)
-	return err == nil && info.Mode().IsRegular() && info.Size() >= 60
+	_ = f.Close()
+	return info.Mode().IsRegular() && info.Size() >= 60
 }
 
-// Delete removes the local blob file if present.
+// Delete removes the local blob file if present without following symlinks.
 func (l *LocalStore) Delete(ctx context.Context, kind, filename string) error {
 	if err := checkContext(ctx); err != nil {
 		return err
@@ -403,23 +343,7 @@ func (l *LocalStore) Delete(ctx context.Context, kind, filename string) error {
 	if err != nil {
 		return err
 	}
-	root, err := l.openRoot()
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer root.Close()
-
-	if err := checkNoSymlinkComponents(root, rel); err != nil {
-		return err
-	}
-	err = root.Remove(rel)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
+	return removeRegularFileAt(l.dataDir, rel)
 }
 
 // Close is a no-op for LocalStore.

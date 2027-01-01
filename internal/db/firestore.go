@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
@@ -108,12 +109,11 @@ func isValidTenantUID(uid string) bool {
 	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
-	if strings.ContainsAny(uid, "/\\ \t\r\n?#@%") {
+	if strings.ContainsAny(uid, `/\?#@%`) {
 		return false
 	}
-	for i := 0; i < len(uid); i++ {
-		c := uid[i]
-		if c < 0x20 || c == 0x7f {
+	for _, r := range uid {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -743,7 +743,7 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 		return "", err
 	}
 	lower := strings.ToLower(seriesName)
-	sfKey := uid + "|" + lower
+	sfKey := uid + "|" + lower + "\x00" + publisher
 
 	ch := s.seriesSf.DoChan(sfKey, func() (any, error) {
 		txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

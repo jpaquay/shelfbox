@@ -99,10 +99,12 @@ func (s *SQLiteStore) ensureSeriesTx(ctx context.Context, tx *sql.Tx, seriesName
 	err := tx.QueryRowContext(ctx, `SELECT id FROM series WHERE name = ? COLLATE NOCASE`, seriesName).Scan(&id)
 	if err == nil {
 		if publisher != "" {
-			_, _ = tx.ExecContext(ctx,
+			if _, uErr := tx.ExecContext(ctx,
 				`UPDATE series SET publisher = CASE WHEN publisher = '' THEN ? ELSE publisher END, updated_at = ? WHERE id = ?`,
 				publisher, nowRFC3339(), id,
-			)
+			); uErr != nil {
+				return "", uErr
+			}
 		}
 		return id, nil
 	}
