@@ -714,6 +714,9 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return &ScanResult{Triage: triage}, ctxErr
 			}
+			if isNonRetryableVisionAuthErr(layoutErr) {
+				return &ScanResult{Triage: triage}, layoutErr
+			}
 		}
 		if layoutErr != nil || len(detectedBands) == 0 {
 			emitScanProgress(onProgress, ScanProgress{
@@ -978,6 +981,14 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 	}
 
 	if successCount == 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return &ScanResult{
+				Triage:      triage,
+				TileCount:   len(tiles),
+				FailedTiles: failedCount,
+				TileRetries: totalRetries,
+			}, ctxErr
+		}
 		if firstErr != nil {
 			return &ScanResult{
 				Triage:      triage,
