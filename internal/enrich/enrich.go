@@ -1376,9 +1376,19 @@ func hasVolumeLeftBoundary(runes []rune, start int) bool {
 	}
 	prev := runes[start-1]
 	if !isAlnumRune(prev) {
-		// Reject second half of a range like "1-2" or "1/2" when matching "2".
-		if (prev == '-' || prev == '/') && start >= 2 && unicode.IsDigit(runes[start-2]) {
-			return false
+		// Reject second half of a range like "1-2", "1/2", "1 - 2", or "1 / 2" when matching "2".
+		p := start - 1
+		for p >= 0 && unicode.IsSpace(runes[p]) {
+			p--
+		}
+		if p >= 1 && (runes[p] == '-' || runes[p] == '/') {
+			q := p - 1
+			for q >= 0 && unicode.IsSpace(runes[q]) {
+				q--
+			}
+			if q >= 0 && unicode.IsDigit(runes[q]) {
+				return false
+			}
 		}
 		return true
 	}
@@ -1405,14 +1415,34 @@ func hasVolumeRightBoundary(runes []rune, end int, rejectRangeOrQualifier bool) 
 		return false
 	}
 	if rejectRangeOrQualifier {
-		if (next == '-' || next == '/') && end+1 < len(runes) && unicode.IsDigit(runes[end+1]) {
-			return false
+		// Reject numeric range continuations like "1-2", "1/2", "1 - 2", or "1 / 2"
+		// while still accepting title separators like "1 - Title".
+		p := end
+		for p < len(runes) && unicode.IsSpace(runes[p]) {
+			p++
 		}
-		// Reject "1 bis" / "1 ter" when searching specifically for plain "1".
-		rest := strings.TrimSpace(string(runes[end:]))
-		for _, qual := range []string{"bis", "ter", "quater"} {
-			if rest == qual || strings.HasPrefix(rest, qual+" ") {
+		if p < len(runes) && (runes[p] == '-' || runes[p] == '/') {
+			q := p + 1
+			for q < len(runes) && unicode.IsSpace(runes[q]) {
+				q++
+			}
+			if q < len(runes) && unicode.IsDigit(runes[q]) {
 				return false
+			}
+		}
+		// Reject "1 bis", "1-bis", "1 bis:", "1 ter)" etc. when searching specifically for plain "1".
+		restRunes := runes[end:]
+		ri := 0
+		for ri < len(restRunes) && (unicode.IsSpace(restRunes[ri]) || restRunes[ri] == '-') {
+			ri++
+		}
+		rest := string(restRunes[ri:])
+		for _, qual := range []string{"bis", "ter", "quater"} {
+			if strings.HasPrefix(rest, qual) {
+				after := restRunes[ri+len([]rune(qual)):]
+				if len(after) == 0 || !isAlnumRune(after[0]) {
+					return false
+				}
 			}
 		}
 	}

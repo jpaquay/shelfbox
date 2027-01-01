@@ -537,12 +537,26 @@ func isNonRetryableVisionAuthErr(err error) bool {
 	if errors.Is(err, ErrMissingAPIKey) {
 		return true
 	}
+	var interactionsErr *apierrors.APIError
+	if errors.As(err, &interactionsErr) && (interactionsErr.StatusCode == http.StatusUnauthorized || interactionsErr.StatusCode == http.StatusForbidden) {
+		return true
+	}
+	var genaiErr genai.APIError
+	if errors.As(err, &genaiErr) && (genaiErr.Code == http.StatusUnauthorized || genaiErr.Code == http.StatusForbidden) {
+		return true
+	}
+	var genaiErrPtr *genai.APIError
+	if errors.As(err, &genaiErrPtr) && genaiErrPtr != nil && (genaiErrPtr.Code == http.StatusUnauthorized || genaiErrPtr.Code == http.StatusForbidden) {
+		return true
+	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "api_key_invalid") ||
 		strings.Contains(lower, "api key not valid") ||
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "status 401") ||
-		strings.Contains(lower, "status 403")
+		strings.Contains(lower, "status 403") ||
+		strings.Contains(lower, "http 401") ||
+		strings.Contains(lower, "http 403")
 }
 
 func downscaleForPass01(img image.Image, fallbackBytes []byte, fallbackMime string, maxSide int) ([]byte, string) {
@@ -1545,7 +1559,7 @@ func parseTIFFOrientation(tiff []byte) int {
 		tag := bo.Uint16(tiff[entryPos : entryPos+2])
 		typ := bo.Uint16(tiff[entryPos+2 : entryPos+4])
 		count := bo.Uint32(tiff[entryPos+4 : entryPos+8])
-		if tag == 0x0112 && typ == 3 && count >= 1 {
+		if tag == 0x0112 && typ == 3 && count == 1 {
 			val := int(bo.Uint16(tiff[entryPos+8 : entryPos+10]))
 			if val >= 1 && val <= 8 {
 				return val

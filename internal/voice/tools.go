@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/url"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -754,6 +755,9 @@ func foldLatin(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
 		switch r {
 		case 'à', 'á', 'â', 'ã', 'ä', 'å':
 			b.WriteByte('a')

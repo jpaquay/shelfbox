@@ -1307,6 +1307,7 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 		b.stopIfEpochWithError(expectedEpoch, "SESSION_REVOKED", "Session has been revoked.")
 		return
 	}
+	origTarget := target
 	if b.resolveTarget != nil {
 		freshTarget, fromServer := b.resolveTarget(ctx)
 		if !freshTarget.IsConfigured() {
@@ -1316,6 +1317,21 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 		if keySource == "settings" && fromServer {
 			b.stopIfEpochWithError(expectedEpoch, "USER_KEY_INVALID", "Your saved Gemini API key was removed or invalidated.")
 			return
+		}
+		if freshTarget != origTarget {
+			initialHandle = ""
+			b.mu.Lock()
+			if b.epoch == expectedEpoch {
+				b.resumeHandle = ""
+			}
+			b.mu.Unlock()
+			if fromServer {
+				if freshTarget.IsVertex() {
+					keySource = "vertex"
+				} else {
+					keySource = "env"
+				}
+			}
 		}
 		target = freshTarget
 	}
@@ -1355,7 +1371,7 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 			}
 			if attempt == 1 {
 				b.mu.Lock()
-				if b.epoch == expectedEpoch && b.resumeHandle != "" {
+				if target == origTarget && b.epoch == expectedEpoch && b.resumeHandle != "" {
 					handle = b.resumeHandle
 				}
 				b.mu.Unlock()
@@ -1424,6 +1440,10 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	}
 	oldConn := b.conn
 	b.conn = newConn
+	if b.target == origTarget {
+		b.target = target
+		b.keySource = keySource
+	}
 	b.activeTarget = target
 	b.activeKeySource = keySource
 	b.reconnecting = false

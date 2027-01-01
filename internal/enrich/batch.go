@@ -93,6 +93,15 @@ func isRetryableEnrichError(ctx context.Context, err error) bool {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "http 401") ||
+		strings.Contains(lower, "http 403") ||
+		strings.Contains(lower, "status 401") ||
+		strings.Contains(lower, "status 403") ||
+		strings.Contains(lower, "api_key_invalid") ||
+		strings.Contains(lower, "api key not valid") ||
+		strings.Contains(lower, "permission_denied") {
+		return false
+	}
 	return strings.Contains(lower, "http 408") ||
 		strings.Contains(lower, "http 429") ||
 		strings.Contains(lower, "http 500") ||
