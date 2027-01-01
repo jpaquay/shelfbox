@@ -240,6 +240,9 @@ func (l *LocalStore) Get(ctx context.Context, kind, filename string) ([]byte, st
 	}
 	defer f.Close()
 
+	if info.Size() < 0 {
+		return nil, "", fmt.Errorf("invalid blob %s size %d", filepath.Base(rel), info.Size())
+	}
 	if info.Size() > maxBlobReadBytes {
 		return nil, "", fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
 	}
@@ -269,6 +272,9 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	}
 	defer f.Close()
 
+	if info.Size() < 0 {
+		return BlobMeta{}, fmt.Errorf("invalid blob %s size %d", filepath.Base(rel), info.Size())
+	}
 	if info.Size() > maxBlobReadBytes {
 		return BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
 	}
@@ -310,6 +316,10 @@ func (l *LocalStore) OpenReader(ctx context.Context, kind, filename string) (io.
 	f, info, err := openRegularFileAt(l.dataDir, rel)
 	if err != nil {
 		return nil, BlobMeta{}, err
+	}
+	if info.Size() < 0 {
+		_ = f.Close()
+		return nil, BlobMeta{}, fmt.Errorf("invalid blob %s size %d", filepath.Base(rel), info.Size())
 	}
 	if info.Size() > maxBlobReadBytes {
 		_ = f.Close()
