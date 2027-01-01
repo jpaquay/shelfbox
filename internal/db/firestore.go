@@ -758,19 +758,20 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 			}
 			if len(docs) > 0 {
 				var existing fsSeriesDoc
-				if dErr := docs[0].DataTo(&existing); dErr == nil {
-					if publisher != "" && existing.Publisher == "" {
-						if uErr := tx.Update(docs[0].Ref, []firestore.Update{
-							{Path: "publisher", Value: strings.TrimSpace(publisher)},
-							{Path: "updated_at", Value: nowRFC3339()},
-						}); uErr != nil {
-							return uErr
-						}
-						invalidated = true
-					}
-					seriesID = docs[0].Ref.ID
-					return nil
+				if dErr := docs[0].DataTo(&existing); dErr != nil {
+					return dErr
 				}
+				if publisher != "" && existing.Publisher == "" {
+					if uErr := tx.Update(docs[0].Ref, []firestore.Update{
+						{Path: "publisher", Value: strings.TrimSpace(publisher)},
+						{Path: "updated_at", Value: nowRFC3339()},
+					}); uErr != nil {
+						return uErr
+					}
+					invalidated = true
+				}
+				seriesID = docs[0].Ref.ID
+				return nil
 			}
 
 			id := newID()
@@ -2441,12 +2442,44 @@ func (s *FirestoreStore) ConfirmScanCandidatesBatch(ctx context.Context, session
 		jobs = append(jobs, job)
 	}
 	bw.End()
+	var (
+		firstErr     error
+		notFoundErr  error
+		anySucceeded bool
+	)
 	for _, job := range jobs {
 		if _, jErr := job.Results(); jErr != nil {
-			return fmt.Errorf("batch candidate confirm: %w", jErr)
+			mapped := mapBatchConfirmJobError(jErr)
+			if errors.Is(mapped, ErrNotFound) && notFoundErr == nil {
+				notFoundErr = mapped
+			}
+			if firstErr == nil {
+				firstErr = mapped
+			}
+			continue
 		}
+		anySucceeded = true
+	}
+	if firstErr != nil {
+		if anySucceeded {
+			_ = s.refreshScanSessionStatus(context.WithoutCancel(ctx), sessionID)
+		}
+		if notFoundErr != nil {
+			return notFoundErr
+		}
+		return firstErr
 	}
 	return s.refreshScanSessionStatus(ctx, sessionID)
+}
+
+func mapBatchConfirmJobError(jErr error) error {
+	if jErr == nil {
+		return nil
+	}
+	if status.Code(jErr) == codes.NotFound {
+		return fmt.Errorf("batch candidate confirm: %w", ErrNotFound)
+	}
+	return fmt.Errorf("batch candidate confirm: %w", jErr)
 }
 
 func (s *FirestoreStore) SetScanCandidateStatus(ctx context.Context, sessionID, candidateID, statusStr string) error {
@@ -2711,7 +2744,7 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 		}
 		cur, parseErr := parseQuotaSettingValue(key, curStr)
 		if parseErr != nil {
-			return limit, false, parseErr
+			return 0, false, parseErr
 		}
 		return cur, false, nil
 	}

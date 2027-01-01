@@ -183,11 +183,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 				writeStoreError(w, err)
 				return
 			}
-			if tier != "" {
-				if err := s.Store.SetSetting(r.Context(), settingGeminiTier, tier); err != nil {
-					writeStoreError(w, err)
-					return
-				}
+			// Always overwrite gemini_key_tier (clearing to "" when unverified) so stale
+			// tier metadata from a previous key never persists across key rotation.
+			if err := s.Store.SetSetting(r.Context(), settingGeminiTier, tier); err != nil {
+				writeStoreError(w, err)
+				return
 			}
 		}
 	}

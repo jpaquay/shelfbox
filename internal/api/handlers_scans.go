@@ -867,8 +867,11 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if maxExisting > 0 {
-				_ = s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped")
-				skippedDuplicates++
+				if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped"); err == nil {
+					skippedDuplicates++
+				} else if r.Context().Err() != nil {
+					break
+				}
 				continue
 			}
 		}
@@ -1029,7 +1032,10 @@ func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 		if len(wantSet) > 0 && !wantSet[cand.ID] {
 			continue
 		}
-		_ = s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped")
+		if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped"); err != nil && !errors.Is(err, db.ErrNotFound) {
+			writeStoreError(w, err)
+			return
+		}
 	}
 	updatedSess, err := s.Store.GetScanSession(r.Context(), sid)
 	if err != nil {

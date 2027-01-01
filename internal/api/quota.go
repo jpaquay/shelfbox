@@ -193,7 +193,16 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	}
 
 	if keySource == "settings" {
-		if st, _ := s.Store.GetSetting(ctx, settingGeminiKeyStatus); st == "invalid" {
+		st, stErr := s.Store.GetSetting(ctx, settingGeminiKeyStatus)
+		if stErr != nil {
+			log.Printf("user key status read failed: %s", crypto.RedactSecrets(stErr.Error()))
+			return "", "", noop, noop, &quotaBlockError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "QUOTA_UNAVAILABLE",
+				Message:    "Quota service temporarily unavailable. Please try again shortly.",
+			}
+		}
+		if st == "invalid" {
 			return "", "", noop, noop, &quotaBlockError{
 				HTTPStatus: http.StatusPreconditionRequired,
 				Code:       "USER_KEY_INVALID",

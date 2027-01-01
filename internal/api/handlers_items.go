@@ -729,15 +729,42 @@ func (s *Server) handleEnrichItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		existing, err := s.Store.GetItem(r.Context(), id)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
 		cp, err := s.Enrich.DownloadAndCacheCover(r.Context(), id, src)
 		if err != nil {
 			log.Printf("enrich cover download failed for item %s: %v", id, crypto.RedactSecrets(err.Error()))
 			writeError(w, http.StatusBadRequest, "failed to download selected cover")
 			return
 		}
+		oldBase := ""
+		if existing.CoverPath != "" && !strings.HasPrefix(existing.CoverPath, "shared:") {
+			if base := filepath.Base(existing.CoverPath); isSafeBlobFilename(base) {
+				oldBase = base
+			}
+		}
+		newBase := ""
+		if cp != "" && !strings.HasPrefix(cp, "shared:") {
+			if base := filepath.Base(cp); isSafeBlobFilename(base) {
+				newBase = base
+			}
+		}
 		if err := s.Store.SetItemCover(r.Context(), id, cp, src); err != nil {
+			if s.Blobs != nil && newBase != "" && oldBase != newBase {
+				cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, newBase)
+				cancelCleanup()
+			}
 			writeStoreError(w, err)
 			return
+		}
+		if s.Blobs != nil && oldBase != "" && oldBase != newBase {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, oldBase)
+			cancelCleanup()
 		}
 		updated, err := s.Store.GetItem(r.Context(), id)
 		if err != nil {
