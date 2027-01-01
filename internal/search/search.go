@@ -61,7 +61,7 @@ func normalizeQuery(q string) string {
 			i++
 			continue
 		}
-		if isQuerySeparator(r) {
+		if isQuerySeparator(r) || r == '\u200c' || r == '\u200d' {
 			i += size
 			continue
 		}
@@ -128,11 +128,17 @@ func parseMatchTokens(queryString string) (posTokens, negTokens []string) {
 		if len(posTokens)+len(negTokens) >= MaxQueryTokens {
 			break
 		}
+		// Trim leading ZWNJ/ZWJ before checking '-' so joiner-only negations like "-\u200c"
+		// do not collapse into a literal "-" positive token, while keeping joiners inside words.
+		t = strings.TrimLeft(t, "\u200c\u200d")
+		if t == "" {
+			continue
+		}
 		if strings.HasPrefix(t, "-") && len(t) > 1 {
-			tok := strings.ToLower(strings.TrimPrefix(t, "-"))
-			// Ignore pure multi-hyphen separators (e.g. "--", "---") so they do not
-			// exclude hyphenated items or consume MaxQueryTokens budget.
-			if strings.TrimLeft(tok, "-") == "" {
+			tok := strings.Trim(strings.ToLower(strings.TrimPrefix(t, "-")), "\u200c\u200d")
+			// Ignore pure multi-hyphen separators (e.g. "--", "---") and joiner-only negations
+			// so they do not exclude unrelated items or consume MaxQueryTokens budget.
+			if tok == "" || strings.TrimLeft(tok, "-") == "" {
 				continue
 			}
 			if _, ok := seenNeg[tok]; ok {
@@ -141,7 +147,10 @@ func parseMatchTokens(queryString string) (posTokens, negTokens []string) {
 			seenNeg[tok] = struct{}{}
 			negTokens = append(negTokens, tok)
 		} else {
-			tok := strings.ToLower(t)
+			tok := strings.TrimRight(strings.ToLower(t), "\u200c\u200d")
+			if tok == "" {
+				continue
+			}
 			if _, ok := seenPos[tok]; ok {
 				continue
 			}
