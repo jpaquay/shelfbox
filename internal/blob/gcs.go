@@ -72,7 +72,7 @@ func isValidTenantUID(uid string) bool {
 	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
-	if strings.ContainsAny(uid, `/\?#@%&;`) {
+	if strings.ContainsAny(uid, `/\?#@%&;:=`) {
 		return false
 	}
 	for _, r := range uid {
