@@ -37,9 +37,10 @@ var (
 	geminiKeyRedactRe       = regexp.MustCompile(`AIza(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
 	oauthTokenRedactRe      = regexp.MustCompile(`ya29(?:\.|%2[eE])(?:[A-Za-z0-9_.-]|%2[dDeE]|%5[fF]){16,}`)
 	refreshTokenRedactRe    = regexp.MustCompile(`(?i)1(?://|%2f%2f)(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
-	bearerRedactRe          = regexp.MustCompile(`(?i)\bBearer(?:\s+|%20|\+)+(?:[A-Za-z0-9._~+/-]|%2[bBdDeEfF]|%5[fF]|%7[eE]){16,}(?:=|%3[dD])*`)
+	redactDelimPrefix       = `(?:^|[^A-Za-z0-9_]|%(?:0[9ad]|2[0267bcf]|3[abd]|5b|7b))`
+	bearerRedactRe          = regexp.MustCompile("(?i)(" + redactDelimPrefix + `)Bearer(?:\s+|%20|%09|\+)+(?:[A-Za-z0-9._~+/-]|%2[bBdDeEfF]|%5[fF]|%7[eE]){16,}(?:=|%3[dD])*`)
 	jwtRedactRe             = regexp.MustCompile(`eyJ(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}`)
-	sessionCookieRedactRe   = regexp.MustCompile(`(?i)\bshelfbox_session(?:=|%3d)(?:\\"(?:\\[^"\r\n;]|[^"\\\r\n;])+\\"|\\'(?:\\[^'\r\n;]|[^'\\\r\n;])+\\'|"(?:\\[^\r\n;]|[^"\\\r\n;])+"|'(?:\\[^\r\n;]|[^'\\\r\n;])+'|(?:\\["']|["'])?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>\\]+|\\[^"';\s,&)#\]}>][^;\s,"'&)#\]}>]*)`)
+	sessionCookieRedactRe   = regexp.MustCompile("(?i)(" + redactDelimPrefix + `)shelfbox_session(?:=|%3d)(?:\\"(?:\\[^"\r\n;]|[^"\\\r\n;])+\\"|\\'(?:\\[^'\r\n;]|[^'\\\r\n;])+\\'|"(?:\\[^\r\n;]|[^"\\\r\n;])+"|'(?:\\[^\r\n;]|[^'\\\r\n;])+'|(?:\\["']|["'])?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>\\]+|\\[^"';\s,&)#\]}>][^;\s,"'&)#\]}>]*)`)
 	pemKeyRedactRe          = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	pemKeyTruncatedRedactRe = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)
 )
@@ -257,8 +258,8 @@ func RedactSecrets(s string) string {
 	s = geminiKeyRedactRe.ReplaceAllString(s, "[REDACTED_API_KEY]")
 	s = oauthTokenRedactRe.ReplaceAllString(s, "[REDACTED_TOKEN]")
 	s = refreshTokenRedactRe.ReplaceAllString(s, "[REDACTED_TOKEN]")
-	s = bearerRedactRe.ReplaceAllString(s, "Bearer [REDACTED_TOKEN]")
+	s = bearerRedactRe.ReplaceAllString(s, "${1}Bearer [REDACTED_TOKEN]")
 	s = jwtRedactRe.ReplaceAllString(s, "[REDACTED_JWT]")
-	s = sessionCookieRedactRe.ReplaceAllString(s, "shelfbox_session=[REDACTED_SESSION]")
+	s = sessionCookieRedactRe.ReplaceAllString(s, "${1}shelfbox_session=[REDACTED_SESSION]")
 	return s
 }

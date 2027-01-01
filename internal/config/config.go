@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -418,7 +419,7 @@ func getEnvBool(key string, fallback bool) bool {
 	if hasControlChar(raw) {
 		return fallback
 	}
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	switch strings.ToLower(strings.Trim(raw, " ")) {
 	case "true", "1", "yes", "on":
 		return true
 	case "false", "0", "no", "off":
@@ -677,13 +678,22 @@ func normalizePublicBaseURL(raw string) string {
 	return s
 }
 
+func hasEdgeUnicodeSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(s)
+	last, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsSpace(first) || unicode.IsSpace(last)
+}
+
 func getEnvNoControl(key, fallback string) string {
 	raw := os.Getenv(key)
 	if hasControlChar(raw) {
 		return fallback
 	}
-	val := strings.TrimSpace(raw)
-	if val == "" {
+	val := strings.Trim(raw, " ")
+	if val == "" || hasEdgeUnicodeSpace(val) {
 		return fallback
 	}
 	return val
@@ -691,7 +701,7 @@ func getEnvNoControl(key, fallback string) string {
 
 func getEnvSecretNoControl(key string) string {
 	val := strings.Trim(os.Getenv(key), " \t\r\n")
-	if hasControlChar(val) {
+	if hasControlChar(val) || hasEdgeUnicodeSpace(val) {
 		return ""
 	}
 	return val

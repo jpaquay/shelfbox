@@ -233,7 +233,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if hdr.Alg != "RS256" || len(hdr.Kid) > maxJWTKidLen || hasControlChar(hdr.Kid) {
 		return nil, errors.New("unsupported JWT algorithm or invalid kid")
 	}
-	kid := strings.TrimSpace(hdr.Kid)
+	kid := strings.Trim(hdr.Kid, " ")
 	if kid == "" {
 		return nil, errors.New("unsupported JWT algorithm or invalid kid")
 	}
@@ -463,7 +463,7 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 		if len(rawKid) > maxJWTKidLen || hasControlChar(rawKid) {
 			continue
 		}
-		kid := strings.TrimSpace(rawKid)
+		kid := strings.Trim(rawKid, " ")
 		if kid == "" {
 			continue
 		}
@@ -669,12 +669,15 @@ func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, erro
 	if len(m.secret) < MinSessionSecretBytes {
 		return nil, 0, ErrInvalidSessionSecret
 	}
-	trimmed := strings.TrimSpace(tok)
+	trimmed := strings.Trim(tok, " ")
 	if len(trimmed) > maxSessionTokenLen {
 		return nil, 0, errors.New("session token exceeds maximum length")
 	}
+	if hasControlChar(trimmed) {
+		return nil, 0, errors.New("malformed session token")
+	}
 	parts := strings.Split(trimmed, ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(parts[0], "\r\n") || strings.ContainsAny(parts[1], "\r\n") {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return nil, 0, errors.New("malformed session token")
 	}
 	expected := m.signString(parts[0])
