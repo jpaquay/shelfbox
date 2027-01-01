@@ -90,6 +90,9 @@ func (s *SQLiteStore) Backend() string {
 
 // Close closes the underlying database connections.
 func (s *SQLiteStore) Close() error {
+	if s == nil {
+		return nil
+	}
 	var err1, err2 error
 	if s.readDB != nil && s.readDB != s.db {
 		err1 = s.readDB.Close()
@@ -105,6 +108,12 @@ func (s *SQLiteStore) Close() error {
 
 // Ping verifies database connectivity.
 func (s *SQLiteStore) Ping(ctx context.Context) error {
+	if s == nil || s.readDB == nil {
+		return fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return s.readDB.PingContext(ctx)
 }
 

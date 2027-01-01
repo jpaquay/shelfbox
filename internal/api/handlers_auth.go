@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -136,7 +137,11 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 			revokedAfter := time.Now().UnixNano()
 			if prevRaw, gErr := s.Store.GetSetting(uCtx, settingSessionRevokedAfter); gErr == nil {
 				if prev, pErr := strconv.ParseInt(strings.TrimSpace(prevRaw), 10, 64); pErr == nil && prev >= revokedAfter {
-					revokedAfter = prev + 1
+					if prev < math.MaxInt64 {
+						revokedAfter = prev + 1
+					} else {
+						revokedAfter = math.MaxInt64
+					}
 				}
 			}
 			if err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10)); err != nil {

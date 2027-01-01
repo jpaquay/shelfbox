@@ -78,7 +78,7 @@ func (s *FirestoreStore) Backend() string {
 
 // Close closes the underlying Firestore client.
 func (s *FirestoreStore) Close() error {
-	if s.client == nil {
+	if s == nil || s.client == nil {
 		return nil
 	}
 	return s.client.Close()
@@ -86,6 +86,12 @@ func (s *FirestoreStore) Close() error {
 
 // Ping verifies Firestore connectivity without requiring an authenticated user.
 func (s *FirestoreStore) Ping(ctx context.Context) error {
+	if s == nil || s.client == nil {
+		return fmt.Errorf("%w: firestore store not initialized", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	_, err := s.client.Collection("_health").Doc("ping").Get(ctx)
 	if err != nil && status.Code(err) != codes.NotFound {
 		return err
