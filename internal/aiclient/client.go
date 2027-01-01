@@ -56,7 +56,22 @@ func ForAPIKey(apiKey string) Target {
 	}
 }
 
-// ForVertex constructs a Target explicitly pinned to Vertex AI ADC (BackendVertexAI).
+// ValidateTarget checks that the target has required backend properties.
+func (t Target) ValidateTarget() error {
+	switch t.Backend {
+	case genai.BackendGeminiAPI:
+		if strings.TrimSpace(t.APIKey) == "" {
+			return errors.New("missing API key for Gemini API backend")
+		}
+	case genai.BackendVertexAI:
+		if strings.TrimSpace(t.Project) == "" {
+			return errors.New("missing project for Vertex AI backend")
+		}
+	default:
+		return ErrInvalidBackend
+	}
+	return nil
+}
 func ForVertex(project, location string) Target {
 	loc := strings.TrimSpace(location)
 	if loc == "" {
