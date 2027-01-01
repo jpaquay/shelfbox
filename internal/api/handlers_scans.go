@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -43,6 +44,14 @@ type scanConcurrencyTracker struct {
 
 func getScanTracker(s *Server) *scanConcurrencyTracker {
 	return &s.scanTracker
+}
+
+func (s *Server) scanConfirmLock(uid, sessionID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(uid))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(sessionID))
+	return &s.scanConfirmStripes[h.Sum32()%uint32(len(s.scanConfirmStripes))]
 }
 
 func acquireScanSlot(s *Server, uid string) (release func(), httpStatus int, code, msg string) {
@@ -509,7 +518,14 @@ func (s *Server) handleDeleteScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid scan id")
 		return
 	}
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	mu := s.scanConfirmLock(uid, id)
+	mu.Lock()
 	imgPath, err := s.Store.DeleteScanSession(r.Context(), id)
+	mu.Unlock()
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -630,17 +646,6 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sess, err := s.Store.GetScanSession(r.Context(), sid)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	cand, err := s.Store.GetScanCandidate(r.Context(), sid, cid)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-
 	var in db.ItemInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
@@ -654,35 +659,60 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid location_id")
 		return
 	}
-	if strings.TrimSpace(in.LocationID) == "" {
-		in.LocationID = sess.DefaultLocationID
-	}
-	in.ScanCandidateID = cand.ID
-	if in.Summary != "" && in.CoverSourceURL != "" {
-		in.EnrichStatus = "manual"
-	} else {
-		in.EnrichStatus = "pending"
-	}
 
+	// Serialize per (uid, sessionID) so concurrent confirms/batch-confirms cannot observe
+	// an empty ConfirmedItemID and leak duplicate orphan items (leaf lock; released before enrich).
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
 	var item *db.Item
-	createdNew := false
-	if cand.ConfirmedItemID != "" {
-		item, err = s.Store.UpdateItem(r.Context(), cand.ConfirmedItemID, in)
-	} else {
-		item, err = s.Store.CreateItem(r.Context(), in)
-		createdNew = err == nil
-	}
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
+	err := func() error {
+		mu := s.scanConfirmLock(uid, sid)
+		mu.Lock()
+		defer mu.Unlock()
 
-	if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cid, item.ID, in); err != nil {
-		if createdNew {
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			_ = s.Store.DeleteItem(cleanupCtx, item.ID)
-			cancelCleanup()
+		sess, gErr := s.Store.GetScanSession(r.Context(), sid)
+		if gErr != nil {
+			return gErr
 		}
+		cand, cErr := s.Store.GetScanCandidate(r.Context(), sid, cid)
+		if cErr != nil {
+			return cErr
+		}
+
+		if strings.TrimSpace(in.LocationID) == "" {
+			in.LocationID = sess.DefaultLocationID
+		}
+		in.ScanCandidateID = cand.ID
+		if in.Summary != "" && in.CoverSourceURL != "" {
+			in.EnrichStatus = "manual"
+		} else {
+			in.EnrichStatus = "pending"
+		}
+
+		createdNew := false
+		if cand.ConfirmedItemID != "" {
+			item, gErr = s.Store.UpdateItem(r.Context(), cand.ConfirmedItemID, in)
+		} else {
+			item, gErr = s.Store.CreateItem(r.Context(), in)
+			createdNew = gErr == nil
+		}
+		if gErr != nil {
+			return gErr
+		}
+
+		if cfErr := s.Store.ConfirmScanCandidate(r.Context(), sid, cid, item.ID, in); cfErr != nil {
+			if createdNew {
+				cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				_ = s.Store.DeleteItem(cleanupCtx, item.ID)
+				cancelCleanup()
+			}
+			return cfErr
+		}
+		return nil
+	}()
+	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -731,7 +761,15 @@ func (s *Server) handleSkipCandidate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
 		return
 	}
-	if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "skipped"); err != nil {
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	mu := s.scanConfirmLock(uid, sid)
+	mu.Lock()
+	err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "skipped")
+	mu.Unlock()
+	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -750,7 +788,15 @@ func (s *Server) handleReopenCandidate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid scan or candidate id")
 		return
 	}
-	if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "pending"); err != nil {
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	mu := s.scanConfirmLock(uid, sid)
+	mu.Lock()
+	err := s.Store.SetScanCandidateStatus(r.Context(), sid, cid, "pending")
+	mu.Unlock()
+	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -766,11 +812,6 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	if !isValidResourceID(sid) {
 		writeError(w, http.StatusBadRequest, "invalid scan id")
-		return
-	}
-	sess, err := s.Store.GetScanSession(r.Context(), sid)
-	if err != nil {
-		writeStoreError(w, err)
 		return
 	}
 
@@ -804,22 +845,6 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	skipDupes := body.SkipDuplicates == nil || *body.SkipDuplicates
-	existingCounts := make(map[string]int)
-	if skipDupes {
-		sigs, sigErr := s.Store.ListItemSignatures(r.Context())
-		if sigErr != nil {
-			writeStoreError(w, sigErr)
-			return
-		}
-		for _, sig := range sigs {
-			for _, k := range itemDuplicateMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, sig.ISBN10, sig.ISBN13) {
-				existingCounts[k]++
-			}
-		}
-	}
-	sessionSeenCounts := make(map[string]int)
-
 	wantSet := make(map[string]bool, len(body.CandidateIDs))
 	for _, cid := range body.CandidateIDs {
 		cid = strings.TrimSpace(cid)
@@ -845,118 +870,151 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid min_confidence")
 		return
 	}
-	locID := strings.TrimSpace(body.LocationID)
-	if locID == "" {
-		locID = sess.DefaultLocationID
+
+	skipDupes := body.SkipDuplicates == nil || *body.SkipDuplicates
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
 	}
 
 	var createdItems []*db.Item
-	var batchConfirms []db.ScanCandidateConfirm
-	_, hasBatchStore := s.Store.(db.BatchScanStore)
 	skippedDuplicates := 0
-	for _, cand := range sess.Candidates {
-		if r.Context().Err() != nil {
-			break
-		}
-		if cand.Status != "pending" {
-			continue
-		}
-		if len(wantSet) > 0 {
-			if !wantSet[cand.ID] {
-				continue
-			}
-		} else if !meetsConfidence(cand.Confidence, minConf) {
-			continue
+	err := func() error {
+		mu := s.scanConfirmLock(uid, sid)
+		mu.Lock()
+		defer mu.Unlock()
+
+		sess, gErr := s.Store.GetScanSession(r.Context(), sid)
+		if gErr != nil {
+			return gErr
 		}
 
-		title := strings.TrimSpace(cand.Title)
-		if title == "" {
-			continue
-		}
-
-		cleanCandISBN := vision.SanitizeISBN(cand.ISBN)
-		var candISBN10, candISBN13 string
-		switch len(cleanCandISBN) {
-		case 10:
-			candISBN10 = cleanCandISBN
-		case 13:
-			candISBN13 = cleanCandISBN
-		}
+		existingCounts := make(map[string]int)
 		if skipDupes {
-			keys := itemDuplicateMatchKeys(cand.SeriesName, cand.VolumeNumber, title, cand.Authors, candISBN10, candISBN13)
-			maxExisting := 0
-			for _, k := range keys {
-				sessionSeenCounts[k]++
-				if existingCounts[k] >= sessionSeenCounts[k] && existingCounts[k] > maxExisting {
-					maxExisting = existingCounts[k]
+			sigs, sigErr := s.Store.ListItemSignatures(r.Context())
+			if sigErr != nil {
+				return sigErr
+			}
+			for _, sig := range sigs {
+				for _, k := range itemDuplicateMatchKeys(sig.SeriesName, sig.VolumeNumber, sig.Title, sig.Authors, sig.ISBN10, sig.ISBN13) {
+					existingCounts[k]++
 				}
 			}
-			if maxExisting > 0 {
-				if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped"); err == nil {
-					skippedDuplicates++
-				} else if r.Context().Err() != nil {
-					break
-				}
+		}
+		sessionSeenCounts := make(map[string]int)
+
+		locID := strings.TrimSpace(body.LocationID)
+		if locID == "" {
+			locID = sess.DefaultLocationID
+		}
+
+		var batchConfirms []db.ScanCandidateConfirm
+		_, hasBatchStore := s.Store.(db.BatchScanStore)
+		for _, cand := range sess.Candidates {
+			if r.Context().Err() != nil {
+				break
+			}
+			if cand.Status != "pending" {
 				continue
 			}
-		}
-		in := db.ItemInput{
-			Title:           title,
-			Subtitle:        cand.Subtitle,
-			ItemType:        cand.ItemType,
-			SeriesName:      cand.SeriesName,
-			VolumeNumber:    cand.VolumeNumber,
-			Authors:         cand.Authors,
-			Illustrators:    cand.Illustrators,
-			Publisher:       cand.Publisher,
-			ISBN10:          candISBN10,
-			ISBN13:          candISBN13,
-			Language:        cand.Language,
-			LocationID:      locID,
-			ReadingStatus:   "unread",
-			EnrichStatus:    "pending",
-			ScanCandidateID: cand.ID,
-			LabelIDs:        body.LabelIDs,
-		}
-		item, err := s.Store.CreateItem(r.Context(), in)
-		if err != nil {
-			continue
-		}
-		if hasBatchStore {
-			batchConfirms = append(batchConfirms, db.ScanCandidateConfirm{
-				CandidateID: cand.ID,
-				ItemID:      item.ID,
-				Edited:      in,
-			})
+			if len(wantSet) > 0 {
+				if !wantSet[cand.ID] {
+					continue
+				}
+			} else if !meetsConfidence(cand.Confidence, minConf) {
+				continue
+			}
+
+			title := strings.TrimSpace(cand.Title)
+			if title == "" {
+				continue
+			}
+
+			cleanCandISBN := vision.SanitizeISBN(cand.ISBN)
+			var candISBN10, candISBN13 string
+			switch len(cleanCandISBN) {
+			case 10:
+				candISBN10 = cleanCandISBN
+			case 13:
+				candISBN13 = cleanCandISBN
+			}
+			if skipDupes {
+				keys := itemDuplicateMatchKeys(cand.SeriesName, cand.VolumeNumber, title, cand.Authors, candISBN10, candISBN13)
+				maxExisting := 0
+				for _, k := range keys {
+					sessionSeenCounts[k]++
+					if existingCounts[k] >= sessionSeenCounts[k] && existingCounts[k] > maxExisting {
+						maxExisting = existingCounts[k]
+					}
+				}
+				if maxExisting > 0 {
+					if sErr := s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped"); sErr == nil {
+						skippedDuplicates++
+					} else if r.Context().Err() != nil {
+						break
+					}
+					continue
+				}
+			}
+			in := db.ItemInput{
+				Title:           title,
+				Subtitle:        cand.Subtitle,
+				ItemType:        cand.ItemType,
+				SeriesName:      cand.SeriesName,
+				VolumeNumber:    cand.VolumeNumber,
+				Authors:         cand.Authors,
+				Illustrators:    cand.Illustrators,
+				Publisher:       cand.Publisher,
+				ISBN10:          candISBN10,
+				ISBN13:          candISBN13,
+				Language:        cand.Language,
+				LocationID:      locID,
+				ReadingStatus:   "unread",
+				EnrichStatus:    "pending",
+				ScanCandidateID: cand.ID,
+				LabelIDs:        body.LabelIDs,
+			}
+			item, cErr := s.Store.CreateItem(r.Context(), in)
+			if cErr != nil {
+				continue
+			}
+			if hasBatchStore {
+				batchConfirms = append(batchConfirms, db.ScanCandidateConfirm{
+					CandidateID: cand.ID,
+					ItemID:      item.ID,
+					Edited:      in,
+				})
+				createdItems = append(createdItems, item)
+				continue
+			}
+			if cfErr := s.Store.ConfirmScanCandidate(r.Context(), sid, cand.ID, item.ID, in); cfErr != nil {
+				cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				_ = s.Store.DeleteItem(cleanupCtx, item.ID)
+				cancelCleanup()
+				continue
+			}
 			createdItems = append(createdItems, item)
-			continue
 		}
-		if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cand.ID, item.ID, in); err != nil {
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			_ = s.Store.DeleteItem(cleanupCtx, item.ID)
-			cancelCleanup()
-			continue
+		if hasBatchStore && len(batchConfirms) > 0 {
+			bs := s.Store.(db.BatchScanStore)
+			if bErr := bs.ConfirmScanCandidatesBatch(r.Context(), sid, batchConfirms); bErr != nil {
+				cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				for _, it := range createdItems {
+					_ = s.Store.DeleteItem(cleanupCtx, it.ID)
+				}
+				cancelCleanup()
+				return bErr
+			}
 		}
-		if s.Enrich != nil {
-			s.Enrich.Enqueue(r.Context(), item.ID)
-		}
-		createdItems = append(createdItems, item)
+		return nil
+	}()
+	if err != nil {
+		writeStoreError(w, err)
+		return
 	}
-	if hasBatchStore && len(batchConfirms) > 0 {
-		bs := s.Store.(db.BatchScanStore)
-		if err := bs.ConfirmScanCandidatesBatch(r.Context(), sid, batchConfirms); err != nil {
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			for _, it := range createdItems {
-				_ = s.Store.DeleteItem(cleanupCtx, it.ID)
-			}
-			cancelCleanup()
-			writeStoreError(w, err)
-			return
-		}
-		if s.Enrich != nil {
-			for _, it := range createdItems {
-				s.Enrich.Enqueue(r.Context(), it.ID)
-			}
+	if s.Enrich != nil {
+		for _, it := range createdItems {
+			s.Enrich.Enqueue(r.Context(), it.ID)
 		}
 	}
 
@@ -1018,11 +1076,6 @@ func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid scan id")
 		return
 	}
-	sess, err := s.Store.GetScanSession(r.Context(), sid)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
 	var body struct {
 		CandidateIDs []string `json:"candidate_ids"`
 	}
@@ -1050,21 +1103,43 @@ func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid candidate_id")
 		return
 	}
-	for _, cand := range sess.Candidates {
-		if r.Context().Err() != nil {
-			writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "skip batch canceled")
-			return
+	uid := db.UserIDFromContext(r.Context())
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	canceled := false
+	err := func() error {
+		mu := s.scanConfirmLock(uid, sid)
+		mu.Lock()
+		defer mu.Unlock()
+		sess, gErr := s.Store.GetScanSession(r.Context(), sid)
+		if gErr != nil {
+			return gErr
 		}
-		if cand.Status != "pending" {
-			continue
+		for _, cand := range sess.Candidates {
+			if r.Context().Err() != nil {
+				canceled = true
+				return nil
+			}
+			if cand.Status != "pending" {
+				continue
+			}
+			if len(wantSet) > 0 && !wantSet[cand.ID] {
+				continue
+			}
+			if sErr := s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped"); sErr != nil && !errors.Is(sErr, db.ErrNotFound) {
+				return sErr
+			}
 		}
-		if len(wantSet) > 0 && !wantSet[cand.ID] {
-			continue
-		}
-		if err := s.Store.SetScanCandidateStatus(r.Context(), sid, cand.ID, "skipped"); err != nil && !errors.Is(err, db.ErrNotFound) {
-			writeStoreError(w, err)
-			return
-		}
+		return nil
+	}()
+	if canceled {
+		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "skip batch canceled")
+		return
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
 	}
 	updatedSess, err := s.Store.GetScanSession(r.Context(), sid)
 	if err != nil {
