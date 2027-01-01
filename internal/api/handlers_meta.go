@@ -178,17 +178,39 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			uidMu := s.userQuotaLock(uid)
 			uidMu.Lock()
+			prevKey, prevKeyErr := s.Store.GetSetting(r.Context(), settingGeminiKey)
+			prevFP, prevFPErr := s.Store.GetSetting(r.Context(), settingGeminiFingerprint)
+			prevStatus, prevStatusErr := s.Store.GetSetting(r.Context(), settingGeminiKeyStatus)
+			prevTier, prevTierErr := s.Store.GetSetting(r.Context(), settingGeminiTier)
+			rollback := func(written int) {
+				rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				defer cancelRB()
+				if written >= 4 && prevTierErr == nil {
+					_ = s.Store.SetSetting(rbCtx, settingGeminiTier, prevTier)
+				}
+				if written >= 3 && prevStatusErr == nil {
+					_ = s.Store.SetSetting(rbCtx, settingGeminiKeyStatus, prevStatus)
+				}
+				if written >= 2 && prevFPErr == nil {
+					_ = s.Store.SetSetting(rbCtx, settingGeminiFingerprint, prevFP)
+				}
+				if written >= 1 && prevKeyErr == nil {
+					_ = s.Store.SetSetting(rbCtx, settingGeminiKey, prevKey)
+				}
+			}
 			if err := s.Store.SetSetting(r.Context(), settingGeminiKey, encKey); err != nil {
 				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
 			}
 			if err := s.Store.SetSetting(r.Context(), settingGeminiFingerprint, crypto.Fingerprint(rawKey)); err != nil {
+				rollback(1)
 				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
 			}
 			if err := s.Store.SetSetting(r.Context(), settingGeminiKeyStatus, "valid"); err != nil {
+				rollback(2)
 				uidMu.Unlock()
 				writeStoreError(w, err)
 				return
@@ -196,6 +218,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			// Always overwrite gemini_key_tier (clearing to "" when unverified) so stale
 			// tier metadata from a previous key never persists across key rotation.
 			if err := s.Store.SetSetting(r.Context(), settingGeminiTier, tier); err != nil {
+				rollback(3)
 				uidMu.Unlock()
 				writeStoreError(w, err)
 				return

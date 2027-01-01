@@ -861,9 +861,20 @@ export async function clearOfflineUserCache() {
         tasks.push(sendSwClearMessage(navigator.serviceWorker.controller));
       }
       tasks.push(
-        navigator.serviceWorker.ready
-          .then((reg) => sendSwClearMessage(reg.active))
-          .catch(() => {}),
+        new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, 400);
+          Promise.resolve(navigator.serviceWorker.ready)
+            .then((reg) => sendSwClearMessage(reg?.active))
+            .catch(() => {})
+            .finally(finish);
+        }),
       );
     }
     if ('caches' in window) {

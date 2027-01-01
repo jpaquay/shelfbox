@@ -564,7 +564,7 @@ func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
 		if ct == "" {
 			ct = meta.ContentType
 		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeServeImageContentType(ct))
 		if etag != "" {
 			w.Header().Set("ETag", etag)
 		}
@@ -578,7 +578,7 @@ func (s *Server) handleGetScanImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "scan image missing")
 		return
 	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", safeServeImageContentType(ct))
 	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
@@ -819,6 +819,10 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		wantSet[cid] = true
 	}
+	if len(body.CandidateIDs) > 0 && len(wantSet) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid candidate_id")
+		return
+	}
 
 	minConf := strings.ToLower(strings.TrimSpace(body.MinConfidence))
 	if minConf == "" {
@@ -1028,6 +1032,10 @@ func (s *Server) handleSkipBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		wantSet[cid] = true
+	}
+	if len(body.CandidateIDs) > 0 && len(wantSet) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid candidate_id")
+		return
 	}
 	for _, cand := range sess.Candidates {
 		if r.Context().Err() != nil {

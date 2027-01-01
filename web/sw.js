@@ -179,11 +179,16 @@ self.addEventListener('fetch', (event) => {
     if (pathInfo.unsafe || hasAuthHeader || !isReadOnlyLibraryApi(pathInfo.decoded)) return;
 
     const reqGen = dataCacheGeneration;
+    const waitUntil = (p) => {
+      if (typeof event.waitUntil === 'function') {
+        event.waitUntil(p.catch(() => {}));
+      }
+    };
     event.respondWith(
       fetch(request)
         .then((res) => {
           if (res.status === 401 || res.status === 403) {
-            clearAllDataCaches().catch(() => {});
+            waitUntil(clearAllDataCaches());
             return res;
           }
           const contentType = res.headers && typeof res.headers.get === 'function'
@@ -204,16 +209,18 @@ self.addEventListener('fetch', (event) => {
             || contentType.includes('multipart/')
             || contentType.includes('javascript')
             || contentType.includes('ecmascript')
+            || contentType.includes('vbscript')
             || contentDisp.includes('attachment');
           if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && !isUnsafeApiType && reqGen === dataCacheGeneration) {
             const copy = res.clone();
-            caches.open(DATA_CACHE)
+            const writePromise = caches.open(DATA_CACHE)
               .then((cache) => {
                 if (reqGen === dataCacheGeneration) {
                   return cache.put(request, copy);
                 }
               })
               .catch(() => {});
+            waitUntil(writePromise);
           }
           return res;
         })
