@@ -720,8 +720,10 @@ func buildStaticAssets(webFS fs.FS) (map[string]string, map[string]staticAssetEn
 }
 
 func acceptsGzip(header string) bool {
+	accepted := false
 	for _, part := range strings.Split(strings.ToLower(header), ",") {
 		tok := strings.TrimSpace(part)
+		explicitZero := false
 		if idx := strings.IndexByte(tok, ';'); idx >= 0 {
 			params := strings.TrimSpace(tok[idx+1:])
 			tok = strings.TrimSpace(tok[:idx])
@@ -730,21 +732,27 @@ func acceptsGzip(header string) bool {
 				kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
 				if len(kv) == 2 && strings.TrimSpace(kv[0]) == "q" {
 					q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
-					if err != nil || q <= 0 {
+					if err != nil || !(q > 0 && q <= 1) {
+						if err == nil && q == 0 {
+							explicitZero = true
+						}
 						qRejected = true
 						break
 					}
 				}
 			}
 			if qRejected {
+				if tok == "gzip" && explicitZero {
+					return false
+				}
 				continue
 			}
 		}
 		if tok == "gzip" {
-			return true
+			accepted = true
 		}
 	}
-	return false
+	return accepted
 }
 
 func serveStaticEntry(w http.ResponseWriter, r *http.Request, ent staticAssetEntry, cacheControl string) {
@@ -973,7 +981,7 @@ func (s *Server) getSessionRevokedAfter(ctx context.Context, uid string) (int64,
 		}
 		if len(s.revocationCache) >= 1024 {
 			for k, v := range s.revocationCache {
-				if now.After(v.expiresAt) {
+				if !now.Before(v.expiresAt) {
 					delete(s.revocationCache, k)
 				}
 			}
@@ -1075,8 +1083,18 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 			}
 			clean = strings.ToLower(u.Host)
 		}
-		if strings.ContainsAny(clean, " /\\?#@;,'\"`") || strings.IndexFunc(clean, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+		if strings.ContainsAny(clean, " /\\?#@;,'\"`%<>{}|^()") || strings.IndexFunc(clean, func(r rune) bool { return r <= 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
 			return
+		}
+		u, err := url.Parse("https://" + clean)
+		if err != nil || u.Host != clean || u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return
+		}
+		if port := u.Port(); port != "" {
+			p, pErr := strconv.Atoi(port)
+			if pErr != nil || p < 1 || p > 65535 {
+				return
+			}
 		}
 		if _, ok := seen[clean]; ok {
 			return
@@ -1094,6 +1112,9 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 }
 
 func (s *Server) isTrustedOrigin(r *http.Request) bool {
+	if s == nil || r == nil {
+		return false
+	}
 	if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Sec-Fetch-Site")) > 1 {
 		return false
 	}
@@ -1207,6 +1228,10 @@ func decodeJSON(r *http.Request, dst any) error {
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return err
+		}
 		return errors.New("unexpected trailing JSON data")
 	}
 	return nil
