@@ -1174,10 +1174,11 @@ func encodeJPEGNormalizedCrop(src image.Image, box [4]int, minWidthPx int) ([]by
 		return nil, fmt.Errorf("empty source image")
 	}
 
-	x0 := bounds.Min.X + int(math.Floor(float64(box[1]*w)/1000.0))
-	y0 := bounds.Min.Y + int(math.Floor(float64(box[0]*h)/1000.0))
-	x1 := bounds.Min.X + int(math.Ceil(float64(box[3]*w)/1000.0))
-	y1 := bounds.Min.Y + int(math.Ceil(float64(box[2]*h)/1000.0))
+	box = clampBox(box)
+	x0 := bounds.Min.X + int(math.Floor(float64(box[1])*float64(w)/1000.0))
+	y0 := bounds.Min.Y + int(math.Floor(float64(box[0])*float64(h)/1000.0))
+	x1 := bounds.Min.X + int(math.Ceil(float64(box[3])*float64(w)/1000.0))
+	y1 := bounds.Min.Y + int(math.Ceil(float64(box[2])*float64(h)/1000.0))
 
 	if x0 < bounds.Min.X {
 		x0 = bounds.Min.X
