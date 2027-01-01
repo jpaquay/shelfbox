@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -409,7 +410,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			return aiclient.Target{}, "", nil, nil, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", aiclient.ErrNoBackendConfigured.Error()
 		},
 		OnUpstreamError: func(ctx context.Context, keySource string, err error) {
-			s.markUserKeyInvalidIfAuthError(ctx, keySource, err)
+			s.markUserKeyInvalidIfPresent(ctx, keySource, err)
 		},
 		CheckRevoked: func(ctx context.Context) bool {
 			if !isFirebaseAuthMode(s.Cfg.AuthMode) {
@@ -951,7 +952,17 @@ func (s *Server) resolveGeminiConfigStatus(ctx context.Context) (apiKey, source,
 			apiKey = strings.TrimSpace(plain)
 			if crypto.NeedsReencrypt(dbKey) {
 				if upgraded, eErr := s.encryptUserAPIKey(ctx, apiKey); eErr == nil && upgraded != "" && upgraded != dbKey {
-					_ = s.Store.SetSetting(ctx, settingGeminiKey, upgraded)
+					uid := db.UserIDFromContext(ctx)
+					if uid == "" {
+						uid = db.DefaultUserID
+					}
+					uidMu := s.userQuotaLock(uid)
+					uidMu.Lock()
+					if curKey, cErr := s.Store.GetSetting(ctx, settingGeminiKey); cErr == nil &&
+						subtle.ConstantTimeCompare([]byte(strings.TrimSpace(curKey)), []byte(strings.TrimSpace(dbKey))) == 1 {
+						_ = s.Store.SetSetting(ctx, settingGeminiKey, upgraded)
+					}
+					uidMu.Unlock()
 				}
 			}
 		} else {
