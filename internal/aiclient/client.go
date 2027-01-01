@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -20,6 +21,8 @@ const (
 
 	maxClientRetryAttempts = int32(10)
 	maxClientRetryDelaySec = 30.0
+	maxClientRetryExpBase  = 10.0
+	maxClientRetryJitter   = maxClientRetryDelaySec
 )
 
 var (
@@ -213,6 +216,27 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 			if ro.InitialDelay != nil && ro.MaxDelay != nil && *ro.MaxDelay < *ro.InitialDelay {
 				d := *ro.InitialDelay
 				ro.MaxDelay = &d
+			}
+			if ro.ExpBase != nil {
+				eb := *ro.ExpBase
+				if math.IsNaN(eb) || eb < 0 {
+					eb = 0
+				} else if math.IsInf(eb, 1) || eb > maxClientRetryExpBase {
+					eb = maxClientRetryExpBase
+				}
+				ro.ExpBase = &eb
+			}
+			if ro.Jitter != nil {
+				j := *ro.Jitter
+				if math.IsNaN(j) || j < 0 {
+					j = 0
+				} else if math.IsInf(j, 1) || j > maxClientRetryJitter {
+					j = maxClientRetryJitter
+				}
+				ro.Jitter = &j
+			}
+			if ro.HTTPStatusCodes != nil {
+				ro.HTTPStatusCodes = slices.Clone(ro.HTTPStatusCodes)
 			}
 			opt.RetryOptions = &ro
 		}

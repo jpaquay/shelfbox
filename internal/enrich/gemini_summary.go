@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/aiclient"
@@ -18,7 +19,11 @@ import (
 	"google.golang.org/genai/interactions/models/operations"
 )
 
-const maxCachedSummaryClients = 64
+const (
+	maxCachedSummaryClients      = 64
+	defaultGeminiSummaryTimeout  = 20 * time.Second
+	maxGeminiSummaryOutputTokens = 4096
+)
 
 type summaryClientCacheKey struct {
 	backend  genai.Backend
@@ -198,6 +203,12 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	reqModel := g.buildSummaryRequest(q, mdl)
 	body := operations.NewCreateInteractionRequestBody(reqModel)
 
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultGeminiSummaryTimeout)
+		defer cancel()
+	}
+
 	resp, err := client.Interactions.Create(ctx, operations.CreateInteractionRequest{Body: body})
 	if err != nil {
 		return "", err
@@ -264,6 +275,8 @@ func (g *GeminiSummaryFallback) buildSummaryRequest(q SearchQuery, mdl string) i
 	maxOut := g.SummaryMaxOutputTokens
 	if maxOut <= 0 {
 		maxOut = config.DefaultGeminiSummaryMaxOutputTokens
+	} else if maxOut > maxGeminiSummaryOutputTokens {
+		maxOut = maxGeminiSummaryOutputTokens
 	}
 
 	req := interactions.CreateModelInteraction{
