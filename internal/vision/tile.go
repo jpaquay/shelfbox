@@ -396,6 +396,9 @@ func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt 
 		if err == nil {
 			return outText, retries, nil
 		}
+		if ctxErr := parentCtx.Err(); ctxErr != nil {
+			return "", retries, ctxErr
+		}
 		if attempt >= maxRetries || !isRetryableTileError(parentCtx, err) {
 			return "", retries, err
 		}
@@ -438,7 +441,7 @@ func isRetryableTileError(parentCtx context.Context, err error) bool {
 	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
 		return false
 	}
-	if errors.Is(err, ErrMissingAPIKey) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrMissingAPIKey) || errors.Is(err, context.Canceled) || isNonRetryableVisionAuthErr(err) {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

@@ -175,6 +175,10 @@ func RunBatchExtraction(
 			if err == nil {
 				break
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+				break
+			}
 			if attempt+1 >= cfg.MaxAttempts || !cfg.IsRetryable(ctx, err) {
 				break
 			}

@@ -80,8 +80,8 @@ func ProbeGeminiAPIKey(ctx context.Context, apiKey string, baseURL ...string) Ke
 			Message:                "Paid tier key verified — Gemini 4 Neon & Gemini Live 1 enabled.",
 		}
 	}
-	// Do not downgrade a valid key to Free tier on transient 5xx or network errors during the Paid probe.
-	if errN != nil || statusN >= http.StatusInternalServerError {
+	// Do not downgrade a valid key to Free tier on transient 5xx, timeout (408), or network errors during the Paid probe.
+	if errN != nil || statusN == http.StatusRequestTimeout || statusN >= http.StatusInternalServerError {
 		return KeyProbeResult{
 			Valid:       true,
 			Code:        "OK",

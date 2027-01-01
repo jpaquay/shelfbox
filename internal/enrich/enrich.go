@@ -200,6 +200,7 @@ type Service struct {
 	stopOnce       sync.Once
 	lifecycleMu    sync.Mutex
 	stopped        bool
+	workerCancels  []context.CancelFunc
 	wg             sync.WaitGroup
 	droppedJobs    atomic.Int64
 	coverDecodeSem chan struct{}
@@ -319,26 +320,35 @@ func (s *Service) Start(ctx context.Context) {
 		s.lifecycleMu.Unlock()
 		return
 	}
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	s.workerCancels = append(s.workerCancels, workerCancel)
 	s.wg.Add(3)
 	s.lifecycleMu.Unlock()
+	var remaining atomic.Int32
+	remaining.Store(3)
 	for i := 0; i < 3; i++ {
 		go func() {
-			defer s.wg.Done()
+			defer func() {
+				if remaining.Add(-1) == 0 {
+					workerCancel()
+				}
+				s.wg.Done()
+			}()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-workerCtx.Done():
 					return
 				case <-s.stopCh:
 					return
 				case job := <-s.queue:
 					select {
-					case <-ctx.Done():
+					case <-workerCtx.Done():
 						return
 					case <-s.stopCh:
 						return
 					default:
 					}
-					jobCtx := ctx
+					jobCtx := workerCtx
 					if job.UserID != "" {
 						jobCtx = db.WithUserID(jobCtx, job.UserID)
 					}
@@ -366,7 +376,12 @@ func (s *Service) Stop() {
 			close(s.stopCh)
 		}
 	})
+	cancels := s.workerCancels
+	s.workerCancels = nil
 	s.lifecycleMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	s.wg.Wait()
 }
 
