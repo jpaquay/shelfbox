@@ -355,7 +355,7 @@ export async function renderLocations(container, signal) {
         message: t('locations.confirmDeleteLocBody', { name: btn.dataset.delLocName || '' }),
         confirmLabel: t('locations.deleteBtn'),
       });
-      if (!ok) return;
+      if (!ok || signal?.aborted) return;
       await withSubmitLock(btn, async () => {
         try {
           await api('/api/locations/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -377,7 +377,7 @@ export async function renderLocations(container, signal) {
         message: t('locations.confirmDeleteLblBody', { name: btn.dataset.delLblName || '' }),
         confirmLabel: t('locations.deleteBtn'),
       });
-      if (!ok) return;
+      if (!ok || signal?.aborted) return;
       await withSubmitLock(btn, async () => {
         try {
           await api('/api/labels/' + encodeURIComponent(id), { method: 'DELETE' });

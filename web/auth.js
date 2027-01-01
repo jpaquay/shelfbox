@@ -184,7 +184,7 @@ export async function initAuth() {
       await clearOfflineImportQueue();
       resetUserState();
       clearSignedInMetadata();
-    } else if (storageFailed || !uid || (prevUid && prevUid !== uid)) {
+    } else if (storageFailed || !uid || !prevUid || prevUid !== uid) {
       await clearOfflineUserCache();
       await clearOfflineImportQueue();
       resetUserState();

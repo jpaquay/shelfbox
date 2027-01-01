@@ -1,6 +1,6 @@
 import { api, applyDynamicVisuals, esc, url, safeColor, safeHttpUrl, safeImageUrl, state, toast, trapDialogTab, navigate, getScanConfig, resizeImageForUpload, handleAIError, isAbortError, confirmDialog, withSubmitLock } from '../app.js';
 import { openByokWizard, renderQuotaPill } from '../byok_wizard.js';
-import { isDemoMode } from '../auth.js';
+import { clearLocalAuthState, getAuthState, isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tConfidence, tScanStatus } from '../i18n.js';
 
 let activeCandidateId = '';
@@ -229,7 +229,11 @@ export async function postScanWithProgress(formData, onProgress, signal) {
       // ignore non-json error
     }
     if (res.status === 401) {
-      window.dispatchEvent(new CustomEvent('shelfbox:signedout'));
+      const auth = getAuthState();
+      if (auth.auth_mode === 'firebase' && auth.authenticated) {
+        clearLocalAuthState();
+        window.dispatchEvent(new CustomEvent('shelfbox:signedout'));
+      }
     }
     const err = new Error(msg);
     err.status = res.status;
