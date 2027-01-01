@@ -180,16 +180,26 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 			}
 			if trimmed := strings.TrimSpace(opt.BaseURL); trimmed != "" {
 				u, err := url.Parse(trimmed)
-				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
-					return nil, errors.New("HTTP BaseURL must be a valid http or https URL without userinfo")
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(u.Host, "\\ \t") {
+					return nil, errors.New("HTTP BaseURL must be a valid http or https URL without userinfo, query, or fragment")
 				}
 				opt.BaseURL = trimmed
 			} else {
 				opt.BaseURL = ""
 			}
 		}
-		if opt.APIVersion != "" && hasControlChar(opt.APIVersion) {
-			return nil, errors.New("HTTP APIVersion must not contain control characters")
+		if opt.APIVersion != "" {
+			if hasControlChar(opt.APIVersion) {
+				return nil, errors.New("HTTP APIVersion must not contain control characters")
+			}
+			if trimmed := strings.TrimSpace(opt.APIVersion); trimmed != "" {
+				if !isCleanPathSegment(trimmed) {
+					return nil, errors.New("HTTP APIVersion must be a valid path segment")
+				}
+				opt.APIVersion = trimmed
+			} else {
+				opt.APIVersion = ""
+			}
 		}
 		// Clone mutable map/header/pointer fields so callers sharing HTTPOptions across goroutines never race.
 		if opt.Headers != nil {
@@ -439,12 +449,50 @@ func cloneExtraBodyValue(v any, depth int) any {
 		return maps.Clone(x)
 	case map[string]int:
 		return maps.Clone(x)
+	case map[string]int32:
+		return maps.Clone(x)
+	case map[string]int64:
+		return maps.Clone(x)
+	case map[string]uint:
+		return maps.Clone(x)
+	case map[string]float32:
+		return maps.Clone(x)
 	case map[string]float64:
 		return maps.Clone(x)
 	case map[string]bool:
 		return maps.Clone(x)
+	case map[string]map[string]any:
+		out := make(map[string]map[string]any, len(x))
+		for k, m := range x {
+			out[k] = cloneExtraBodyMap(m, depth+1)
+		}
+		return out
+	case map[string]map[string]string:
+		out := make(map[string]map[string]string, len(x))
+		for k, m := range x {
+			out[k] = maps.Clone(m)
+		}
+		return out
 	case map[string][]string:
 		out := make(map[string][]string, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]int:
+		out := make(map[string][]int, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]float64:
+		out := make(map[string][]float64, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]byte:
+		out := make(map[string][]byte, len(x))
 		for k, s := range x {
 			out[k] = slices.Clone(s)
 		}
@@ -469,6 +517,25 @@ func cloneExtraBodyValue(v any, depth int) any {
 			out[i] = cloneExtraBodyValue(item, depth+1)
 		}
 		return out
+	case [][]string:
+		out := make([][]string, len(x))
+		for i, s := range x {
+			out[i] = slices.Clone(s)
+		}
+		return out
+	case [][]any:
+		out := make([][]any, len(x))
+		for i, s := range x {
+			if s == nil {
+				continue
+			}
+			cp := make([]any, len(s))
+			for j, item := range s {
+				cp[j] = cloneExtraBodyValue(item, depth+1)
+			}
+			out[i] = cp
+		}
+		return out
 	case []map[string]any:
 		out := make([]map[string]any, len(x))
 		for i, m := range x {
@@ -477,6 +544,18 @@ func cloneExtraBodyValue(v any, depth int) any {
 		return out
 	case []map[string]string:
 		out := make([]map[string]string, len(x))
+		for i, m := range x {
+			out[i] = maps.Clone(m)
+		}
+		return out
+	case []map[string]int:
+		out := make([]map[string]int, len(x))
+		for i, m := range x {
+			out[i] = maps.Clone(m)
+		}
+		return out
+	case []map[string]float64:
+		out := make([]map[string]float64, len(x))
 		for i, m := range x {
 			out[i] = maps.Clone(m)
 		}

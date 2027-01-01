@@ -54,6 +54,12 @@ type FirestoreStore struct {
 
 // OpenFirestore connects to a Cloud Firestore database (Standard or Enterprise edition).
 func OpenFirestore(ctx context.Context, projectID, databaseID string) (*FirestoreStore, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return nil, fmt.Errorf("%w: FIRESTORE_PROJECT_ID is required", ErrInvalid)
@@ -140,6 +146,20 @@ func (s *FirestoreStore) col(ctx context.Context, name string) (*firestore.Colle
 		return nil, err
 	}
 	return u.Collection(name), nil
+}
+
+func validateTenantAndDocKey(ctx context.Context, key, label string) error {
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return ErrInvalid
+	}
+	if !isValidFirestoreDocKey(key) {
+		return fmt.Errorf("%w: invalid %s", ErrInvalid, label)
+	}
+	return nil
 }
 
 type fsLocationDoc struct {
@@ -573,31 +593,45 @@ func (s *FirestoreStore) fetchSnapshotFromFirestore(ctx context.Context) (*fsUse
 		scansErr  error
 	)
 
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var wg sync.WaitGroup
 	wg.Add(5)
 
 	go func() {
 		defer wg.Done()
-		items, itemsErr = s.listAllItemDocs(ctx)
+		items, itemsErr = s.listAllItemDocs(fetchCtx)
+		if itemsErr != nil {
+			cancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		locations, locsErr = s.loadLocations(ctx)
+		locations, locsErr = s.loadLocations(fetchCtx)
+		if locsErr != nil {
+			cancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		labels, labelsErr = s.loadLabels(ctx)
+		labels, labelsErr = s.loadLabels(fetchCtx)
+		if labelsErr != nil {
+			cancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		serCol, err := s.col(ctx, "series")
+		serCol, err := s.col(fetchCtx, "series")
 		if err != nil {
 			seriesErr = err
+			cancel()
 			return
 		}
-		serDocs, err := serCol.Documents(ctx).GetAll()
+		serDocs, err := serCol.Documents(fetchCtx).GetAll()
 		if err != nil {
 			seriesErr = err
+			cancel()
 			return
 		}
 		series = make([]fsSeriesDoc, 0, len(serDocs))
@@ -605,6 +639,7 @@ func (s *FirestoreStore) fetchSnapshotFromFirestore(ctx context.Context) (*fsUse
 			var d fsSeriesDoc
 			if err := dSnap.DataTo(&d); err != nil {
 				seriesErr = err
+				cancel()
 				return
 			}
 			if d.ID == "" {
@@ -615,14 +650,16 @@ func (s *FirestoreStore) fetchSnapshotFromFirestore(ctx context.Context) (*fsUse
 	}()
 	go func() {
 		defer wg.Done()
-		scansCol, err := s.col(ctx, "scan_sessions")
+		scansCol, err := s.col(fetchCtx, "scan_sessions")
 		if err != nil {
 			scansErr = err
+			cancel()
 			return
 		}
-		pendingDocs, err := scansCol.Where("status", "==", "reviewing").Documents(ctx).GetAll()
+		pendingDocs, err := scansCol.Where("status", "==", "reviewing").Documents(fetchCtx).GetAll()
 		if err != nil {
 			scansErr = err
+			cancel()
 			return
 		}
 		pendingScans = len(pendingDocs)
@@ -918,11 +955,11 @@ func (s *FirestoreStore) CreateItem(ctx context.Context, in ItemInput) (*Item, e
 		Authors:         truncateRunes(in.Authors, maxItemMetaRunes),
 		Illustrators:    truncateRunes(in.Illustrators, maxItemMetaRunes),
 		Publisher:       truncateRunes(in.Publisher, maxItemMetaRunes),
-		PublishedYear:   in.PublishedYear,
+		PublishedYear:   cloneIntPtr(in.PublishedYear),
 		ISBN10:          isbn10,
 		ISBN13:          isbn13,
 		Language:        strings.ToLower(truncateRunes(in.Language, 16)),
-		PageCount:       in.PageCount,
+		PageCount:       cloneIntPtr(in.PageCount),
 		Summary:         truncateRunes(in.Summary, maxItemSummaryRunes),
 		Notes:           truncateRunes(in.Notes, maxItemNotesRunes),
 		LocationID:      strings.TrimSpace(in.LocationID),
@@ -946,6 +983,9 @@ func (s *FirestoreStore) CreateItem(ctx context.Context, in ItemInput) (*Item, e
 }
 
 func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput) (*Item, error) {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return nil, err
+	}
 	title := truncateRunes(in.Title, maxItemTitleRunes)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalid)
@@ -1018,11 +1058,11 @@ func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput
 		cur.Authors = truncateRunes(in.Authors, maxItemMetaRunes)
 		cur.Illustrators = truncateRunes(in.Illustrators, maxItemMetaRunes)
 		cur.Publisher = truncateRunes(in.Publisher, maxItemMetaRunes)
-		cur.PublishedYear = in.PublishedYear
+		cur.PublishedYear = cloneIntPtr(in.PublishedYear)
 		cur.ISBN10 = isbn10
 		cur.ISBN13 = isbn13
 		cur.Language = strings.ToLower(truncateRunes(in.Language, 16))
-		cur.PageCount = in.PageCount
+		cur.PageCount = cloneIntPtr(in.PageCount)
 		cur.Summary = truncateRunes(in.Summary, maxItemSummaryRunes)
 		cur.Notes = truncateRunes(in.Notes, maxItemNotesRunes)
 		cur.LocationID = strings.TrimSpace(in.LocationID)
@@ -1050,6 +1090,9 @@ func (s *FirestoreStore) UpdateItem(ctx context.Context, id string, in ItemInput
 }
 
 func (s *FirestoreStore) DeleteItem(ctx context.Context, id string) error {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "items")
 	if err != nil {
 		return err
@@ -1069,10 +1112,15 @@ func (s *FirestoreStore) DeleteItem(ctx context.Context, id string) error {
 }
 
 func (s *FirestoreStore) SetItemEnrichment(ctx context.Context, id, coverPath, coverSourceURL, summary, isbn10, isbn13, publisher string, year, pageCount *int, statusStr, errMsg string) error {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "items")
 	if err != nil {
 		return err
 	}
+	yearCopy := cloneIntPtr(year)
+	pageCountCopy := cloneIntPtr(pageCount)
 	docRef := c.Doc(id)
 	err = s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(docRef)
@@ -1104,11 +1152,11 @@ func (s *FirestoreStore) SetItemEnrichment(ctx context.Context, id, coverPath, c
 		if cur.Publisher == "" && publisher != "" {
 			cur.Publisher = publisher
 		}
-		if cur.PublishedYear == nil && year != nil {
-			cur.PublishedYear = year
+		if cur.PublishedYear == nil && yearCopy != nil {
+			cur.PublishedYear = cloneIntPtr(yearCopy)
 		}
-		if cur.PageCount == nil && pageCount != nil {
-			cur.PageCount = pageCount
+		if cur.PageCount == nil && pageCountCopy != nil {
+			cur.PageCount = cloneIntPtr(pageCountCopy)
 		}
 		cur.EnrichStatus = statusStr
 		cur.EnrichError = errMsg
@@ -1123,6 +1171,9 @@ func (s *FirestoreStore) SetItemEnrichment(ctx context.Context, id, coverPath, c
 }
 
 func (s *FirestoreStore) SetItemCover(ctx context.Context, id, coverPath, sourceURL string) error {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "items")
 	if err != nil {
 		return err
@@ -1145,6 +1196,9 @@ func (s *FirestoreStore) SetItemCover(ctx context.Context, id, coverPath, source
 }
 
 func (s *FirestoreStore) ClearItemCover(ctx context.Context, id string) error {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "items")
 	if err != nil {
 		return err
@@ -1164,6 +1218,9 @@ func (s *FirestoreStore) ClearItemCover(ctx context.Context, id string) error {
 }
 
 func (s *FirestoreStore) LoanItem(ctx context.Context, id, loanedTo, dueAt string) (*Item, error) {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return nil, err
+	}
 	loanedTo = truncateRunes(loanedTo, maxItemMetaRunes)
 	if loanedTo == "" {
 		return nil, fmt.Errorf("%w: loaned_to is required", ErrInvalid)
@@ -1190,6 +1247,9 @@ func (s *FirestoreStore) LoanItem(ctx context.Context, id, loanedTo, dueAt strin
 }
 
 func (s *FirestoreStore) ReturnItem(ctx context.Context, id string) (*Item, error) {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return nil, err
+	}
 	c, err := s.col(ctx, "items")
 	if err != nil {
 		return nil, err
@@ -1297,6 +1357,9 @@ func (s *FirestoreStore) hydrateSingleDoc(ctx context.Context, doc fsItemDoc) (*
 }
 
 func (s *FirestoreStore) GetItem(ctx context.Context, id string) (*Item, error) {
+	if err := validateTenantAndDocKey(ctx, id, "item ID"); err != nil {
+		return nil, err
+	}
 	c, err := s.col(ctx, "items")
 	if err != nil {
 		return nil, err
@@ -1556,6 +1619,9 @@ func (s *FirestoreStore) ListSeries(ctx context.Context) ([]Series, error) {
 }
 
 func (s *FirestoreStore) GetSeries(ctx context.Context, id string) (*Series, error) {
+	if err := validateTenantAndDocKey(ctx, id, "series ID"); err != nil {
+		return nil, err
+	}
 	c, err := s.col(ctx, "series")
 	if err != nil {
 		return nil, err
@@ -1593,8 +1659,13 @@ func (s *FirestoreStore) GetSeries(ctx context.Context, id string) (*Series, err
 }
 
 func (s *FirestoreStore) UpdateSeries(ctx context.Context, id, itemType, publisher string, expectedTotal *int, notes string) (*Series, error) {
+	if err := validateTenantAndDocKey(ctx, id, "series ID"); err != nil {
+		return nil, err
+	}
 	if expectedTotal != nil && *expectedTotal < 0 {
 		expectedTotal = nil
+	} else {
+		expectedTotal = cloneIntPtr(expectedTotal)
 	}
 	c, err := s.col(ctx, "series")
 	if err != nil {
@@ -1674,6 +1745,9 @@ func (s *FirestoreStore) CreateLocation(ctx context.Context, name, description, 
 	}
 	parentID = strings.TrimSpace(parentID)
 	if parentID != "" {
+		if err := validateTenantAndDocKey(ctx, parentID, "parent location ID"); err != nil {
+			return nil, err
+		}
 		if _, err := c.Doc(parentID).Get(ctx); err != nil {
 			if status.Code(err) == codes.NotFound {
 				return nil, fmt.Errorf("%w: parent location does not exist", ErrInvalid)
@@ -1720,11 +1794,19 @@ func validateLocationParent(locs []Location, id, parentID string) error {
 }
 
 func (s *FirestoreStore) UpdateLocation(ctx context.Context, id, name, description, parentID string) (*Location, error) {
+	if err := validateTenantAndDocKey(ctx, id, "location ID"); err != nil {
+		return nil, err
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("%w: location name is required", ErrInvalid)
 	}
 	parentID = strings.TrimSpace(parentID)
+	if parentID != "" {
+		if !isValidFirestoreDocKey(parentID) {
+			return nil, fmt.Errorf("%w: invalid parent location ID", ErrInvalid)
+		}
+	}
 	if parentID == id {
 		return nil, fmt.Errorf("%w: location cannot be its own parent", ErrInvalid)
 	}
@@ -1779,6 +1861,9 @@ func (s *FirestoreStore) UpdateLocation(ctx context.Context, id, name, descripti
 }
 
 func (s *FirestoreStore) DeleteLocation(ctx context.Context, id string) error {
+	if err := validateTenantAndDocKey(ctx, id, "location ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "locations")
 	if err != nil {
 		return err
@@ -1928,6 +2013,9 @@ func (s *FirestoreStore) CreateLabel(ctx context.Context, name, color string) (*
 }
 
 func (s *FirestoreStore) UpdateLabel(ctx context.Context, id, name, color string) (*Label, error) {
+	if err := validateTenantAndDocKey(ctx, id, "label ID"); err != nil {
+		return nil, err
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
@@ -1975,6 +2063,9 @@ func (s *FirestoreStore) UpdateLabel(ctx context.Context, id, name, color string
 }
 
 func (s *FirestoreStore) DeleteLabel(ctx context.Context, id string) error {
+	if err := validateTenantAndDocKey(ctx, id, "label ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "labels")
 	if err != nil {
 		return err
@@ -2048,6 +2139,9 @@ func (s *FirestoreStore) CreateScanSession(ctx context.Context, imagePath, image
 }
 
 func (s *FirestoreStore) SetScanImagePath(ctx context.Context, sessionID, imagePath string) error {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return err
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return err
@@ -2063,6 +2157,9 @@ func (s *FirestoreStore) SetScanImagePath(ctx context.Context, sessionID, imageP
 }
 
 func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSON string) error {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return err
+	}
 	trimmed := strings.TrimSpace(triageJSON)
 	if trimmed != "" && !json.Valid([]byte(trimmed)) {
 		return fmt.Errorf("%w: invalid triage JSON", ErrInvalid)
@@ -2082,6 +2179,9 @@ func (s *FirestoreStore) SetScanTriage(ctx context.Context, sessionID, triageJSO
 }
 
 func (s *FirestoreStore) SetScanProgress(ctx context.Context, sessionID, progressJSON string) error {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return err
+	}
 	trimmed := strings.TrimSpace(progressJSON)
 	if trimmed != "" && !json.Valid([]byte(trimmed)) {
 		return fmt.Errorf("%w: invalid progress JSON", ErrInvalid)
@@ -2121,6 +2221,9 @@ func (s *FirestoreStore) deleteScanCandidateRefs(ctx context.Context, refs []*fi
 }
 
 func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusStr, errMsg string, candidates []ScanCandidateInput) (*ScanSession, error) {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return nil, err
+	}
 	if !isValidScanSessionStatus(statusStr) {
 		return nil, fmt.Errorf("%w: invalid scan session status", ErrInvalid)
 	}
@@ -2237,6 +2340,9 @@ func (s *FirestoreStore) SaveScanResults(ctx context.Context, sessionID, statusS
 }
 
 func (s *FirestoreStore) AddScanCandidate(ctx context.Context, sessionID string, cand ScanCandidateInput) (*ScanCandidate, error) {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return nil, err
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return nil, err
@@ -2356,6 +2462,9 @@ func (s *FirestoreStore) ListScanSessions(ctx context.Context, limit int) ([]Sca
 }
 
 func (s *FirestoreStore) GetScanSession(ctx context.Context, id string) (*ScanSession, error) {
+	if err := validateTenantAndDocKey(ctx, id, "scan session ID"); err != nil {
+		return nil, err
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return nil, err
@@ -2421,6 +2530,12 @@ func (s *FirestoreStore) GetScanSession(ctx context.Context, id string) (*ScanSe
 }
 
 func (s *FirestoreStore) GetScanCandidate(ctx context.Context, sessionID, candidateID string) (*ScanCandidate, error) {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return nil, err
+	}
+	if !isValidFirestoreDocKey(candidateID) {
+		return nil, fmt.Errorf("%w: invalid scan candidate ID", ErrInvalid)
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return nil, err
@@ -2441,6 +2556,12 @@ func (s *FirestoreStore) GetScanCandidate(ctx context.Context, sessionID, candid
 }
 
 func (s *FirestoreStore) ConfirmScanCandidate(ctx context.Context, sessionID, candidateID, itemID string, edited ItemInput) error {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return err
+	}
+	if !isValidFirestoreDocKey(candidateID) {
+		return fmt.Errorf("%w: invalid scan candidate ID", ErrInvalid)
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return err
@@ -2573,6 +2694,12 @@ func mapBatchConfirmJobError(jErr error) error {
 }
 
 func (s *FirestoreStore) SetScanCandidateStatus(ctx context.Context, sessionID, candidateID, statusStr string) error {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return err
+	}
+	if !isValidFirestoreDocKey(candidateID) {
+		return fmt.Errorf("%w: invalid scan candidate ID", ErrInvalid)
+	}
 	if statusStr != "skipped" && statusStr != "pending" {
 		return fmt.Errorf("%w: invalid candidate status", ErrInvalid)
 	}
@@ -2596,6 +2723,9 @@ func (s *FirestoreStore) SetScanCandidateStatus(ctx context.Context, sessionID, 
 }
 
 func (s *FirestoreStore) DeleteScanSession(ctx context.Context, sessionID string) (string, error) {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return "", err
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return "", err
