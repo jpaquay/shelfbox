@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 //go:embed migrations/001_init.sql
@@ -52,9 +53,15 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
+	if _, err := sqlDB.ExecContext(ctx, "PRAGMA busy_timeout = 5000;"); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("exec pragma %q: %w", "PRAGMA busy_timeout = 5000;", err)
+	}
+	if err := ensureWALMode(ctx, sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("exec pragma %q: %w", "PRAGMA journal_mode = WAL;", err)
+	}
 	pragmas := []string{
-		"PRAGMA busy_timeout = 5000;",
-		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA temp_store = MEMORY;",
@@ -126,16 +133,85 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 	return s.readDB.PingContext(ctx)
 }
 
-func (s *SQLiteStore) runMigrationTx(ctx context.Context, fn func(context.Context, *sql.Conn) error) error {
+const sqliteBusyRetryTimeout = 10 * time.Second
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		primary := se.Code() & 0xff
+		if primary == 5 || primary == 6 { // SQLITE_BUSY, SQLITE_LOCKED
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func retryOnSQLiteBusy(ctx context.Context, timeout time.Duration, fn func() error) error {
+	deadline := time.Now().Add(timeout)
+	backoff := 5 * time.Millisecond
+	const maxBackoff = 100 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := fn()
+		if err == nil || !isSQLiteBusyErr(err) {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		wait := backoff + time.Duration(mrand.IntN(10))*time.Millisecond
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func ensureWALMode(ctx context.Context, sqlDB *sql.DB) error {
+	return retryOnSQLiteBusy(ctx, sqliteBusyRetryTimeout, func() error {
+		var mode string
+		if err := sqlDB.QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&mode); err != nil {
+			return err
+		}
+		if strings.EqualFold(mode, "wal") || strings.EqualFold(mode, "memory") {
+			return nil
+		}
+		return sqlDB.QueryRowContext(ctx, "PRAGMA journal_mode = WAL;").Scan(&mode)
+	})
+}
+
+func (s *SQLiteStore) runImmediateTx(ctx context.Context, fn func(context.Context, *sql.Conn) error) error {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	// Serialize schema checks and DDL across concurrent Open() calls on a fresh or
-	// partially migrated database so two callers never race on ALTER TABLE ADD COLUMN.
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	// Serialize schema checks, DDL, and read-then-write quota updates across concurrent
+	// connections/handles so callers never race on ALTER TABLE or deadlock on SHARED->RESERVED upgrades.
+	if err := retryOnSQLiteBusy(ctx, sqliteBusyRetryTimeout, func() error {
+		_, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`)
+		return err
+	}); err != nil {
 		return err
 	}
 	committed := false
@@ -156,11 +232,11 @@ func (s *SQLiteStore) runMigrationTx(ctx context.Context, fn func(context.Contex
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
-	return s.runMigrationTx(ctx, s.migrateConn)
+	return s.runImmediateTx(ctx, s.migrateConn)
 }
 
 func (s *SQLiteStore) migrateV2(ctx context.Context) error {
-	return s.runMigrationTx(ctx, s.migrateV2Conn)
+	return s.runImmediateTx(ctx, s.migrateV2Conn)
 }
 
 func (s *SQLiteStore) migrateConn(ctx context.Context, conn *sql.Conn) error {
@@ -531,39 +607,45 @@ func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string
 		}
 		return v, false, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var raw string
-	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&raw)
-	if err != nil && err != sql.ErrNoRows {
-		return 0, false, err
-	}
-	cur := 0
-	if err == nil && strings.TrimSpace(raw) != "" {
-		parsed, convErr := strconv.Atoi(strings.TrimSpace(raw))
-		if convErr != nil || parsed < 0 {
-			return limit, false, fmt.Errorf("corrupt quota value for %q", key)
+	var next int
+	var allowed bool
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		var raw string
+		err := conn.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&raw)
+		if err != nil && err != sql.ErrNoRows {
+			return err
 		}
-		cur = parsed
+		cur := 0
+		if err == nil && strings.TrimSpace(raw) != "" {
+			parsed, convErr := strconv.Atoi(strings.TrimSpace(raw))
+			if convErr != nil || parsed < 0 {
+				next = limit
+				allowed = false
+				return fmt.Errorf("corrupt quota value for %q", key)
+			}
+			cur = parsed
+		}
+		if cur >= limit {
+			next = cur
+			allowed = false
+			return nil
+		}
+		next = cur + 1
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			key, strconv.Itoa(next),
+		); err != nil {
+			next = cur
+			allowed = false
+			return err
+		}
+		allowed = true
+		return nil
+	})
+	if err != nil {
+		return next, false, err
 	}
-	if cur >= limit {
-		return cur, false, nil
-	}
-	next := cur + 1
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-		key, strconv.Itoa(next),
-	); err != nil {
-		return cur, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return cur, false, err
-	}
-	return next, true, nil
+	return next, allowed, nil
 }
 
 // ReserveGlobalDailyCap atomically increments a daily global counter if under capLimit for day.
@@ -578,36 +660,36 @@ func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string
 	if capLimit <= 0 {
 		return false, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	var allowed bool
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		var storedDay string
+		var count int
+		err := conn.QueryRowContext(ctx, `SELECT day, count FROM global_counters WHERE key = ?`, key).Scan(&storedDay, &count)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == sql.ErrNoRows || storedDay != day {
+			count = 0
+		} else if count < 0 {
+			return fmt.Errorf("corrupt daily counter value for %q", key)
+		}
+		if count >= capLimit {
+			allowed = false
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO global_counters(key, day, count) VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET day = excluded.day, count = excluded.count
+		`, key, day, count+1); err != nil {
+			return err
+		}
+		allowed = true
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var storedDay string
-	var count int
-	err = tx.QueryRowContext(ctx, `SELECT day, count FROM global_counters WHERE key = ?`, key).Scan(&storedDay, &count)
-	if err != nil && err != sql.ErrNoRows {
-		return false, err
-	}
-	if err == sql.ErrNoRows || storedDay != day {
-		count = 0
-	} else if count < 0 {
-		return false, fmt.Errorf("corrupt daily counter value for %q", key)
-	}
-	if count >= capLimit {
-		return false, nil
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO global_counters(key, day, count) VALUES (?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET day = excluded.day, count = excluded.count
-	`, key, day, count+1); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return allowed, nil
 }
 
 // GetSetting retrieves a setting value by key.
