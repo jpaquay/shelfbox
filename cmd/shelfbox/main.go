@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -56,35 +57,35 @@ func isValidPort(port string) bool {
 
 func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.AuthMode) {
-		return fmt.Errorf("invalid AUTH_MODE %q (contains control characters)", cfg.AuthMode)
+		return fmt.Errorf("invalid AUTH_MODE %q (contains control characters)", crypto.RedactSecrets(cfg.AuthMode))
 	}
 	authMode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
 	if authMode == "" {
 		authMode = "none"
 	}
 	if authMode != "none" && authMode != "firebase" {
-		return fmt.Errorf("invalid AUTH_MODE %q (expected none or firebase)", cfg.AuthMode)
+		return fmt.Errorf("invalid AUTH_MODE %q (expected none or firebase)", crypto.RedactSecrets(cfg.AuthMode))
 	}
 
 	if hasControlChar(cfg.StorageBackend) {
-		return fmt.Errorf("invalid STORAGE_BACKEND %q (contains control characters)", cfg.StorageBackend)
+		return fmt.Errorf("invalid STORAGE_BACKEND %q (contains control characters)", crypto.RedactSecrets(cfg.StorageBackend))
 	}
 	storageBackend := strings.ToLower(strings.TrimSpace(cfg.StorageBackend))
 	if storageBackend == "" {
 		storageBackend = "sqlite"
 	}
 	if storageBackend != "sqlite" && storageBackend != "firestore" {
-		return fmt.Errorf("invalid STORAGE_BACKEND %q (expected sqlite or firestore)", cfg.StorageBackend)
+		return fmt.Errorf("invalid STORAGE_BACKEND %q (expected sqlite or firestore)", crypto.RedactSecrets(cfg.StorageBackend))
 	}
 
 	if hasControlChar(cfg.Host) {
 		return errors.New("HOST contains invalid control characters")
 	}
 	if hasControlChar(cfg.Port) {
-		return fmt.Errorf("invalid PORT %q (contains control characters)", cfg.Port)
+		return fmt.Errorf("invalid PORT %q (contains control characters)", crypto.RedactSecrets(cfg.Port))
 	}
 	if cfg.Port != "" && !isValidPort(strings.TrimSpace(cfg.Port)) {
-		return fmt.Errorf("invalid PORT %q (expected 1-65535)", cfg.Port)
+		return fmt.Errorf("invalid PORT %q (expected 1-65535)", crypto.RedactSecrets(cfg.Port))
 	}
 
 	if authMode == "firebase" && storageBackend != "firestore" {
@@ -111,7 +112,7 @@ func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler)
 	if host == "" || hasControlChar(cfg.Host) {
 		host = config.DefaultHost
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		if ip := net.ParseIP(host[1 : len(host)-1]); ip != nil && ip.To4() == nil {
+		if addr, err := netip.ParseAddr(host[1 : len(host)-1]); err == nil && addr.Is6() && !addr.Is4In6() {
 			host = host[1 : len(host)-1]
 		}
 	}
@@ -149,6 +150,10 @@ func serveWithShutdown(ctx context.Context, srv *http.Server, ln net.Listener, s
 	}
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = defaultShutdownTimeout
+	}
+	if ctx.Err() != nil {
+		_ = ln.Close()
+		return nil
 	}
 
 	errCh := make(chan error, 1)
@@ -214,7 +219,11 @@ func resumePendingEnrichment(ctx context.Context, wg *sync.WaitGroup, store db.S
 }
 
 func redactStartupErr(prefix string, err error) error {
-	return fmt.Errorf("%s: %s", prefix, crypto.RedactSecrets(err.Error()))
+	safePrefix := crypto.RedactSecrets(prefix)
+	if err == nil {
+		return errors.New(safePrefix)
+	}
+	return fmt.Errorf("%s: %s", safePrefix, crypto.RedactSecrets(err.Error()))
 }
 
 func run(ctx context.Context, cfg config.Config) error {

@@ -269,8 +269,14 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if claims.Iat < 0 || claims.Iat > now+clockSkew {
 		return nil, errors.New("token issued in the future")
 	}
+	if claims.Iat > 0 && claims.Exp < claims.Iat-clockSkew {
+		return nil, errors.New("token expired before issuance")
+	}
 	if claims.AuthTim < 0 || (claims.AuthTim > 0 && claims.AuthTim > now+clockSkew) {
 		return nil, errors.New("invalid token auth_time")
+	}
+	if claims.AuthTim > 0 && claims.Exp < claims.AuthTim-clockSkew {
+		return nil, errors.New("token expired before auth_time")
 	}
 	if subtle.ConstantTimeCompare([]byte(claims.Aud), []byte(projectID)) != 1 {
 		return nil, fmt.Errorf("invalid audience %q", claims.Aud)
@@ -529,8 +535,11 @@ func isFirebaseMode(authMode string) bool {
 // ValidateSessionSecret checks whether secret satisfies the minimum length requirement for authMode.
 func ValidateSessionSecret(authMode, secret string) error {
 	if isFirebaseMode(authMode) {
+		if hasControlChar(secret) {
+			return ErrInvalidSessionSecret
+		}
 		trimmed := strings.TrimSpace(secret)
-		if len(trimmed) < MinSessionSecretBytes || hasControlChar(trimmed) {
+		if len(trimmed) < MinSessionSecretBytes {
 			return ErrInvalidSessionSecret
 		}
 	}
@@ -554,7 +563,7 @@ func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *Ses
 	mode := strings.ToLower(strings.TrimSpace(authMode))
 	key := []byte(strings.TrimSpace(secret))
 	if isFirebaseMode(mode) {
-		if len(key) < MinSessionSecretBytes || hasControlChar(string(key)) {
+		if hasControlChar(secret) || len(key) < MinSessionSecretBytes {
 			log.Println("ERROR: SESSION_SECRET is empty, shorter than 32 bytes, or contains control characters in firebase mode; failing closed")
 			return &SessionManager{
 				AuthMode:  mode,
@@ -855,7 +864,8 @@ func isPublicRoute(rawPath string) bool {
 	if cleanPath == "/healthz" || cleanPath == "/livez" || cleanPath == "/readyz" || strings.HasPrefix(cleanPath, "/api/auth/") {
 		return true
 	}
-	if strings.HasPrefix(cleanPath, "/api/") || cleanPath == "/api" || strings.HasPrefix(cleanPath, "/ws/") || cleanPath == "/ws" {
+	lowerPath := strings.ToLower(cleanPath)
+	if strings.HasPrefix(lowerPath, "/api/") || lowerPath == "/api" || strings.HasPrefix(lowerPath, "/ws/") || lowerPath == "/ws" {
 		return false
 	}
 	return true

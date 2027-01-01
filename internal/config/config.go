@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -413,8 +414,11 @@ func normalizeAIBackend(raw string) string {
 }
 
 func getEnvBool(key string, fallback bool) bool {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
-	switch raw {
+	raw := os.Getenv(key)
+	if hasControlChar(raw) {
+		return fallback
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "true", "1", "yes", "on":
 		return true
 	case "false", "0", "no", "off":
@@ -425,11 +429,15 @@ func getEnvBool(key string, fallback bool) bool {
 }
 
 func getEnvInt(key string, fallback, minVal, maxVal int) int {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
+	raw := os.Getenv(key)
+	if hasControlChar(raw) {
 		return fallback
 	}
-	v, err := strconv.Atoi(raw)
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(s)
 	if err != nil || v < minVal || v > maxVal {
 		return fallback
 	}
@@ -523,7 +531,7 @@ func (c Config) EffectiveHTTPWriteTimeoutSec() int {
 }
 
 func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQuotaOverride {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.Trim(raw, " \t")
 	if trimmed == "" {
 		return nil
 	}
@@ -636,7 +644,7 @@ func normalizePublicBaseURL(raw string) string {
 		return ""
 	}
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if s == "" || strings.ContainsAny(s, " \t\\") {
+	if s == "" || strings.ContainsRune(s, '\\') || strings.IndexFunc(s, unicode.IsSpace) >= 0 {
 		return ""
 	}
 	u, err := url.Parse(s)
