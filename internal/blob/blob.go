@@ -82,6 +82,7 @@ type boundedReadCloser struct {
 	remaining int64
 	errMsg    string
 	exceeded  bool
+	eof       bool
 }
 
 func (b *boundedReadCloser) Read(p []byte) (int, error) {
@@ -91,6 +92,9 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 	if b.exceeded {
 		return 0, errors.New(b.errMsg)
 	}
+	if b.eof {
+		return 0, io.EOF
+	}
 	if b.remaining <= 0 {
 		var probe [1]byte
 		n, err := b.r.Read(probe[:])
@@ -99,6 +103,9 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 			return 0, errors.New(b.errMsg)
 		}
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				b.eof = true
+			}
 			return 0, err
 		}
 		return 0, nil
@@ -109,6 +116,9 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
 	if n > 0 {
 		b.remaining -= int64(n)
+	}
+	if errors.Is(err, io.EOF) {
+		b.eof = true
 	}
 	return n, err
 }
