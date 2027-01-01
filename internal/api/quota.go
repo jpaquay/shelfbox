@@ -87,7 +87,7 @@ func (s *Server) getIntSetting(ctx context.Context, key string) int {
 }
 
 func (s *Server) isUnlimitedUser(ctx context.Context) bool {
-	if s.Cfg.AuthMode != "firebase" || len(s.Cfg.UnlimitedEmails) == 0 {
+	if !isFirebaseAuthMode(s.Cfg.AuthMode) || len(s.Cfg.UnlimitedEmails) == 0 {
 		return false
 	}
 	u := auth.UserFromContext(ctx)
@@ -110,7 +110,7 @@ func (s *Server) effectiveStarterLimits(ctx context.Context) (scans, voice, quic
 	scans = s.Cfg.StarterScanLimit
 	voice = s.Cfg.StarterVoiceLimit
 	quickScans = s.Cfg.StarterQuickScanLimit
-	if s.Cfg.AuthMode != "firebase" || len(s.Cfg.UserQuotaOverrides) == 0 {
+	if !isFirebaseAuthMode(s.Cfg.AuthMode) || len(s.Cfg.UserQuotaOverrides) == 0 {
 		return scans, voice, quickScans
 	}
 	u := auth.UserFromContext(ctx)
@@ -163,7 +163,7 @@ func (s *Server) getQuotaStatus(ctx context.Context) QuotaStatus {
 		UserKeyStatus:          status,
 		ServerKeyAvailable:     (s.Cfg.AllowServerGeminiKey && strings.TrimSpace(s.Cfg.GeminiAPIKey) != "") || s.ServerTarget.IsVertex(),
 		Unlimited:              s.isUnlimitedUser(ctx),
-		QuotaEnforced:          s.Cfg.AuthMode == "firebase",
+		QuotaEnforced:          isFirebaseAuthMode(s.Cfg.AuthMode),
 	}
 }
 
@@ -213,7 +213,7 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	}
 
 	// Server-hosted key / Vertex ADC path ("env" or "vertex")
-	if s.Cfg.AuthMode != "firebase" {
+	if !isFirebaseAuthMode(s.Cfg.AuthMode) {
 		return apiKey, keySource, noop, noop, nil
 	}
 
@@ -481,7 +481,7 @@ func (s *Server) encryptUserAPIKey(ctx context.Context, plaintext string) (strin
 		return "", s.VaultErr
 	}
 	if s.Vault == nil {
-		if s.Cfg.AuthMode == "firebase" || s.Cfg.StorageBackend == "firestore" {
+		if isFirebaseAuthMode(s.Cfg.AuthMode) || isFirestoreBackend(s.Cfg.StorageBackend) {
 			return "", errors.New("BYOK encryption vault unavailable: KEY_ENCRYPTION_SECRET is required")
 		}
 		return plaintext, nil
@@ -502,7 +502,7 @@ func (s *Server) decryptUserAPIKey(ctx context.Context, stored string) (string, 
 		return "", s.VaultErr
 	}
 	if s.Vault == nil {
-		if s.Cfg.AuthMode == "firebase" || s.Cfg.StorageBackend == "firestore" {
+		if isFirebaseAuthMode(s.Cfg.AuthMode) || isFirestoreBackend(s.Cfg.StorageBackend) {
 			return "", errors.New("BYOK encryption vault unavailable: KEY_ENCRYPTION_SECRET is required")
 		}
 		return stored, nil

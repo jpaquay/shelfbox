@@ -594,16 +594,33 @@ export function createOfflineQueue({
     return items.slice().sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   }
 
-  async function put(entry) {
+  async function put(entry, expectedGen) {
     const db = await getDb();
+    if (expectedGen !== undefined && expectedGen !== queueGeneration) {
+      const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+      clearedErr.code = 'QUEUE_CLEARED';
+      throw clearedErr;
+    }
     if (db) {
       try {
         await idbTx(db, 'readwrite', (store) => store.put(entry));
+        if (expectedGen !== undefined && expectedGen !== queueGeneration) {
+          try { await idbTx(db, 'readwrite', (store) => store.delete(entry.id)); } catch {}
+          const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+          clearedErr.code = 'QUEUE_CLEARED';
+          throw clearedErr;
+        }
         syncPendingFlag(1);
         return entry;
-      } catch {
+      } catch (err) {
+        if (err?.code === 'QUEUE_CLEARED') throw err;
         // fall through to localStorage
       }
+    }
+    if (expectedGen !== undefined && expectedGen !== queueGeneration) {
+      const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+      clearedErr.code = 'QUEUE_CLEARED';
+      throw clearedErr;
     }
     const items = readLS().filter((it) => it.id !== entry.id);
     items.push(entry);
@@ -684,7 +701,12 @@ export function createOfflineQueue({
       lastError: '',
       status: 'queued',
     };
-    await put(entry);
+    await put(entry, gen);
+    if (gen !== queueGeneration) {
+      const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+      clearedErr.code = 'QUEUE_CLEARED';
+      throw clearedErr;
+    }
     return { entry, duplicate: false };
   }
 
@@ -752,9 +774,9 @@ export function createOfflineQueue({
             status: (status === 400 || status === 413) ? 'failed' : 'queued',
           };
           try {
-            await put(nextEntry);
+            await put(nextEntry, gen);
           } catch {
-            // Preserve loop progress even if localStorage metadata update hits quota.
+            // Preserve loop progress even if queue was cleared or localStorage metadata update hits quota.
           }
           if (status === 403 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
             break;

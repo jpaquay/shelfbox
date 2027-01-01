@@ -314,7 +314,7 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, keySource, _, _, _ := s.resolveGeminiConfig(r.Context())
-	if s.Cfg.AuthMode == "firebase" && keySource != "settings" && !auth.IsEmailVerified(r.Context()) {
+	if isFirebaseAuthMode(s.Cfg.AuthMode) && keySource != "settings" && !auth.IsEmailVerified(r.Context()) {
 		writeCodeError(w, http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Please verify your Google account email or connect your own AI Studio API key.")
 		return
 	}
