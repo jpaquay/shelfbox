@@ -509,7 +509,9 @@ func (s *Server) handleDeleteScan(w http.ResponseWriter, r *http.Request) {
 	}
 	if imgPath != "" && s.Blobs != nil {
 		if base := filepath.Base(imgPath); isSafeBlobFilename(base) {
-			_ = s.Blobs.Delete(r.Context(), blob.KindScans, base)
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Blobs.Delete(cleanupCtx, blob.KindScans, base)
+			cancelCleanup()
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
@@ -652,10 +654,12 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var item *db.Item
+	createdNew := false
 	if cand.ConfirmedItemID != "" {
 		item, err = s.Store.UpdateItem(r.Context(), cand.ConfirmedItemID, in)
 	} else {
 		item, err = s.Store.CreateItem(r.Context(), in)
+		createdNew = err == nil
 	}
 	if err != nil {
 		writeStoreError(w, err)
@@ -663,6 +667,11 @@ func (s *Server) handleConfirmCandidate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cid, item.ID, in); err != nil {
+		if createdNew {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Store.DeleteItem(cleanupCtx, item.ID)
+			cancelCleanup()
+		}
 		writeStoreError(w, err)
 		return
 	}

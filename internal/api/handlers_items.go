@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -124,6 +126,14 @@ func validateItemInputBounds(in *db.ItemInput) error {
 	case len(in.LabelIDs) > maxItemLabels:
 		return fmt.Errorf("too many label_ids")
 	}
+	if err := validateImportItemScalars(in); err != nil {
+		return err
+	}
+	for _, f := range []string{in.EnrichStatus, in.LoanedTo, in.LoanDueAt, in.ScanCandidateID, in.CoverSourceURL} {
+		if hasInvalidUTF8OrNUL(f) {
+			return fmt.Errorf("invalid text encoding or NUL byte")
+		}
+	}
 	if loc := strings.TrimSpace(in.LocationID); loc != "" && !isValidResourceID(loc) {
 		return fmt.Errorf("invalid location_id")
 	}
@@ -131,6 +141,9 @@ func validateItemInputBounds(in *db.ItemInput) error {
 		return fmt.Errorf("invalid scan_candidate_id")
 	}
 	for _, lid := range in.LabelIDs {
+		if hasInvalidUTF8OrNUL(lid) {
+			return fmt.Errorf("invalid text encoding or NUL byte")
+		}
 		if trimmed := strings.TrimSpace(lid); trimmed != "" && !isValidResourceID(trimmed) {
 			return fmt.Errorf("invalid label_id")
 		}
@@ -319,6 +332,9 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if items == nil {
+		items = []db.Item{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items": items,
 		"total": total,
@@ -423,7 +439,9 @@ func (s *Server) handleDeleteItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if item.CoverPath != "" && !strings.HasPrefix(item.CoverPath, "shared:") && s.Blobs != nil {
 		if base := filepath.Base(item.CoverPath); isSafeBlobFilename(base) {
-			_ = s.Blobs.Delete(r.Context(), blob.KindCovers, base)
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, base)
+			cancelCleanup()
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
@@ -625,14 +643,25 @@ func (s *Server) handleUploadItemCover(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to store cover image")
 		return
 	}
+	oldBase := ""
 	if existing.CoverPath != "" && !strings.HasPrefix(existing.CoverPath, "shared:") {
-		if base := filepath.Base(existing.CoverPath); isSafeBlobFilename(base) && base != filename {
-			_ = s.Blobs.Delete(r.Context(), blob.KindCovers, base)
+		if base := filepath.Base(existing.CoverPath); isSafeBlobFilename(base) {
+			oldBase = base
 		}
 	}
 	if err := s.Store.SetItemCover(r.Context(), id, filename, ""); err != nil {
+		if oldBase != filename {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, filename)
+			cancelCleanup()
+		}
 		writeStoreError(w, err)
 		return
+	}
+	if oldBase != "" && oldBase != filename {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, oldBase)
+		cancelCleanup()
 	}
 	item, err := s.Store.GetItem(r.Context(), id)
 	if err != nil {
@@ -653,14 +682,16 @@ func (s *Server) handleDeleteItemCover(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if item.CoverPath != "" && !strings.HasPrefix(item.CoverPath, "shared:") && s.Blobs != nil {
-		if base := filepath.Base(item.CoverPath); isSafeBlobFilename(base) {
-			_ = s.Blobs.Delete(r.Context(), blob.KindCovers, base)
-		}
-	}
 	if err := s.Store.ClearItemCover(r.Context(), id); err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if item.CoverPath != "" && !strings.HasPrefix(item.CoverPath, "shared:") && s.Blobs != nil {
+		if base := filepath.Base(item.CoverPath); isSafeBlobFilename(base) {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, base)
+			cancelCleanup()
+		}
 	}
 	updated, err := s.Store.GetItem(r.Context(), id)
 	if err != nil {
@@ -746,6 +777,10 @@ func (s *Server) handleLoanItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "loan field exceeds max length")
 		return
 	}
+	if hasInvalidUTF8OrNUL(body.LoanedTo) || hasInvalidUTF8OrNUL(body.LoanDueAt) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
+		return
+	}
 	item, err := s.Store.LoanItem(r.Context(), id, body.LoanedTo, body.LoanDueAt)
 	if err != nil {
 		writeStoreError(w, err)
@@ -811,6 +846,10 @@ func (s *Server) handleUpdateSeries(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "series field exceeds max length")
 		return
 	}
+	if hasInvalidUTF8OrNUL(body.ItemType) || hasInvalidUTF8OrNUL(body.Publisher) || hasInvalidUTF8OrNUL(body.Notes) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
+		return
+	}
 	if body.ExpectedTotal != nil && (*body.ExpectedTotal < 0 || *body.ExpectedTotal > maxExpectedTotal) {
 		writeError(w, http.StatusBadRequest, "expected_total out of bounds")
 		return
@@ -844,6 +883,10 @@ func (s *Server) handleWishlistMissing(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.Title) > maxItemTitleLen {
 		writeError(w, http.StatusBadRequest, "title exceeds max length")
+		return
+	}
+	if hasInvalidUTF8OrNUL(body.Title) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
 		return
 	}
 	title := strings.TrimSpace(body.Title)

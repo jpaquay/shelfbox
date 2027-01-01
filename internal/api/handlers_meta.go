@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -26,7 +27,10 @@ import (
 	"github.com/jpaquay/shelfbox/internal/vision"
 )
 
-const maxLocationNameLen = 200
+const (
+	maxLocationNameLen = 200
+	maxExportItems     = 100_000
+)
 
 var preferredLangRe = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{2,8})*$`)
 
@@ -296,6 +300,9 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = config.DefaultEnrichMissingBatchLimit
 	}
+	if limit > db.MaxListItemsLimit {
+		limit = db.MaxListItemsLimit
+	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n < limit {
 			limit = n
@@ -361,6 +368,10 @@ func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "location field exceeds max length")
 		return
 	}
+	if hasInvalidUTF8OrNUL(body.Name) || hasInvalidUTF8OrNUL(body.Description) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
+		return
+	}
 	if pid := strings.TrimSpace(body.ParentID); pid != "" && !isValidResourceID(pid) {
 		writeError(w, http.StatusBadRequest, "invalid parent_id")
 		return
@@ -390,6 +401,10 @@ func (s *Server) handleUpdateLocation(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.Name) > maxLocationNameLen || len(body.Description) > maxItemTextLen {
 		writeError(w, http.StatusBadRequest, "location field exceeds max length")
+		return
+	}
+	if hasInvalidUTF8OrNUL(body.Name) || hasInvalidUTF8OrNUL(body.Description) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
 		return
 	}
 	if pid := strings.TrimSpace(body.ParentID); pid != "" && !isValidResourceID(pid) {
@@ -439,6 +454,10 @@ func (s *Server) handleCreateLabel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "label field exceeds max length")
 		return
 	}
+	if hasInvalidUTF8OrNUL(body.Name) || hasInvalidUTF8OrNUL(body.Color) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
+		return
+	}
 	lb, err := s.Store.CreateLabel(r.Context(), body.Name, body.Color)
 	if err != nil {
 		writeStoreError(w, err)
@@ -463,6 +482,10 @@ func (s *Server) handleUpdateLabel(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.Name) > maxResourceIDLen || len(body.Color) > maxItemCodeLen {
 		writeError(w, http.StatusBadRequest, "label field exceeds max length")
+		return
+	}
+	if hasInvalidUTF8OrNUL(body.Name) || hasInvalidUTF8OrNUL(body.Color) {
+		writeError(w, http.StatusBadRequest, "invalid text encoding or NUL byte")
 		return
 	}
 	lb, err := s.Store.UpdateLabel(r.Context(), id, body.Name, body.Color)
@@ -659,6 +682,9 @@ func (s *Server) listAllItemsForExport(ctx context.Context) ([]db.Item, error) {
 		if len(page) == 0 {
 			break
 		}
+		if len(all) > maxExportItems-len(page) {
+			return nil, fmt.Errorf("%w: export exceeds maximum of %d items", db.ErrInvalid, maxExportItems)
+		}
 		all = append(all, page...)
 		if offset > math.MaxInt-len(page) {
 			break
@@ -791,6 +817,10 @@ func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 		safeLabels[i] = sanitizeExportLabel(lb)
 	}
 
+	if err := r.Context().Err(); err != nil {
+		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "export canceled")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-export.json"`)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -851,6 +881,10 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if err := r.Context().Err(); err != nil {
+		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "export canceled")
+		return
+	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="shelfbox-export.csv"`)
 	cw := csv.NewWriter(w)
@@ -861,6 +895,9 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		"rating", "loaned_to", "summary",
 	})
 	for _, it := range items {
+		if r.Context().Err() != nil {
+			return
+		}
 		yr := ""
 		if it.PublishedYear != nil {
 			yr = strconv.Itoa(*it.PublishedYear)
