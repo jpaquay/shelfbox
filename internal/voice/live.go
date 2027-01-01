@@ -934,6 +934,10 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 
 	b.mu.Lock()
 	if b.closed || ctx.Err() != nil || sessionCtx.Err() != nil || b.epoch != startEpoch {
+		if !b.closed && b.epoch == startEpoch {
+			b.sessionCtx = nil
+			b.sessionCancel = nil
+		}
 		b.mu.Unlock()
 		sessionCancel()
 		_ = newConn.Close(websocket.StatusNormalClosure, "closed")
@@ -1331,6 +1335,8 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 				} else {
 					keySource = "env"
 				}
+			} else {
+				keySource = "settings"
 			}
 		}
 		target = freshTarget
@@ -1377,6 +1383,10 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 			}
 			if ctx.Err() != nil {
 				break
+			}
+			if b.cfg.CheckRevoked != nil && b.cfg.CheckRevoked(ctx) {
+				b.stopIfEpochWithError(expectedEpoch, "SESSION_REVOKED", "Session has been revoked.")
+				return
 			}
 			if attempt == 1 {
 				b.mu.Lock()

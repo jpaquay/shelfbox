@@ -188,7 +188,11 @@ func RunBatchExtraction(
 				cfg.OnRetry(item.ID, attempt+1, err, delay)
 			}
 			if sleepErr := sleepWithContext(ctx, delay, cfg.Sleep); sleepErr != nil {
-				err = sleepErr
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				} else {
+					err = sleepErr
+				}
 				break
 			}
 		}

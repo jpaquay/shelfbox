@@ -6,6 +6,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/apierrors"
 )
 
 const (
@@ -89,6 +92,18 @@ func isRetryableEnrichError(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	var interactionsErr *apierrors.APIError
+	if errors.As(err, &interactionsErr) && interactionsErr != nil {
+		return isRetryableEnrichHTTPStatus(interactionsErr.StatusCode)
+	}
+	var genaiErr genai.APIError
+	if errors.As(err, &genaiErr) {
+		return isRetryableEnrichHTTPStatus(genaiErr.Code)
+	}
+	var genaiErrPtr *genai.APIError
+	if errors.As(err, &genaiErrPtr) && genaiErrPtr != nil {
+		return isRetryableEnrichHTTPStatus(genaiErrPtr.Code)
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTransientEnrich) {
 		return true
 	}
@@ -103,15 +118,33 @@ func isRetryableEnrichError(ctx context.Context, err error) bool {
 		return false
 	}
 	return strings.Contains(lower, "http 408") ||
+		strings.Contains(lower, "status 408") ||
+		strings.Contains(lower, "request timeout") ||
 		strings.Contains(lower, "http 429") ||
+		strings.Contains(lower, "status 429") ||
 		strings.Contains(lower, "http 500") ||
+		strings.Contains(lower, "status 500") ||
 		strings.Contains(lower, "http 502") ||
+		strings.Contains(lower, "status 502") ||
 		strings.Contains(lower, "http 503") ||
+		strings.Contains(lower, "status 503") ||
 		strings.Contains(lower, "http 504") ||
+		strings.Contains(lower, "status 504") ||
 		strings.Contains(lower, "timeout") ||
 		strings.Contains(lower, "temporary") ||
 		strings.Contains(lower, "too many requests") ||
-		strings.Contains(lower, "service unavailable")
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "service unavailable") ||
+		strings.Contains(lower, "overloaded")
+}
+
+func isRetryableEnrichHTTPStatus(code int) bool {
+	switch code {
+	case 408, 429, 500, 502, 503, 504:
+		return true
+	default:
+		return false
+	}
 }
 
 func enrichBackoff(attempt int, baseDelay, maxDelay time.Duration) time.Duration {
@@ -225,7 +258,11 @@ func RunBatchSearch(
 				cfg.OnRetry(i, attempt+1, err, delay)
 			}
 			if sleepErr := sleepEnrichWithContext(ctx, delay, cfg.Sleep); sleepErr != nil {
-				err = sleepErr
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				} else {
+					err = sleepErr
+				}
 				break
 			}
 		}
