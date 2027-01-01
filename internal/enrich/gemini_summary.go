@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -187,7 +188,7 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	if err != nil {
 		return "", err
 	}
-	if client == nil {
+	if client == nil || client.Interactions == nil {
 		return "", fmt.Errorf("genai client is nil")
 	}
 	if err := ctx.Err(); err != nil {
@@ -291,17 +292,25 @@ func CountSearchQueries(interaction *interactions.Interaction) int {
 	if interaction.Usage != nil {
 		for _, gt := range interaction.Usage.GroundingToolCount {
 			if gt.Type != nil && *gt.Type == interactions.GroundingToolCountTypeGoogleSearch && gt.Count != nil && *gt.Count > 0 {
-				usageCount += *gt.Count
+				if *gt.Count > math.MaxInt-usageCount {
+					usageCount = math.MaxInt
+				} else {
+					usageCount += *gt.Count
+				}
 			}
 		}
 	}
 	stepCount := 0
 	for _, step := range interaction.Steps {
 		if step.Type == interactions.StepTypeGoogleSearchCall && step.GoogleSearchCallStep != nil {
-			if n := len(step.GoogleSearchCallStep.Arguments.Queries); n > 0 {
-				stepCount += n
+			n := len(step.GoogleSearchCallStep.Arguments.Queries)
+			if n <= 0 {
+				n = 1
+			}
+			if n > math.MaxInt-stepCount {
+				stepCount = math.MaxInt
 			} else {
-				stepCount++
+				stepCount += n
 			}
 		}
 	}

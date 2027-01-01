@@ -137,6 +137,12 @@ func decisionAPIVersion(target aiclient.Target) string {
 // (low-res image, zero output tokens) to route clear covers/barcodes to Gemini 3.5 Flash-Lite
 // and reserve Gemini 4 Helium/Hydrogen for degraded, stylized, or single-spine shots.
 func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*SingleItemTriage, error) {
+	if g == nil {
+		return nil, ErrMissingAPIKey
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if g.runSingleTriageFunc != nil {
 		return g.runSingleTriageFunc(ctx, imageBytes, mimeType, apiKey)
 	}
@@ -151,6 +157,9 @@ func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte
 	client, err := g.getClient(target, decisionAPIVersion(target))
 	if err != nil {
 		return nil, fmt.Errorf("create genai client for single-item decision triage: %w", err)
+	}
+	if client == nil || client.Decisions == nil {
+		return nil, fmt.Errorf("create genai client for single-item decision triage: nil decisions client")
 	}
 
 	encoded := base64.StdEncoding.EncodeToString(imageBytes)
@@ -219,7 +228,20 @@ func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte
 	return parseSingleItemDecisionResponse(resp.CreateDecisionResponse, latencyMs), nil
 }
 
+func sanitizeDecisionFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
 func parseSingleItemDecisionResponse(res *decisions.CreateDecisionResponse, latencyMs int64) *SingleItemTriage {
+	if res == nil {
+		return &SingleItemTriage{
+			Model:     DefaultDecisionModel,
+			LatencyMs: latencyMs,
+		}
+	}
 	ans := res.GetAnswers()
 	inTok := 0
 	outTok := 0
@@ -233,13 +255,13 @@ func parseSingleItemDecisionResponse(res *decisions.CreateDecisionResponse, late
 	}
 	noulVal := func(k string) float64 {
 		if a, ok := ans[k]; ok && a.NoulAnswer != nil {
-			return a.NoulAnswer.Noul
+			return sanitizeDecisionFloat(a.NoulAnswer.Noul)
 		}
 		return 0
 	}
 	choiceVal := func(k string) (string, float64) {
 		if a, ok := ans[k]; ok && a.ChoiceAnswer != nil {
-			return a.ChoiceAnswer.Choice, a.ChoiceAnswer.Confidence
+			return a.ChoiceAnswer.Choice, sanitizeDecisionFloat(a.ChoiceAnswer.Confidence)
 		}
 		return "", 0
 	}
@@ -326,6 +348,12 @@ func buildSingleItemPrompt(triage *SingleItemTriage) string {
 // TriageImage runs Pass 0 using Gemini Decision 2 (low-res image, zero output tokens)
 // to measure scene framing, density, visual hazards, and coarse shelf boundaries.
 func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mimeType, apiKey string) (*ScanTriage, error) {
+	if g == nil {
+		return nil, ErrMissingAPIKey
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target, err := g.resolveTarget(apiKey)
 	if err != nil {
 		return nil, err
@@ -337,6 +365,9 @@ func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mim
 	client, err := g.getClient(target, decisionAPIVersion(target))
 	if err != nil {
 		return nil, fmt.Errorf("create genai client for decision triage: %w", err)
+	}
+	if client == nil || client.Decisions == nil {
+		return nil, fmt.Errorf("create genai client for decision triage: nil decisions client")
 	}
 
 	encoded := base64.StdEncoding.EncodeToString(imageBytes)
@@ -461,6 +492,14 @@ func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mim
 }
 
 func parseDecisionResponse(res *decisions.CreateDecisionResponse, latencyMs int64) *ScanTriage {
+	if res == nil {
+		return &ScanTriage{
+			Model:            DefaultDecisionModel,
+			LatencyMs:        latencyMs,
+			ShelfTiers:       1,
+			RecommendedTiles: 2,
+		}
+	}
 	ans := res.GetAnswers()
 	inTok := 0
 	outTok := 0
@@ -475,19 +514,19 @@ func parseDecisionResponse(res *decisions.CreateDecisionResponse, latencyMs int6
 
 	noulVal := func(k string) float64 {
 		if a, ok := ans[k]; ok && a.NoulAnswer != nil {
-			return a.NoulAnswer.Noul
+			return sanitizeDecisionFloat(a.NoulAnswer.Noul)
 		}
 		return 0
 	}
 	choiceVal := func(k string) (string, float64) {
 		if a, ok := ans[k]; ok && a.ChoiceAnswer != nil {
-			return a.ChoiceAnswer.Choice, a.ChoiceAnswer.Confidence
+			return a.ChoiceAnswer.Choice, sanitizeDecisionFloat(a.ChoiceAnswer.Confidence)
 		}
 		return "", 0
 	}
 	scoreVal := func(k string) float64 {
 		if a, ok := ans[k]; ok && a.ScoreAnswer != nil {
-			return a.ScoreAnswer.Score
+			return sanitizeDecisionFloat(a.ScoreAnswer.Score)
 		}
 		return 0
 	}
@@ -679,7 +718,7 @@ func estimateBooksFromTriage(t *ScanTriage) int {
 func estimateTotalBooks(densityScore float64) float64 {
 	// Score criteria midpoints: [5, 18, 35, 60, 98, 145]
 	anchors := []float64{5, 18, 35, 60, 98, 145}
-	if densityScore <= 0 {
+	if math.IsNaN(densityScore) || densityScore <= 0 {
 		return anchors[0]
 	}
 	if densityScore >= float64(len(anchors)-1) {

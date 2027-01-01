@@ -119,6 +119,9 @@ func NewGeminiAnalyzerWithTarget(serverTarget aiclient.Target, defaultModel stri
 }
 
 func (g *GeminiAnalyzer) resolveTarget(apiKey string) (aiclient.Target, error) {
+	if g == nil {
+		return aiclient.Target{}, ErrMissingAPIKey
+	}
 	server := g.ServerTarget
 	if !server.IsConfigured() && strings.TrimSpace(g.DefaultAPIKey) != "" {
 		server = aiclient.ForAPIKey(g.DefaultAPIKey)
@@ -145,6 +148,9 @@ func (g *GeminiAnalyzer) resolveModel(model string) string {
 }
 
 func (g *GeminiAnalyzer) getClient(target aiclient.Target, apiVersion string) (*genai.Client, error) {
+	if g == nil {
+		return nil, ErrMissingAPIKey
+	}
 	credHash := ""
 	if target.IsAIStudio() {
 		sum := sha256.Sum256([]byte(strings.TrimSpace(target.APIKey)))
@@ -348,6 +354,12 @@ func resolutionForMode(scanMode string) interactions.MediaResolution {
 }
 
 func (g *GeminiAnalyzer) AnalyzeBookshelf(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string) ([]DetectedBook, error) {
+	if g == nil {
+		return nil, ErrMissingAPIKey
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res, err := g.AnalyzeBookshelfDetailed(ctx, imageBytes, mimeType, apiKey, model, scanMode)
 	if err != nil {
 		return nil, err
@@ -360,6 +372,12 @@ func (g *GeminiAnalyzer) AnalyzeBookshelfDetailed(ctx context.Context, imageByte
 }
 
 func (g *GeminiAnalyzer) AnalyzeBookshelfWithProgress(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string, onProgress ProgressFunc) (*ScanResult, error) {
+	if g == nil {
+		return nil, ErrMissingAPIKey
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return g.analyzeDetailed(ctx, imageBytes, mimeType, apiKey, model, scanMode, onProgress)
 }
 
@@ -406,6 +424,12 @@ func (g *GeminiAnalyzer) IdentifySingleItem(ctx context.Context, imageBytes []by
 // to pick Gemini 3.5 Flash-Lite (fast path) or Gemini 4 Helium, with automatic
 // quality-gated escalation to Helium if the fast-path output is empty or fails.
 func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model string) (*SingleItemResult, error) {
+	if g == nil {
+		return nil, ErrMissingAPIKey
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	img, normBytes, normMime, decErr := normalizeImageForVision(imageBytes, mimeType)
 	if errors.Is(decErr, ErrImageTooLarge) {
 		return nil, decErr
@@ -545,6 +569,12 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 	thinking interactions.ThinkingLevel,
 	maxOutputTokens int,
 ) (string, error) {
+	if g == nil {
+		return "", ErrMissingAPIKey
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if g.runVisionFunc != nil {
 		return g.runVisionFunc(ctx, prompt, schema, imageBytes, mimeType, apiKey, model, res, thinking, maxOutputTokens)
 	}
@@ -559,6 +589,9 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 	client, err := g.getClient(target, "")
 	if err != nil {
 		return "", fmt.Errorf("create genai client: %w", err)
+	}
+	if client == nil || client.Interactions == nil {
+		return "", fmt.Errorf("create genai client: nil interactions client")
 	}
 
 	encoded := base64.StdEncoding.EncodeToString(imageBytes)
@@ -1026,6 +1059,9 @@ func normalizedBookKey(b DetectedBook) string {
 }
 
 func boxIoU(a, b [4]int) float64 {
+	if a[2] <= a[0] || a[3] <= a[1] || b[2] <= b[0] || b[3] <= b[1] {
+		return 0
+	}
 	y0 := max(a[0], b[0])
 	x0 := max(a[1], b[1])
 	y1 := min(a[2], b[2])
@@ -1033,9 +1069,9 @@ func boxIoU(a, b [4]int) float64 {
 	if y1 <= y0 || x1 <= x0 {
 		return 0
 	}
-	inter := float64((y1 - y0) * (x1 - x0))
-	areaA := float64((a[2] - a[0]) * (a[3] - a[1]))
-	areaB := float64((b[2] - b[0]) * (b[3] - b[1]))
+	inter := float64(y1-y0) * float64(x1-x0)
+	areaA := float64(a[2]-a[0]) * float64(a[3]-a[1])
+	areaB := float64(b[2]-b[0]) * float64(b[3]-b[1])
 	union := areaA + areaB - inter
 	if union <= 0 {
 		return 0

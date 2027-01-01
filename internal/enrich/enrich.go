@@ -880,18 +880,28 @@ func compressAndSanitizeCover(data []byte, ext, mimeType string) ([]byte, string
 			return nil, "", "", fmt.Errorf("gif cover has too many frames (%d)", len(g.Image))
 		}
 		var totalPixels int64
+		validFrames := 0
 		for _, frame := range g.Image {
 			if frame == nil {
 				continue
 			}
 			fb := frame.Bounds()
-			if fb.Dx() <= 0 || fb.Dy() <= 0 {
+			fw, fh := fb.Dx(), fb.Dy()
+			if fw <= 0 || fh <= 0 {
 				return nil, "", "", fmt.Errorf("gif cover contains empty frame")
 			}
-			totalPixels += int64(fb.Dx()) * int64(fb.Dy())
-			if totalPixels > maxCoverGIFTotalPixels {
+			if fw > maxCoverSrcDim || fh > maxCoverSrcDim {
+				return nil, "", "", fmt.Errorf("gif cover frame dimensions out of bounds (%dx%d)", fw, fh)
+			}
+			framePixels := int64(fw) * int64(fh)
+			if framePixels > maxCoverGIFTotalPixels-totalPixels {
 				return nil, "", "", fmt.Errorf("gif cover total pixel budget exceeded")
 			}
+			totalPixels += framePixels
+			validFrames++
+		}
+		if validFrames == 0 {
+			return nil, "", "", fmt.Errorf("invalid gif cover image: no non-nil frames")
 		}
 		var out bytes.Buffer
 		if err := gif.EncodeAll(&out, g); err != nil {
