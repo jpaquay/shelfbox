@@ -2,9 +2,27 @@ import { api, applyDynamicVisuals, coverImgUrl, esc, safeColor, safeHttpUrl, sta
 import { isDemoMode } from '../auth.js';
 import { t, tHtml, tItemType, tReadingStatus } from '../i18n.js';
 
+const READING_STATUS_CLASSES = new Set([
+  'unread', 'reading', 'read', 'abandoned', 'wishlist',
+]);
+
+function statusBadgeClass(status) {
+  return typeof status === 'string' && READING_STATUS_CLASSES.has(status) ? `badge-${status}` : '';
+}
+
+function validObjects(arr) {
+  return Array.isArray(arr) ? arr.filter((x) => x && typeof x === 'object') : [];
+}
+
+function safeRating(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0;
+}
+
 export async function openItemModal(itemId, onChanged) {
   const modal = document.getElementById('item-modal');
   const body = document.getElementById('item-modal-body');
+  if (!modal || !body) return;
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const openerItemId = itemId;
 
@@ -14,8 +32,10 @@ export async function openItemModal(itemId, onChanged) {
     return;
   }
   let modalKeyHandler = null;
+  let modalClosed = false;
 
   const restoreOpenerFocus = () => {
+    modalClosed = true;
     if (modalKeyHandler) {
       document.removeEventListener('keydown', modalKeyHandler);
       modalKeyHandler = null;
@@ -24,9 +44,11 @@ export async function openItemModal(itemId, onChanged) {
       openerEl.focus();
       return;
     }
-    const fallbackCard = document.querySelector(`[data-item-id="${CSS.escape(openerItemId)}"]`);
-    if (fallbackCard instanceof HTMLElement) {
-      fallbackCard.focus();
+    if (openerItemId !== null && openerItemId !== undefined && openerItemId !== '') {
+      const fallbackCard = document.querySelector(`[data-item-id="${CSS.escape(String(openerItemId))}"]`);
+      if (fallbackCard instanceof HTMLElement) {
+        fallbackCard.focus();
+      }
     }
   };
 
@@ -40,19 +62,25 @@ export async function openItemModal(itemId, onChanged) {
   modal.addEventListener('close', restoreOpenerFocus, { once: true });
 
   renderItemDetail(item);
-  modal.showModal();
+  if (!modal.open) modal.showModal();
 
   function renderItemDetail(it, focusTargetId = 'btn-close-item-modal') {
+    if (modalClosed || !it || typeof it !== 'object' || !it.id) return;
     if (modalKeyHandler) {
       document.removeEventListener('keydown', modalKeyHandler);
       modalKeyHandler = null;
     }
-    const labelSet = new Set((Array.isArray(it.labels) ? it.labels : []).filter(Boolean).map((l) => l.id));
-    const list = state.lastItems || [];
+    const itemLabels = validObjects(it.labels);
+    const labelSet = new Set(itemLabels.filter((l) => l.id).map((l) => l.id));
+    const locations = validObjects(state.locations);
+    const allLabels = validObjects(state.labels);
+    const list = validObjects(state.lastItems);
     const curIdx = list.findIndex((x) => x.id === it.id);
     const prevId = curIdx > 0 ? list[curIdx - 1].id : '';
     const nextId = curIdx >= 0 && curIdx + 1 < list.length ? list[curIdx + 1].id : '';
     const coverSrc = coverImgUrl(it);
+    const rating = safeRating(it.rating);
+    const stCls = statusBadgeClass(it.reading_status);
     const demo = isDemoMode();
 
     body.innerHTML = `
@@ -98,7 +126,7 @@ export async function openItemModal(itemId, onChanged) {
                 ? `<a href="#/series/${esc(encodeURIComponent(it.series_id))}" class="badge badge-series-link" id="link-item-series">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''} ↗</a>`
                 : `<span class="badge">${esc(it.series_name)}${it.volume_number ? ' #' + esc(it.volume_number) : ''}</span>`)
                 : ''}
-              <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
+              <span class="badge ${stCls}">${esc(tReadingStatus(it.reading_status))}</span>
               ${it.location_path ? `<span class="badge">${esc(it.location_path)}</span>` : ''}
               ${it.isbn13 ? `<span class="badge">ISBN ${esc(it.isbn13)}</span>` : ''}
               ${it.loaned_to ? `<span class="badge badge-loaned">${esc(t('item.lentToBadge', { name: it.loaned_to }))}</span>` : ''}
@@ -106,8 +134,8 @@ export async function openItemModal(itemId, onChanged) {
 
             <div class="star-picker" role="group" aria-label="${esc(t('item.ratingAria'))}">
               <span class="muted star-picker-label">${esc(t('item.ratingLabel'))}</span>
-              ${[1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn ${it.rating >= n ? 'on' : ''}" data-star="${n}" aria-pressed="${it.rating === n ? 'true' : 'false'}" aria-label="${esc(t('item.rateTitle', { n }))}" title="${esc(t('item.rateTitle', { n }))}" ${demo ? 'disabled' : ''}>★</button>`).join('')}
-              ${it.rating > 0 && !demo ? `<button type="button" class="btn btn-sm star-clear-btn" data-star="0">${esc(t('item.clearRating'))}</button>` : ''}
+              ${[1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn ${rating >= n ? 'on' : ''}" data-star="${n}" aria-pressed="${rating === n ? 'true' : 'false'}" aria-label="${esc(t('item.rateTitle', { n }))}" title="${esc(t('item.rateTitle', { n }))}" ${demo ? 'disabled' : ''}>★</button>`).join('')}
+              ${rating > 0 && !demo ? `<button type="button" class="btn btn-sm star-clear-btn" data-star="0">${esc(t('item.clearRating'))}</button>` : ''}
             </div>
 
             <div id="online-cover-picker" aria-live="polite" class="online-cover-picker" hidden></div>
@@ -174,14 +202,14 @@ export async function openItemModal(itemId, onChanged) {
               <label class="field">${esc(t('item.fieldLocation'))}
                 <select name="location_id">
                   <option value="">${esc(t('item.noneOption'))}</option>
-                  ${state.locations.map((l) => `<option value="${esc(l.id)}" ${it.location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
+                  ${locations.map((l) => `<option value="${esc(l.id)}" ${it.location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
                 </select>
               </label>
-              ${state.labels.length ? `
+              ${allLabels.length ? `
                 <div class="full">
                   <span class="labels-group-heading">${esc(t('item.labelsHeading'))}</span>
                   <div class="labels-pill-list">
-                    ${state.labels.map((lb) => `
+                    ${allLabels.map((lb) => `
                       <label class="label-check-pill">
                         <input type="checkbox" name="label_ids" value="${esc(lb.id)}" ${labelSet.has(lb.id) ? 'checked' : ''}>
                         <span class="label-dot label-dot-pill" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
@@ -225,23 +253,25 @@ export async function openItemModal(itemId, onChanged) {
     document.getElementById('link-item-series')?.addEventListener('click', () => modal.close());
 
     const stepPrev = async () => {
-      if (!prevId) return;
+      if (!prevId || modalClosed) return;
       try {
         const prev = await api('/api/items/' + encodeURIComponent(prevId));
         if (!prev || typeof prev !== 'object' || !prev.id) throw new Error(t('app.requestFailed'));
+        if (modalClosed || !modal.open) return;
         renderItemDetail(prev, 'btn-prev-item');
       } catch (err) {
-        toast(err.message || t('app.requestFailed'), true);
+        toast(err?.message || t('app.requestFailed'), true);
       }
     };
     const stepNext = async () => {
-      if (!nextId) return;
+      if (!nextId || modalClosed) return;
       try {
         const nxt = await api('/api/items/' + encodeURIComponent(nextId));
         if (!nxt || typeof nxt !== 'object' || !nxt.id) throw new Error(t('app.requestFailed'));
+        if (modalClosed || !modal.open) return;
         renderItemDetail(nxt, 'btn-next-item');
       } catch (err) {
-        toast(err.message || t('app.requestFailed'), true);
+        toast(err?.message || t('app.requestFailed'), true);
       }
     };
     document.getElementById('btn-prev-item')?.addEventListener('click', stepPrev);
@@ -271,7 +301,7 @@ export async function openItemModal(itemId, onChanged) {
 
     body.querySelectorAll('[data-star]').forEach((btn) => {
       btn.addEventListener('click', () => withSubmitLock(btn, async () => {
-        const newRating = Number(btn.dataset.star);
+        const newRating = safeRating(btn.dataset.star);
         try {
           const updated = await api(`/api/items/${encodeURIComponent(it.id)}`, {
             method: 'PUT',
@@ -300,14 +330,15 @@ export async function openItemModal(itemId, onChanged) {
               loan_due_at: it.loan_due_at,
               cover_source_url: it.cover_source_url,
               enrich_status: it.enrich_status,
-              label_ids: (it.labels || []).map((l) => l.id),
+              label_ids: itemLabels.filter((l) => l.id).map((l) => l.id),
             }),
           });
+          if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
           toast(newRating > 0 ? t('item.ratedToast', { n: newRating }) : t('item.ratingClearedToast'));
-          renderItemDetail(updated);
+          if (!modalClosed && modal.open) renderItemDetail(updated);
           if (onChanged) onChanged();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       }));
     });
@@ -315,6 +346,7 @@ export async function openItemModal(itemId, onChanged) {
     document.getElementById('btn-pick-cover-online')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const box = document.getElementById('online-cover-picker');
+      if (!box) return;
       btn.disabled = true;
       box.hidden = false;
       box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.searchingCovers'))}</div>`;
@@ -328,7 +360,8 @@ export async function openItemModal(itemId, onChanged) {
           lang: it.language || 'fr',
         });
         const res = await api('/api/lookup?' + qs.toString());
-        const withCovers = (Array.isArray(res?.matches) ? res.matches : []).filter((m) => safeHttpUrl(m?.cover_url));
+        if (modalClosed || !modal.open) return;
+        const withCovers = (Array.isArray(res?.matches) ? res.matches : []).filter((m) => m && typeof m === 'object' && safeHttpUrl(m.cover_url));
         if (!withCovers.length) {
           box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.noCoversOnline'))}</div>`;
           btn.disabled = false;
@@ -351,7 +384,8 @@ export async function openItemModal(itemId, onChanged) {
         box.querySelectorAll('[data-pick-idx]').forEach((pickBtn) => {
           pickBtn.addEventListener('click', async () => {
             const chosen = withCovers[Number(pickBtn.dataset.pickIdx)];
-            const safeChosenCover = safeHttpUrl(chosen.cover_url);
+            const safeChosenCover = chosen ? safeHttpUrl(chosen.cover_url) : '';
+            if (!chosen || !safeChosenCover) return;
             pickBtn.disabled = true;
             try {
               const updated = await api(`/api/items/${encodeURIComponent(it.id)}/enrich`, {
@@ -359,17 +393,20 @@ export async function openItemModal(itemId, onChanged) {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ cover_source_url: safeChosenCover }),
               });
+              if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
               toast(t('item.appliedCoverToast', { source: chosen.source }));
-              renderItemDetail(updated);
+              if (!modalClosed && modal.open) renderItemDetail(updated);
               if (onChanged) onChanged();
             } catch (err) {
-              toast(err.message, true);
+              toast(err?.message || t('app.requestFailed'), true);
               pickBtn.disabled = false;
             }
           });
         });
       } catch (err) {
-        box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.lookupFailed', { error: err.message }))}</div>`;
+        if (!modalClosed && modal.open) {
+          box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.lookupFailed', { error: err?.message || t('app.requestFailed') }))}</div>`;
+        }
       }
       btn.disabled = false;
     });
@@ -385,25 +422,28 @@ export async function openItemModal(itemId, onChanged) {
       await withSubmitLock(btn, async () => {
         try {
           const updated = await api(`/api/items/${encodeURIComponent(it.id)}/cover`, { method: 'DELETE' });
+          if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
           toast(t('item.coverRemovedToast'));
-          renderItemDetail(updated);
+          if (!modalClosed && modal.open) renderItemDetail(updated);
           if (onChanged) onChanged();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });
 
     document.getElementById('btn-reenrich-item')?.addEventListener('click', async (e) => {
-      e.target.disabled = true;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try {
         const updated = await api(`/api/items/${encodeURIComponent(it.id)}/enrich`, { method: 'POST' });
+        if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
         toast(t('item.enrichmentUpdatedToast'));
-        renderItemDetail(updated);
+        if (!modalClosed && modal.open) renderItemDetail(updated);
         if (onChanged) onChanged();
       } catch (err) {
-        toast(err.message, true);
-        e.target.disabled = false;
+        toast(err?.message || t('app.requestFailed'), true);
+        btn.disabled = false;
       }
     });
 
@@ -415,19 +455,20 @@ export async function openItemModal(itemId, onChanged) {
         const fd = new FormData();
         fd.append('cover', blob, 'cover.jpg');
         const updated = await api(`/api/items/${encodeURIComponent(it.id)}/cover`, { method: 'POST', body: fd });
+        if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
         toast(t('item.coverUpdatedToast'));
-        renderItemDetail(updated);
+        if (!modalClosed && modal.open) renderItemDetail(updated);
         if (onChanged) onChanged();
       } catch (err) {
-        toast(err.message, true);
+        toast(err?.message || t('app.requestFailed'), true);
       }
     };
     document.getElementById('input-camera-cover')?.addEventListener('change', (e) => {
-      uploadCoverFile(e.target.files[0]);
+      uploadCoverFile(e.target.files?.[0]);
       e.target.value = '';
     });
     document.getElementById('input-custom-cover')?.addEventListener('change', (e) => {
-      uploadCoverFile(e.target.files[0]);
+      uploadCoverFile(e.target.files?.[0]);
       e.target.value = '';
     });
 
@@ -443,11 +484,12 @@ export async function openItemModal(itemId, onChanged) {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ loaned_to: fd.get('loaned_to'), loan_due_at: fd.get('loan_due_at') }),
             });
+            if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
             toast(t('item.loanedToast'));
-            renderItemDetail(updated);
+            if (!modalClosed && modal.open) renderItemDetail(updated);
             if (onChanged) onChanged();
           } catch (err) {
-            toast(err.message, true);
+            toast(err?.message || t('app.requestFailed'), true);
           }
         });
       });
@@ -458,11 +500,12 @@ export async function openItemModal(itemId, onChanged) {
       retBtn.addEventListener('click', () => withSubmitLock(retBtn, async () => {
         try {
           const updated = await api(`/api/items/${encodeURIComponent(it.id)}/return`, { method: 'POST' });
+          if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
           toast(t('item.returnedToast'));
-          renderItemDetail(updated);
+          if (!modalClosed && modal.open) renderItemDetail(updated);
           if (onChanged) onChanged();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       }));
     }
@@ -482,7 +525,7 @@ export async function openItemModal(itemId, onChanged) {
           modal.close();
           if (onChanged) onChanged();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });
@@ -505,7 +548,7 @@ export async function openItemModal(itemId, onChanged) {
           language: fd.get('language'),
           item_type: fd.get('item_type'),
           reading_status: fd.get('reading_status'),
-          rating: Number(fd.get('rating') || 0),
+          rating: safeRating(fd.get('rating')),
           location_id: fd.get('location_id'),
           summary: fd.get('summary'),
           notes: fd.get('notes'),
@@ -520,11 +563,12 @@ export async function openItemModal(itemId, onChanged) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
+          if (!updated || typeof updated !== 'object' || !updated.id) throw new Error(t('app.requestFailed'));
           toast(t('item.savedChangesToast'));
-          renderItemDetail(updated);
+          if (!modalClosed && modal.open) renderItemDetail(updated);
           if (onChanged) onChanged();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });
@@ -534,7 +578,10 @@ export async function openItemModal(itemId, onChanged) {
 export function openAddItemModal(defaults = {}, onCreated) {
   const modal = document.getElementById('add-modal');
   const body = document.getElementById('add-modal-body');
+  if (!modal || !body) return;
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const dflt = defaults && typeof defaults === 'object' ? defaults : {};
+  const locations = validObjects(state.locations);
 
   if (!modal.dataset.backdropBound) {
     modal.dataset.backdropBound = '1';
@@ -544,7 +591,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     modal.addEventListener('keydown', (e) => trapDialogTab(e, modal));
   }
 
-  const supportsBarcode = typeof window !== 'undefined' && 'BarcodeDetector' in window && navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
+  const supportsBarcode = typeof window !== 'undefined' && 'BarcodeDetector' in window && typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function';
 
   body.innerHTML = `
     <div class="modal-header">
@@ -571,16 +618,16 @@ export function openAddItemModal(defaults = {}, onCreated) {
 
       <form id="add-item-form" class="form-grid">
         <label class="field full">${esc(t('item.fieldTitleReq'))}
-          <input type="text" name="title" value="${esc(defaults.title || '')}" required autofocus>
+          <input type="text" name="title" value="${esc(dflt.title || '')}" required autofocus>
         </label>
         <label class="field">${esc(t('item.fieldSeries'))}
-          <input type="text" name="series_name" value="${esc(defaults.series_name || '')}">
+          <input type="text" name="series_name" value="${esc(dflt.series_name || '')}">
         </label>
         <label class="field">${esc(t('item.fieldVolume'))}
-          <input type="text" name="volume_number" value="${esc(defaults.volume_number || '')}">
+          <input type="text" name="volume_number" value="${esc(dflt.volume_number || '')}">
         </label>
         <label class="field">${esc(t('item.fieldAuthors'))}
-          <input type="text" name="authors" value="${esc(defaults.authors || '')}">
+          <input type="text" name="authors" value="${esc(dflt.authors || '')}">
         </label>
         <label class="field">${esc(t('item.fieldIllustrators'))}
           <input type="text" name="illustrators">
@@ -602,7 +649,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
         <label class="field full">${esc(t('item.fieldLocation'))}
           <select name="location_id">
             <option value="">${esc(t('item.noneOption'))}</option>
-            ${state.locations.map((l) => `<option value="${esc(l.id)}">${esc(l.path)}</option>`).join('')}
+            ${locations.map((l) => `<option value="${esc(l.id)}">${esc(l.path)}</option>`).join('')}
           </select>
         </label>
         <label class="field full">${esc(t('item.fieldSummary'))}
@@ -635,7 +682,8 @@ export function openAddItemModal(defaults = {}, onCreated) {
     </div>
   `;
 
-  modal.showModal();
+  if (!modal.open) modal.showModal();
+  let addModalClosed = false;
   let barcodeStream = null;
   let barcodeTimer = null;
   let pendingCoverBlob = null;
@@ -648,6 +696,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     if (pendingCoverBlob && pendingCoverPreviewUrl) {
       if (img) {
         img.src = pendingCoverPreviewUrl;
+        img.alt = t('item.customCoverLabel');
         img.hidden = false;
       }
       if (clearBtn) clearBtn.hidden = false;
@@ -658,6 +707,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
     } else {
       if (img) {
         img.removeAttribute('src');
+        img.alt = '';
         img.hidden = true;
       }
       if (clearBtn) clearBtn.hidden = true;
@@ -678,17 +728,18 @@ export function openAddItemModal(defaults = {}, onCreated) {
   };
 
   const setPendingCover = async (fileOrBlob, showToast = false) => {
-    if (!fileOrBlob) return;
+    if (!fileOrBlob || addModalClosed) return;
     try {
       const scanCfg = await getScanConfig().catch(() => null);
       const { blob } = await resizeImageForUpload(fileOrBlob, Number(scanCfg?.cover_max_dim || 0));
+      if (addModalClosed || !modal.open) return;
       if (pendingCoverPreviewUrl) URL.revokeObjectURL(pendingCoverPreviewUrl);
       pendingCoverBlob = blob;
       pendingCoverPreviewUrl = URL.createObjectURL(blob);
       updatePendingCoverUI();
       if (showToast) toast(t('item.coverPhotoAttached'));
     } catch (err) {
-      toast(err.message, true);
+      toast(err?.message || t('app.requestFailed'), true);
     }
   };
 
@@ -698,7 +749,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
       barcodeTimer = null;
     }
     if (barcodeStream) {
-      barcodeStream.getTracks().forEach((t) => t.stop());
+      barcodeStream.getTracks().forEach((tr) => tr.stop());
       barcodeStream = null;
     }
     const box = document.getElementById('barcode-scanner-box');
@@ -708,22 +759,24 @@ export function openAddItemModal(defaults = {}, onCreated) {
   };
 
   modal.addEventListener('close', () => {
+    addModalClosed = true;
     stopBarcodeScanner();
     clearPendingCover();
     if (openerEl && openerEl.isConnected) openerEl.focus();
   }, { once: true });
   document.getElementById('btn-close-add-modal').addEventListener('click', () => {
+    addModalClosed = true;
     stopBarcodeScanner();
     clearPendingCover();
     modal.close();
   });
   document.getElementById('btn-clear-add-cover').addEventListener('click', clearPendingCover);
   document.getElementById('input-add-camera-cover').addEventListener('change', (e) => {
-    setPendingCover(e.target.files[0], true);
+    setPendingCover(e.target.files?.[0], true);
     e.target.value = '';
   });
   document.getElementById('input-add-upload-cover').addEventListener('change', (e) => {
-    setPendingCover(e.target.files[0], true);
+    setPendingCover(e.target.files?.[0], true);
     e.target.value = '';
   });
 
@@ -734,44 +787,54 @@ export function openAddItemModal(defaults = {}, onCreated) {
       const box = document.getElementById('barcode-scanner-box');
       const video = document.getElementById('barcode-video');
       try {
-        barcodeStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        if (addModalClosed || !modal.open) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
+        barcodeStream = stream;
         video.srcObject = barcodeStream;
         box.hidden = false;
         const detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a'] });
         const scanTick = async () => {
-          if (!barcodeStream) return;
+          if (!barcodeStream || addModalClosed || !modal.open) return;
           if (video.readyState >= 2) {
             try {
               const codes = await detector.detect(video);
               if (codes && codes.length > 0 && codes[0].rawValue) {
                 const isbn = codes[0].rawValue.trim();
-                document.getElementById('quick-isbn-input').value = isbn;
+                const input = document.getElementById('quick-isbn-input');
+                if (input) input.value = isbn;
                 stopBarcodeScanner();
                 toast(t('item.scannedIsbnToast', { isbn }));
-                document.getElementById('btn-isbn-lookup').click();
+                document.getElementById('btn-isbn-lookup')?.click();
                 return;
               }
             } catch {
               // ignore frame decode error and retry
             }
           }
-          barcodeTimer = setTimeout(scanTick, 250);
+          if (barcodeStream && !addModalClosed && modal.open) {
+            barcodeTimer = setTimeout(scanTick, 250);
+          }
         };
         barcodeTimer = setTimeout(scanTick, 250);
       } catch (err) {
         stopBarcodeScanner();
-        toast(t('item.cameraUnavailable', { error: err.message }), true);
+        toast(t('item.cameraUnavailable', { error: err?.message || t('app.requestFailed') }), true);
       }
     });
   }
 
   const applyMatches = (matches) => {
     const box = document.getElementById('quick-matches');
-    if (!matches || !matches.length) {
+    if (!box) return;
+    const validMatches = validObjects(matches);
+    if (!validMatches.length) {
       box.innerHTML = `<div class="muted picker-status-note">${esc(t('item.noCatalogMatches'))}</div>`;
       return;
     }
-    box.innerHTML = matches.map((m, idx) => {
+    box.innerHTML = validMatches.map((m, idx) => {
       const safeCover = safeHttpUrl(m.cover_url);
       return `
       <button type="button" class="match-card" data-qm-idx="${idx}">
@@ -788,8 +851,9 @@ export function openAddItemModal(defaults = {}, onCreated) {
     });
     box.querySelectorAll('.match-card').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const m = matches[Number(btn.dataset.qmIdx)];
+        const m = validMatches[Number(btn.dataset.qmIdx)];
         const f = document.getElementById('add-item-form');
+        if (!m || !f) return;
         if (m.title) f.title.value = m.title;
         if (m.authors) f.authors.value = m.authors;
         if (m.publisher) f.publisher.value = m.publisher;
@@ -813,27 +877,32 @@ export function openAddItemModal(defaults = {}, onCreated) {
   });
 
   document.getElementById('btn-isbn-lookup').addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
-    const q = document.getElementById('quick-isbn-input').value.trim();
+    const input = document.getElementById('quick-isbn-input');
+    const q = input ? input.value.trim() : '';
     if (!q) return;
     const isISBN = /^[0-9Xx-\s]{10,17}$/.test(q);
     const qs = new URLSearchParams(isISBN ? { isbn: q } : { title: q });
     try {
       const data = await api('/api/lookup?' + qs.toString());
+      if (addModalClosed || !modal.open) return;
       applyMatches(Array.isArray(data?.matches) ? data.matches : []);
     } catch (err) {
-      toast(err.message, true);
+      toast(err?.message || t('app.requestFailed'), true);
     }
   }));
 
   const identifyQuickPhoto = async (file) => {
-    if (!file) return;
+    if (!file || addModalClosed) return;
     try {
       const scanCfg = await getScanConfig().catch(() => null);
       const { blob } = await resizeImageForUpload(file, Number(scanCfg?.quick_identify_max_dim || 0));
+      if (addModalClosed || !modal.open) return;
       const fd = new FormData();
       fd.append('image', blob, 'item.jpg');
       const res = await api('/api/quick-identify', { method: 'POST', body: fd });
-      const d = res.detected || {};
+      if (addModalClosed || !modal.open) return;
+      const d = res && typeof res.detected === 'object' && res.detected ? res.detected : {};
+      const matches = Array.isArray(res?.matches) ? res.matches : [];
       const f = document.getElementById('add-item-form');
       if (!f) return;
       if (d.title) f.title.value = d.title;
@@ -845,8 +914,8 @@ export function openAddItemModal(defaults = {}, onCreated) {
       if (d.isbn) f.isbn13.value = d.isbn;
       if (d.item_type) f.item_type.value = d.item_type;
       if (d.language) f.language.value = d.language;
-      applyMatches(res.matches || []);
-      if (!pendingCoverBlob && (!res.matches || !res.matches.some((m) => safeHttpUrl(m.cover_url)))) {
+      applyMatches(matches);
+      if (!pendingCoverBlob && !matches.some((m) => m && typeof m === 'object' && safeHttpUrl(m.cover_url))) {
         await setPendingCover(file, false);
       }
       toast(t('item.identifiedPhotoToast'));
@@ -856,7 +925,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
   };
 
   document.getElementById('input-quick-photo').addEventListener('change', async (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     await identifyQuickPhoto(file);
@@ -884,7 +953,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
             language: fd.get('language'),
             location_id: fd.get('location_id'),
             summary: fd.get('summary'),
-            cover_source_url: pendingCoverBlob ? '' : fd.get('cover_source_url'),
+            cover_source_url: pendingCoverBlob ? '' : safeHttpUrl(fd.get('cover_source_url')),
             published_year: yr ? Number(yr) : null,
           }),
         });
@@ -897,7 +966,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
             cfd.append('cover', pendingCoverBlob, 'cover.jpg');
             await api(`/api/items/${encodeURIComponent(item.id)}/cover`, { method: 'POST', body: cfd });
           } catch (coverErr) {
-            toast(t('item.coverUploadFailed', { error: coverErr.message }), true);
+            toast(t('item.coverUploadFailed', { error: coverErr?.message || t('app.requestFailed') }), true);
           }
         }
         clearPendingCover();
@@ -905,7 +974,7 @@ export function openAddItemModal(defaults = {}, onCreated) {
         modal.close();
         if (onCreated) onCreated();
       } catch (err) {
-        toast(err.message, true);
+        toast(err?.message || t('app.requestFailed'), true);
       }
     });
   });

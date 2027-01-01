@@ -5,12 +5,16 @@ import { t } from '../i18n.js';
 let editingLocId = '';
 let editingLblId = '';
 
-function getDescendantLocationIds(rootId) {
+function validObjects(arr) {
+  return Array.isArray(arr) ? arr.filter((x) => x && typeof x === 'object') : [];
+}
+
+function getDescendantLocationIds(rootId, locations) {
   const blocked = new Set([rootId]);
   let added = true;
   while (added) {
     added = false;
-    for (const loc of state.locations) {
+    for (const loc of locations) {
       if (loc.parent_id && blocked.has(loc.parent_id) && !blocked.has(loc.id)) {
         blocked.add(loc.id);
         added = true;
@@ -21,12 +25,15 @@ function getDescendantLocationIds(rootId) {
 }
 
 export async function renderLocations(container, signal) {
-  if (signal?.aborted) return;
+  if (!container || signal?.aborted) return;
 
-  if (editingLocId && !state.locations.some((l) => l.id === editingLocId)) {
+  const locations = validObjects(state.locations);
+  const labels = validObjects(state.labels);
+
+  if (editingLocId && !locations.some((l) => l.id === editingLocId)) {
     editingLocId = '';
   }
-  if (editingLblId && !state.labels.some((lb) => lb.id === editingLblId)) {
+  if (editingLblId && !labels.some((lb) => lb.id === editingLblId)) {
     editingLblId = '';
   }
   const demo = isDemoMode();
@@ -48,7 +55,7 @@ export async function renderLocations(container, signal) {
           <label class="field">${esc(t('locations.fieldParent'))}
             <select name="parent_id">
               <option value="">${esc(t('locations.topLevel'))}</option>
-              ${state.locations.map((l) => `<option value="${esc(l.id)}">${esc(l.path)}</option>`).join('')}
+              ${locations.map((l) => `<option value="${esc(l.id)}">${esc(l.path)}</option>`).join('')}
             </select>
           </label>
           <label class="field full">${esc(t('locations.fieldDesc'))}
@@ -60,13 +67,13 @@ export async function renderLocations(container, signal) {
         </form>`}
 
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="${esc(t('locations.heading'))}">
             <thead><tr><th scope="col">${esc(t('locations.thPath'))}</th><th scope="col">${esc(t('locations.thItems'))}</th><th scope="col"><span class="sr-only">${esc(t('locations.editBtn'))}</span></th></tr></thead>
             <tbody>
-              ${state.locations.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLocs'))}</td></tr>` : ''}
-              ${state.locations.map((l) => {
+              ${locations.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLocs'))}</td></tr>` : ''}
+              ${locations.map((l) => {
                 if (editingLocId === l.id) {
-                  const disallowedParents = getDescendantLocationIds(l.id);
+                  const disallowedParents = getDescendantLocationIds(l.id, locations);
                   return `
                     <tr class="inline-edit-row">
                       <td colspan="3">
@@ -77,7 +84,7 @@ export async function renderLocations(container, signal) {
                           <label class="field">${esc(t('locations.fieldParent'))}
                             <select name="parent_id">
                               <option value="">${esc(t('locations.topLevel'))}</option>
-                              ${state.locations
+                              ${locations
                                 .filter((p) => !disallowedParents.has(p.id))
                                 .map((p) => `<option value="${esc(p.id)}" ${l.parent_id === p.id ? 'selected' : ''}>${esc(p.path)}</option>`)
                                 .join('')}
@@ -104,8 +111,8 @@ export async function renderLocations(container, signal) {
                     <td>${esc(l.total_count)}</td>
                     <td class="table-actions-cell">
                       ${demo ? '' : `<div class="row-actions row-actions-end">
-                        <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}" aria-label="${esc(t('locations.editBtn') + ': ' + l.path)}">${esc(t('locations.editBtn'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}" aria-label="${esc(t('locations.deleteBtn') + ': ' + l.path)}">${esc(t('locations.deleteBtn'))}</button>
+                        <button type="button" class="btn btn-sm" data-edit-loc="${esc(l.id)}" aria-label="${esc(t('locations.editBtn') + ': ' + (l.path || ''))}">${esc(t('locations.editBtn'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-loc="${esc(l.id)}" data-del-loc-name="${esc(l.path)}" aria-label="${esc(t('locations.deleteBtn') + ': ' + (l.path || ''))}">${esc(t('locations.deleteBtn'))}</button>
                       </div>`}
                     </td>
                   </tr>
@@ -136,11 +143,11 @@ export async function renderLocations(container, signal) {
         </form>`}
 
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="${esc(t('locations.labelsHeading'))}">
             <thead><tr><th scope="col">${esc(t('locations.thLabel'))}</th><th scope="col">${esc(t('locations.thItems'))}</th><th scope="col"><span class="sr-only">${esc(t('locations.editBtn'))}</span></th></tr></thead>
             <tbody>
-              ${state.labels.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLabels'))}</td></tr>` : ''}
-              ${state.labels.map((lb) => {
+              ${labels.length === 0 ? `<tr><td colspan="3" class="muted">${esc(t('locations.emptyLabels'))}</td></tr>` : ''}
+              ${labels.map((lb) => {
                 if (editingLblId === lb.id) {
                   return `
                     <tr class="inline-edit-row">
@@ -167,8 +174,8 @@ export async function renderLocations(container, signal) {
                     <td>${esc(lb.item_count)}</td>
                     <td class="table-actions-cell">
                       ${demo ? '' : `<div class="row-actions row-actions-end">
-                        <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}" aria-label="${esc(t('locations.editBtn') + ': ' + lb.name)}">${esc(t('locations.editBtn'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}" aria-label="${esc(t('locations.deleteBtn') + ': ' + lb.name)}">${esc(t('locations.deleteBtn'))}</button>
+                        <button type="button" class="btn btn-sm" data-edit-lbl="${esc(lb.id)}" aria-label="${esc(t('locations.editBtn') + ': ' + (lb.name || ''))}">${esc(t('locations.editBtn'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-lbl="${esc(lb.id)}" data-del-lbl-name="${esc(lb.name)}" aria-label="${esc(t('locations.deleteBtn') + ': ' + (lb.name || ''))}">${esc(t('locations.deleteBtn'))}</button>
                       </div>`}
                     </td>
                   </tr>
@@ -205,7 +212,7 @@ export async function renderLocations(container, signal) {
         toast(t('locations.addedLocToast'));
         await reloadView();
       } catch (err) {
-        toast(err.message, true);
+        toast(err?.message || t('app.requestFailed'), true);
       }
     });
   });
@@ -224,13 +231,14 @@ export async function renderLocations(container, signal) {
         toast(t('locations.addedLabelToast'));
         await reloadView();
       } catch (err) {
-        toast(err.message, true);
+        toast(err?.message || t('app.requestFailed'), true);
       }
     });
   });
 
   container.querySelectorAll('[data-edit-loc]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (signal?.aborted) return;
       editingLocId = btn.dataset.editLoc;
       renderLocations(container, signal);
       container.querySelector(`[data-save-loc-form="${CSS.escape(editingLocId)}"] input[name="name"]`)?.focus();
@@ -239,6 +247,7 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-cancel-edit-loc]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (signal?.aborted) return;
       const restoreId = editingLocId;
       editingLocId = '';
       renderLocations(container, signal);
@@ -259,6 +268,7 @@ export async function renderLocations(container, signal) {
       e.preventDefault();
       withSubmitLock(form, async () => {
         const id = form.dataset.saveLocForm;
+        if (!id) return;
         const fd = new FormData(form);
         try {
           await api('/api/locations/' + encodeURIComponent(id), {
@@ -273,8 +283,11 @@ export async function renderLocations(container, signal) {
           editingLocId = '';
           toast(t('locations.updatedLocToast'));
           await reloadView();
+          if (!signal?.aborted) {
+            container.querySelector(`[data-edit-loc="${CSS.escape(id)}"]`)?.focus();
+          }
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });
@@ -282,6 +295,7 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-edit-lbl]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (signal?.aborted) return;
       editingLblId = btn.dataset.editLbl;
       renderLocations(container, signal);
       container.querySelector(`[data-save-lbl-form="${CSS.escape(editingLblId)}"] input[name="name"]`)?.focus();
@@ -290,6 +304,7 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-cancel-edit-lbl]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (signal?.aborted) return;
       const restoreId = editingLblId;
       editingLblId = '';
       renderLocations(container, signal);
@@ -310,6 +325,7 @@ export async function renderLocations(container, signal) {
       e.preventDefault();
       withSubmitLock(form, async () => {
         const id = form.dataset.saveLblForm;
+        if (!id) return;
         const fd = new FormData(form);
         try {
           await api('/api/labels/' + encodeURIComponent(id), {
@@ -320,8 +336,11 @@ export async function renderLocations(container, signal) {
           editingLblId = '';
           toast(t('locations.updatedLabelToast'));
           await reloadView();
+          if (!signal?.aborted) {
+            container.querySelector(`[data-edit-lbl="${CSS.escape(id)}"]`)?.focus();
+          }
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });
@@ -329,6 +348,8 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-del-loc]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      const id = btn.dataset.delLoc;
+      if (!id) return;
       const ok = await confirmDialog({
         title: t('locations.confirmDeleteLocTitle'),
         message: t('locations.confirmDeleteLocBody', { name: btn.dataset.delLocName || '' }),
@@ -337,11 +358,11 @@ export async function renderLocations(container, signal) {
       if (!ok) return;
       await withSubmitLock(btn, async () => {
         try {
-          await api('/api/locations/' + encodeURIComponent(btn.dataset.delLoc), { method: 'DELETE' });
+          await api('/api/locations/' + encodeURIComponent(id), { method: 'DELETE' });
           toast(t('locations.deletedLocToast'));
           await reloadView();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });
@@ -349,6 +370,8 @@ export async function renderLocations(container, signal) {
 
   container.querySelectorAll('[data-del-lbl]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      const id = btn.dataset.delLbl;
+      if (!id) return;
       const ok = await confirmDialog({
         title: t('locations.confirmDeleteLblTitle'),
         message: t('locations.confirmDeleteLblBody', { name: btn.dataset.delLblName || '' }),
@@ -357,11 +380,11 @@ export async function renderLocations(container, signal) {
       if (!ok) return;
       await withSubmitLock(btn, async () => {
         try {
-          await api('/api/labels/' + encodeURIComponent(btn.dataset.delLbl), { method: 'DELETE' });
+          await api('/api/labels/' + encodeURIComponent(id), { method: 'DELETE' });
           toast(t('locations.deletedLabelToast'));
           await reloadView();
         } catch (err) {
-          toast(err.message, true);
+          toast(err?.message || t('app.requestFailed'), true);
         }
       });
     });

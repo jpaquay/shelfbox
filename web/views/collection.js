@@ -6,9 +6,31 @@ const COVER_PALETTE_COUNT = 6;
 
 const MAX_ENRICH_POLLS = 15;
 
+const CLEARABLE_FILTER_KEYS = new Set([
+  'q', 'item_type', 'location_id', 'label_id', 'series_id',
+  'reading_status', 'cover_status', 'loaned',
+]);
+
+const READING_STATUS_CLASSES = new Set([
+  'unread', 'reading', 'read', 'abandoned', 'wishlist',
+]);
+
 function safeCount(v) {
   const n = Number(v);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
+function safeRating(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0;
+}
+
+function statusBadgeClass(status) {
+  return typeof status === 'string' && READING_STATUS_CLASSES.has(status) ? `badge-${status}` : '';
+}
+
+function validObjects(arr) {
+  return Array.isArray(arr) ? arr.filter((x) => x && typeof x === 'object') : [];
 }
 
 let enrichPollTimer = null;
@@ -26,18 +48,19 @@ function hashPaletteIndex(seed) {
 }
 
 function renderPlaceholderCover(it) {
-  const palIdx = hashPaletteIndex(it.series_name || it.publisher || it.title);
-  const typeTag = tItemTypeShort(it.item_type);
-  const sub = it.authors || it.illustrators || it.publisher || '';
+  const item = it && typeof it === 'object' ? it : {};
+  const palIdx = hashPaletteIndex(item.series_name || item.publisher || item.title);
+  const typeTag = tItemTypeShort(item.item_type);
+  const sub = item.authors || item.illustrators || item.publisher || '';
   return `
     <div class="cover-spine-art cover-pal-${palIdx}">
       <div class="cover-spine-binding"></div>
       <div class="cover-spine-inner">
         <div class="cover-spine-top">
           <span class="cover-spine-type">${esc(typeTag)}</span>
-          ${it.series_name ? `<span class="cover-spine-series">${esc(it.series_name)}</span>` : ''}
+          ${item.series_name ? `<span class="cover-spine-series">${esc(item.series_name)}</span>` : ''}
         </div>
-        <strong class="cover-spine-title">${esc(it.title)}</strong>
+        <strong class="cover-spine-title">${esc(item.title)}</strong>
         <div class="cover-spine-bottom">
           ${sub ? `<span>${esc(sub)}</span>` : ''}
         </div>
@@ -70,17 +93,18 @@ function hasActiveFilter(f) {
 }
 
 function renderStatsAndProgressHTML(st, f) {
-  const totalItems = safeCount(st.total_items);
-  const wishlistCount = safeCount(st.wishlist_count);
-  const missingCovers = safeCount(st.missing_covers);
-  const booksCount = safeCount(st.books_count);
-  const comicsCount = safeCount(st.comics_count);
-  const seriesCount = safeCount(st.series_count);
-  const loanedCount = safeCount(st.loaned_count);
+  const stats = st && typeof st === 'object' ? st : {};
+  const totalItems = safeCount(stats.total_items);
+  const wishlistCount = safeCount(stats.wishlist_count);
+  const missingCovers = safeCount(stats.missing_covers);
+  const booksCount = safeCount(stats.books_count);
+  const comicsCount = safeCount(stats.comics_count);
+  const seriesCount = safeCount(stats.series_count);
+  const loanedCount = safeCount(stats.loaned_count);
   const totalOwned = Math.max(0, totalItems - wishlistCount);
   const coveredCount = Math.max(0, totalOwned - missingCovers);
   const coverPct = totalOwned > 0 ? Math.round((coveredCount / totalOwned) * 100) : 0;
-  const coversProgressKey = st.blob_backend === 'gcs'
+  const coversProgressKey = stats.blob_backend === 'gcs'
     ? 'collection.coversProgressCloudHtml'
     : 'collection.coversProgressHtml';
 
@@ -111,6 +135,9 @@ function renderStatsAndProgressHTML(st, f) {
 
 function renderActiveFilterChips(f, items) {
   const chips = [];
+  const locations = validObjects(state.locations);
+  const labels = validObjects(state.labels);
+  const validItems = validObjects(items);
   if (f.q) {
     chips.push({ key: 'q', label: `"${f.q}"` });
   }
@@ -118,15 +145,15 @@ function renderActiveFilterChips(f, items) {
     chips.push({ key: 'item_type', label: t('collection.filterChipType', { val: tItemType(f.item_type) }) });
   }
   if (f.location_id) {
-    const loc = state.locations.find((l) => l.id === f.location_id);
+    const loc = locations.find((l) => l.id === f.location_id);
     chips.push({ key: 'location_id', label: t('collection.filterChipLocation', { val: loc ? loc.path : f.location_id }) });
   }
   if (f.label_id) {
-    const lb = state.labels.find((l) => l.id === f.label_id);
+    const lb = labels.find((l) => l.id === f.label_id);
     chips.push({ key: 'label_id', label: t('collection.filterChipLabel', { val: lb ? lb.name : f.label_id }), color: lb ? safeColor(lb.color) : '' });
   }
   if (f.series_id) {
-    const sName = items.find((i) => i.series_id === f.series_id)?.series_name || f.series_id;
+    const sName = validItems.find((i) => i.series_id === f.series_id)?.series_name || f.series_id;
     chips.push({ key: 'series_id', label: t('collection.filterChipSeries', { val: sName }) });
   }
   if (f.reading_status) {
@@ -155,32 +182,34 @@ function renderActiveFilterChips(f, items) {
 }
 
 function renderResultsHTML(items, total, f, st) {
-  const limit = f.limit || 120;
-  const offset = f.offset || 0;
-  const startNum = total === 0 ? 0 : offset + 1;
-  const endNum = Math.min(offset + items.length, total);
+  const validItems = validObjects(items);
+  const safeTotal = safeCount(total);
+  const limit = safeCount(f.limit) > 0 ? safeCount(f.limit) : 120;
+  const offset = safeCount(f.offset);
+  const startNum = safeTotal === 0 ? 0 : offset + 1;
+  const endNum = Math.min(offset + validItems.length, safeTotal);
 
   return `
-    ${renderActiveFilterChips(f, items)}
+    ${renderActiveFilterChips(f, validItems)}
     <div class="pager-bar">
-      <span class="muted">${tHtml('collection.showingRange', { start: startNum, end: endNum, total })}</span>
-      ${total > limit ? `
+      <span class="muted">${tHtml('collection.showingRange', { start: startNum, end: endNum, total: safeTotal })}</span>
+      ${safeTotal > limit ? `
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-prev-page" ${offset <= 0 ? 'disabled' : ''}>${esc(t('collection.prev'))}</button>
-          <span class="muted pager-meta">${esc(t('collection.pageOf', { page: Math.floor(offset / limit) + 1, pages: Math.max(1, Math.ceil(total / limit)) }))}</span>
-          <button type="button" class="btn btn-sm" id="btn-next-page" ${offset + items.length >= total ? 'disabled' : ''}>${esc(t('collection.next'))}</button>
+          <span class="muted pager-meta">${esc(t('collection.pageOf', { page: Math.floor(offset / limit) + 1, pages: Math.max(1, Math.ceil(safeTotal / limit)) }))}</span>
+          <button type="button" class="btn btn-sm" id="btn-next-page" ${offset + validItems.length >= safeTotal ? 'disabled' : ''}>${esc(t('collection.next'))}</button>
         </div>
       ` : ''}
     </div>
 
-    ${items.length === 0 ? renderEmpty(st.total_items || 0) : (f.viewMode === 'table' ? renderTable(items) : renderGrid(items))}
+    ${validItems.length === 0 ? renderEmpty(safeCount(st?.total_items)) : (f.viewMode === 'table' ? renderTable(validItems) : renderGrid(validItems))}
 
-    ${total > limit ? `
+    ${safeTotal > limit ? `
       <div class="pager-bar pager-bar-bottom">
-        <span class="muted">${tHtml('collection.showingRangeShort', { start: startNum, end: endNum, total })}</span>
+        <span class="muted">${tHtml('collection.showingRangeShort', { start: startNum, end: endNum, total: safeTotal })}</span>
         <div class="row-actions">
           <button type="button" class="btn btn-sm" id="btn-prev-page-bot" ${offset <= 0 ? 'disabled' : ''}>${esc(t('collection.prev'))}</button>
-          <button type="button" class="btn btn-sm" id="btn-next-page-bot" ${offset + items.length >= total ? 'disabled' : ''}>${esc(t('collection.next'))}</button>
+          <button type="button" class="btn btn-sm" id="btn-next-page-bot" ${offset + validItems.length >= safeTotal ? 'disabled' : ''}>${esc(t('collection.next'))}</button>
         </div>
       </div>
     ` : ''}
@@ -204,13 +233,13 @@ function syncFilterControlStates(container, f, st) {
   });
 
   container.querySelectorAll('[data-loc]').forEach((btn) => {
-    const active = f.location_id === btn.dataset.loc;
+    const active = String(f.location_id || '') === btn.dataset.loc;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
 
   container.querySelectorAll('[data-lbl]').forEach((btn) => {
-    const active = f.label_id === btn.dataset.lbl;
+    const active = String(f.label_id || '') === btn.dataset.lbl;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
@@ -282,7 +311,8 @@ function wireResultsEvents(container, items, total, f, parentSignal) {
   resultsEl.querySelectorAll('[data-clear-chip]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const k = btn.dataset.clearChip;
-      if (k in f) f[k] = '';
+      if (!CLEARABLE_FILTER_KEYS.has(k)) return;
+      f[k] = '';
       f.offset = 0;
       if (k === 'q') {
         const searchEl = document.getElementById('col-search');
@@ -295,7 +325,8 @@ function wireResultsEvents(container, items, total, f, parentSignal) {
   document.getElementById('btn-empty-scan')?.addEventListener('click', () => navigate('#/scan'));
   document.getElementById('btn-empty-add')?.addEventListener('click', () => openQuickAdd());
 
-  const itemById = new Map(items.map((it) => [it.id, it]));
+  const validItems = validObjects(items);
+  const itemById = new Map(validItems.map((it) => [String(it.id), it]));
   resultsEl.querySelectorAll('img.col-cover-img').forEach((img) => {
     img.addEventListener('error', () => {
       const id = img.dataset.coverItemId;
@@ -318,13 +349,15 @@ function wireResultsEvents(container, items, total, f, parentSignal) {
   });
 
   resultsEl.querySelectorAll('button[data-item-id]').forEach((btn) => {
-    btn.addEventListener('click', () => openItemDetail(btn.dataset.itemId));
+    btn.addEventListener('click', () => {
+      if (btn.dataset.itemId) openItemDetail(btn.dataset.itemId);
+    });
   });
 
   resultsEl.querySelectorAll('tr.clickable-row[data-item-id]').forEach((row) => {
     row.addEventListener('click', (e) => {
       if (e.target.closest('button, a, input, select')) return;
-      openItemDetail(row.dataset.itemId);
+      if (row.dataset.itemId) openItemDetail(row.dataset.itemId);
     });
   });
 
@@ -373,7 +406,7 @@ async function fetchAndUpdateResults(container, parentSignal) {
       resultsEl.removeAttribute('aria-busy');
       resultsEl.innerHTML = `
         <div class="panel error-recovery-panel" role="alert">
-          <p class="error-recovery-msg">${esc(err.message)}</p>
+          <p class="error-recovery-msg">${esc(err?.message || t('app.requestFailed'))}</p>
           <button type="button" class="btn btn-primary btn-sm" id="btn-col-retry">${esc(t('app.retryBtn'))}</button>
         </div>
       `;
@@ -383,7 +416,7 @@ async function fetchAndUpdateResults(container, parentSignal) {
   }
   if (signal.aborted) return;
 
-  const items = Array.isArray(data?.items) ? data.items : [];
+  const items = validObjects(Array.isArray(data?.items) ? data.items : []);
   const total = safeCount(data?.total);
   state.lastItems = items;
   lastTotal = total;
@@ -421,9 +454,11 @@ export async function renderCollection(container, opts = {}) {
 
   const st = state.stats || {};
   const f = state.collectionFilter;
-  const limit = f.limit || 120;
-  const totalOwned = Math.max(0, (st.total_items || 0) - (st.wishlist_count || 0));
-  const coveredCount = Math.max(0, totalOwned - (st.missing_covers || 0));
+  const locations = validObjects(state.locations);
+  const labels = validObjects(state.labels);
+  const limit = safeCount(f.limit) > 0 ? safeCount(f.limit) : 120;
+  const totalOwned = Math.max(0, safeCount(st.total_items) - safeCount(st.wishlist_count));
+  const coveredCount = Math.max(0, totalOwned - safeCount(st.missing_covers));
   const isDesktop = typeof window !== 'undefined' && window.matchMedia
     ? window.matchMedia('(min-width: 961px)').matches
     : true;
@@ -459,10 +494,10 @@ export async function renderCollection(container, opts = {}) {
                 <a href="#/locations" class="muted sidebar-manage-link">${esc(t('collection.manageLink'))}</a>
               </div>
               <ul class="side-list">
-                ${state.locations.length === 0 ? `<li class="muted sidebar-empty-note">${esc(t('collection.noLocations'))}</li>` : ''}
-                ${state.locations.map((loc) => `
+                ${locations.length === 0 ? `<li class="muted sidebar-empty-note">${esc(t('collection.noLocations'))}</li>` : ''}
+                ${locations.map((loc) => `
                   <li>
-                    <button type="button" class="side-item ${f.location_id === loc.id ? 'active' : ''}" aria-pressed="${f.location_id === loc.id ? 'true' : 'false'}" data-loc="${esc(loc.id)}" title="${esc(loc.path)}">
+                    <button type="button" class="side-item ${String(f.location_id || '') === String(loc.id) ? 'active' : ''}" aria-pressed="${String(f.location_id || '') === String(loc.id) ? 'true' : 'false'}" data-loc="${esc(loc.id)}" title="${esc(loc.path)}">
                       <span class="truncate-text">${esc(loc.path)}</span>
                       <span class="side-count">${esc(safeCount(loc.total_count))}</span>
                     </button>
@@ -477,10 +512,10 @@ export async function renderCollection(container, opts = {}) {
                 <a href="#/locations" class="muted sidebar-manage-link">${esc(t('collection.manageLink'))}</a>
               </div>
               <ul class="side-list">
-                ${state.labels.length === 0 ? `<li class="muted sidebar-empty-note">${esc(t('collection.noLabels'))}</li>` : ''}
-                ${state.labels.map((lb) => `
+                ${labels.length === 0 ? `<li class="muted sidebar-empty-note">${esc(t('collection.noLabels'))}</li>` : ''}
+                ${labels.map((lb) => `
                   <li>
-                    <button type="button" class="side-item ${f.label_id === lb.id ? 'active' : ''}" aria-pressed="${f.label_id === lb.id ? 'true' : 'false'}" data-lbl="${esc(lb.id)}">
+                    <button type="button" class="side-item ${String(f.label_id || '') === String(lb.id) ? 'active' : ''}" aria-pressed="${String(f.label_id || '') === String(lb.id) ? 'true' : 'false'}" data-lbl="${esc(lb.id)}">
                       <span class="side-label-main">
                         <span class="label-dot" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
                       </span>
@@ -609,13 +644,15 @@ export async function renderCollection(container, opts = {}) {
       btn.disabled = true;
       try {
         const res = await api('/api/enrich/missing', { method: 'POST' });
-        toast(t('collection.queuedCoversToast', { count: res.queued }));
-        if (!res.queued) {
+        if (parentSignal?.aborted || state.activeRoute !== 'collection') return;
+        const queued = safeCount(res?.queued);
+        toast(t('collection.queuedCoversToast', { count: queued }));
+        if (!queued) {
           btn.disabled = false;
           return;
         }
         let pollCount = 0;
-        let lastMissing = state.stats?.missing_covers || 0;
+        let lastMissing = safeCount(state.stats?.missing_covers);
         let stagnantCount = 0;
         const poll = async () => {
           if (state.activeRoute !== 'collection' || parentSignal?.aborted) return;
@@ -623,7 +660,7 @@ export async function renderCollection(container, opts = {}) {
           try {
             await refreshRefs({ signal: parentSignal });
             if (parentSignal?.aborted || state.activeRoute !== 'collection') return;
-            const curMissing = state.stats?.missing_covers || 0;
+            const curMissing = safeCount(state.stats?.missing_covers);
             const statsWrap = document.getElementById('col-stats-wrap');
             if (statsWrap) {
               statsWrap.innerHTML = renderStatsAndProgressHTML(state.stats || {}, f);
@@ -631,6 +668,7 @@ export async function renderCollection(container, opts = {}) {
               wireProgressButtons();
             }
             await fetchAndUpdateResults(container, parentSignal);
+            if (parentSignal?.aborted || state.activeRoute !== 'collection') return;
             if (curMissing < lastMissing) {
               lastMissing = curMissing;
               stagnantCount = 0;
@@ -644,14 +682,14 @@ export async function renderCollection(container, opts = {}) {
               if (b) b.disabled = false;
             }
           } catch (pollErr) {
-            if (!isAbortError(pollErr)) toast(pollErr.message, true);
+            if (!isAbortError(pollErr)) toast(pollErr?.message || t('app.requestFailed'), true);
             const b = document.getElementById('btn-collect-covers');
             if (b) b.disabled = false;
           }
         };
         enrichPollTimer = setTimeout(poll, 3500);
       } catch (err) {
-        toast(err.message, true);
+        toast(err?.message || t('app.requestFailed'), true);
         btn.disabled = false;
       }
     });
@@ -726,16 +764,19 @@ function renderEmpty(totalCount) {
 }
 
 function renderGrid(items) {
+  const validItems = validObjects(items);
   return `
     <div class="items-grid">
-      ${items.map((it, idx) => {
-        const labels = Array.isArray(it.labels) ? it.labels.filter((l) => l && typeof l === 'object') : [];
+      ${validItems.map((it, idx) => {
+        const labels = validObjects(it.labels);
         const hasWarnLbl = labels.length > 0;
         const labelNames = labels.map((l) => l.name || '').filter(Boolean).join(', ');
-        const rating = Math.max(0, Math.min(5, Number(it.rating) || 0));
+        const pipAriaLabel = labelNames || t('collection.labelsHeading');
+        const rating = safeRating(it.rating);
         const stars = rating > 0 ? '★'.repeat(rating) : '';
         const coverSrc = coverImgUrl(it);
         const isPriority = idx < 6;
+        const stCls = statusBadgeClass(it.reading_status);
         return `
           <article class="book-card">
             <div class="cover-frame">
@@ -744,7 +785,7 @@ function renderGrid(items) {
                 : renderPlaceholderCover(it)
               }
               ${it.volume_number ? `<span class="vol-badge">#${esc(it.volume_number)}</span>` : ''}
-              ${hasWarnLbl ? `<span class="lbl-pip" role="img" aria-label="${esc(labelNames)}" title="${esc(labelNames)}" data-bg-color="${esc(safeColor(labels[0].color))}"></span>` : ''}
+              ${hasWarnLbl ? `<span class="lbl-pip" role="img" aria-label="${esc(pipAriaLabel)}" title="${esc(pipAriaLabel)}" data-bg-color="${esc(safeColor(labels[0].color))}"></span>` : ''}
               ${it.loaned_to ? `<span class="loan-badge">${esc(t('collection.lentBadge', { name: it.loaned_to }))}</span>` : ''}
             </div>
             <div class="book-card-body">
@@ -752,7 +793,7 @@ function renderGrid(items) {
               <button type="button" class="book-card-btn" data-item-id="${esc(it.id)}">${esc(it.title)}</button>
               <div class="book-card-meta">${esc(it.authors || it.illustrators || it.publisher || '')}</div>
               <div class="book-card-footer">
-                <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
+                <span class="badge ${stCls}">${esc(tReadingStatus(it.reading_status))}</span>
                 ${stars ? `<span class="card-stars" role="img" title="${esc(t('item.rateTitle', { n: rating }))}" aria-label="${esc(t('item.rateTitle', { n: rating }))}">${stars}</span>` : ''}
                 ${it.location_path ? `<span class="muted card-loc-text" title="${esc(it.location_path)}">${esc(it.location_path)}</span>` : ''}
               </div>
@@ -765,9 +806,10 @@ function renderGrid(items) {
 }
 
 function renderTable(items) {
+  const validItems = validObjects(items);
   return `
     <div class="table-wrap">
-      <table class="data-table">
+      <table class="data-table" aria-label="${esc(t('nav.collection'))}">
         <thead>
           <tr>
             <th scope="col">${esc(t('collection.thCover'))}</th>
@@ -781,8 +823,9 @@ function renderTable(items) {
           </tr>
         </thead>
         <tbody>
-          ${items.map((it) => {
+          ${validItems.map((it) => {
             const coverSrc = coverImgUrl(it);
+            const stCls = statusBadgeClass(it.reading_status);
             return `
             <tr class="clickable-row" data-item-id="${esc(it.id)}">
               <td class="table-cover-col">
@@ -796,7 +839,7 @@ function renderTable(items) {
               <td>${esc(it.authors)}</td>
               <td><span class="badge">${esc(tItemType(it.item_type))}</span></td>
               <td>${esc(it.location_path || '—')}</td>
-              <td><span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span></td>
+              <td><span class="badge ${stCls}">${esc(tReadingStatus(it.reading_status))}</span></td>
               <td>${it.loaned_to ? `<span class="badge badge-loaned">${esc(it.loaned_to)}</span>` : '—'}</td>
             </tr>
           `;
