@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"cloud.google.com/go/storage"
@@ -31,11 +32,11 @@ func isValidBucketName(name string) bool {
 	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") {
 		return false
 	}
-	if strings.ContainsAny(name, "/\\ \t\r\n?#@%") {
+	if strings.ContainsAny(name, `/\?#@%`) {
 		return false
 	}
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -69,11 +70,11 @@ func isValidTenantUID(uid string) bool {
 	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
-	if strings.ContainsAny(uid, "/\\ \t\r\n?#@%") {
+	if strings.ContainsAny(uid, `/\?#@%`) {
 		return false
 	}
 	for _, r := range uid {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -174,7 +175,7 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 	if len(data) > maxBlobReadBytes {
 		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	}
-	ct := r.Attrs.ContentType
+	ct := strings.TrimSpace(r.Attrs.ContentType)
 	if ct == "" {
 		ct = http.DetectContentType(data)
 	}
@@ -200,6 +201,9 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 			return BlobMeta{}, os.ErrNotExist
 		}
 		return BlobMeta{}, err
+	}
+	if attrs == nil {
+		return BlobMeta{}, os.ErrNotExist
 	}
 	etag := ""
 	if len(attrs.MD5) > 0 {
@@ -236,7 +240,7 @@ func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.Re
 		}
 		return nil, BlobMeta{}, err
 	}
-	ct := r.Attrs.ContentType
+	ct := strings.TrimSpace(r.Attrs.ContentType)
 	size := r.Attrs.Size
 	limitMsg := fmt.Sprintf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	if size > maxBlobReadBytes {
@@ -310,7 +314,7 @@ func isValidGCSContentType(ct string) bool {
 		return false
 	}
 	for _, r := range ct {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return false
 		}
 	}
