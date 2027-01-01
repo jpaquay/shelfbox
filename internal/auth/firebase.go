@@ -279,6 +279,9 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if claims.AuthTim > 0 && claims.Exp < claims.AuthTim-clockSkew {
 		return nil, errors.New("token expired before auth_time")
 	}
+	if claims.Iat > 0 && claims.AuthTim > 0 && claims.Iat < claims.AuthTim-clockSkew {
+		return nil, errors.New("token issued before auth_time")
+	}
 	if subtle.ConstantTimeCompare([]byte(claims.Aud), []byte(projectID)) != 1 {
 		return nil, fmt.Errorf("invalid audience %q", claims.Aud)
 	}
@@ -888,6 +891,9 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 }
 
 func isPublicRoute(rawPath string) bool {
+	if hasControlChar(rawPath) {
+		return false
+	}
 	normalized := strings.ReplaceAll(rawPath, `\`, `/`)
 	cleanPath := path.Clean("/" + normalized)
 	if cleanPath == "/healthz" || cleanPath == "/livez" || cleanPath == "/readyz" || strings.HasPrefix(cleanPath, "/api/auth/") {
