@@ -890,6 +890,9 @@ func (s *FirestoreStore) BulkImportItems(ctx context.Context, rows []ImportItemR
 	for i, pw := range writes {
 		job, jErr := bw.Create(itemsCol.Doc(pw.doc.ID), pw.doc)
 		if jErr != nil {
+			if i > 0 {
+				createdAny = true
+			}
 			bw.End()
 			return BulkImportResult{}, fmt.Errorf("enqueue bulk import item: %w", jErr)
 		}
