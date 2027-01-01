@@ -530,11 +530,14 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 			}
 		}
 	}
+	hadTransientErr := false
 	if coverPath == "" && coverSource != "" {
 		if downloaded, dlErr := s.DownloadAndCacheCover(ctx, it.ID, coverSource); dlErr == nil {
 			coverPath = downloaded
 		} else if err := ctx.Err(); err != nil {
 			return err
+		} else if isRetryableEnrichError(ctx, dlErr) {
+			hadTransientErr = true
 		}
 	}
 
@@ -583,7 +586,6 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 		}
 	}
 
-	hadTransientErr := false
 	if coverPath == "" || summary == "" {
 		isbn := it.ISBN13
 		if isbn == "" {
