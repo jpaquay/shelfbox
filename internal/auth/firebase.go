@@ -221,7 +221,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		}
 	}
 
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	hdrBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return nil, errors.New("invalid JWT header encoding")
 	}
@@ -239,7 +239,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		return nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
 	if err != nil {
 		return nil, errors.New("invalid JWT signature encoding")
 	}
@@ -249,7 +249,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		return nil, errors.New("invalid JWT signature")
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
 		return nil, errors.New("invalid JWT payload encoding")
 	}
@@ -343,6 +343,9 @@ func (v *FirebaseVerifier) getPublicKey(ctx context.Context, kid string) (*rsa.P
 // refreshKeysCoalesced ensures concurrent callers share a single in-flight HTTP fetch
 // to Google's Firebase certificate endpoint (singleflight coalescing).
 func (v *FirebaseVerifier) refreshKeysCoalesced(ctx context.Context, prevFetchedAt time.Time) error {
+	if v == nil {
+		return errors.New("firebase verifier not configured")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -366,6 +369,12 @@ func (v *FirebaseVerifier) refreshKeysCoalesced(ctx context.Context, prevFetched
 		return nil
 	}
 
+	// Avoid starting a background HTTP fetch when the caller's context is already canceled.
+	if err := ctx.Err(); err != nil {
+		v.refreshMu.Unlock()
+		return err
+	}
+
 	call := &certRefreshCall{done: make(chan struct{})}
 	v.inFlight = call
 	v.refreshMu.Unlock()
@@ -373,13 +382,18 @@ func (v *FirebaseVerifier) refreshKeysCoalesced(ctx context.Context, prevFetched
 	go func() {
 		fetchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		err := v.refreshKeys(fetchCtx)
-
-		v.refreshMu.Lock()
-		call.err = err
-		v.inFlight = nil
-		close(call.done)
-		v.refreshMu.Unlock()
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("firebase cert refresh panic: %v", r)
+			}
+			v.refreshMu.Lock()
+			call.err = err
+			v.inFlight = nil
+			close(call.done)
+			v.refreshMu.Unlock()
+		}()
+		err = v.refreshKeys(fetchCtx)
 	}()
 
 	select {
@@ -433,7 +447,7 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 			continue
 		}
 		block, _ := pem.Decode([]byte(pemStr))
-		if block == nil {
+		if block == nil || block.Type != "CERTIFICATE" {
 			continue
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
@@ -625,7 +639,7 @@ func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, erro
 	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
 		return nil, 0, errors.New("invalid session signature")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return nil, 0, errors.New("invalid session encoding")
 	}
@@ -674,6 +688,9 @@ func (m *SessionManager) cookieSecure(r *http.Request) bool {
 
 // SetSessionCookie writes the HttpOnly signed session cookie onto w.
 func (m *SessionManager) SetSessionCookie(w http.ResponseWriter, r *http.Request, user User) error {
+	if w == nil {
+		return errors.New("response writer is nil")
+	}
 	tok, err := m.SignToken(user)
 	if err != nil {
 		return err
@@ -696,6 +713,9 @@ func (m *SessionManager) SetSessionCookie(w http.ResponseWriter, r *http.Request
 
 // ClearSessionCookie removes the session cookie from w.
 func (m *SessionManager) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if w == nil {
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
@@ -768,8 +788,12 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
+		reqPath := ""
+		if r.URL != nil {
+			reqPath = r.URL.Path
+		}
 		if m.configErr != nil || len(m.secret) < MinSessionSecretBytes {
-			if isPublicRoute(r.URL.Path) {
+			if reqPath != "" && isPublicRoute(reqPath) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -787,7 +811,7 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 			r = r.WithContext(WithAuthFromBearer(r.Context(), false))
 		}
 
-		if isPublicRoute(r.URL.Path) {
+		if reqPath != "" && isPublicRoute(reqPath) {
 			next.ServeHTTP(w, r)
 			return
 		}
