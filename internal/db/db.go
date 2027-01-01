@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,6 +84,10 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 				store.readDB = roDB
 			} else {
 				_ = roDB.Close()
+				if err := ctx.Err(); err != nil {
+					_ = sqlDB.Close()
+					return nil, err
+				}
 			}
 		}
 	}
@@ -107,10 +112,7 @@ func (s *SQLiteStore) Close() error {
 	if s.db != nil {
 		err2 = s.db.Close()
 	}
-	if err2 != nil {
-		return err2
-	}
-	return err1
+	return errors.Join(err2, err1)
 }
 
 // Ping verifies database connectivity.
@@ -302,15 +304,52 @@ func validateSQLiteFilePath(p string) (string, error) {
 	return cleaned, nil
 }
 
+func resolveSQLiteFilePathFromDSN(dbPath string) (string, bool) {
+	if dbPath == "" || dbPath == ":memory:" {
+		return "", false
+	}
+	if !strings.HasPrefix(dbPath, "file:") {
+		return dbPath, true
+	}
+	u, err := url.Parse(dbPath)
+	if err != nil {
+		return "", false
+	}
+	if strings.EqualFold(u.Query().Get("mode"), "memory") {
+		return "", false
+	}
+	p := u.Path
+	if p == "" {
+		p = u.Opaque
+	}
+	if p == "" || p == ":memory:" {
+		return "", false
+	}
+	return p, true
+}
+
+func evalPathWithParent(p string) string {
+	dir, base := filepath.Split(p)
+	if dir == "" {
+		return p
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, base)
+	}
+	return p
+}
+
 func isActiveSQLitePath(dbPath, cleanDest string) bool {
-	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+	resolvedDB, ok := resolveSQLiteFilePathFromDSN(dbPath)
+	if !ok {
 		return false
 	}
-	absDB, err1 := filepath.Abs(dbPath)
+	absDB, err1 := filepath.Abs(resolvedDB)
 	absDest, err2 := filepath.Abs(cleanDest)
 	if err1 == nil && err2 == nil {
+		canonDest := evalPathWithParent(absDest)
 		for _, p := range []string{absDB, absDB + "-wal", absDB + "-shm", absDB + "-journal"} {
-			if absDest == p {
+			if absDest == p || canonDest == evalPathWithParent(p) {
 				return true
 			}
 			if dbInfo, e1 := os.Stat(p); e1 == nil {

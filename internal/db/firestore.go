@@ -252,6 +252,22 @@ type fsScanCandidateDoc struct {
 	UpdatedAt       string `firestore:"updated_at"`
 }
 
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func fsDocToItem(d fsItemDoc) Item {
 	it := Item{
 		ID:              d.ID,
@@ -261,15 +277,15 @@ func fsDocToItem(d fsItemDoc) Item {
 		SeriesID:        d.SeriesID,
 		SeriesName:      d.SeriesName,
 		VolumeNumber:    d.VolumeNumber,
-		VolumeNumSort:   d.VolumeNumSort,
+		VolumeNumSort:   cloneFloat64Ptr(d.VolumeNumSort),
 		Authors:         d.Authors,
 		Illustrators:    d.Illustrators,
 		Publisher:       d.Publisher,
-		PublishedYear:   d.PublishedYear,
+		PublishedYear:   cloneIntPtr(d.PublishedYear),
 		ISBN10:          d.ISBN10,
 		ISBN13:          d.ISBN13,
 		Language:        d.Language,
-		PageCount:       d.PageCount,
+		PageCount:       cloneIntPtr(d.PageCount),
 		Summary:         d.Summary,
 		Notes:           d.Notes,
 		LocationID:      d.LocationID,
@@ -1494,7 +1510,7 @@ func (s *FirestoreStore) ListSeries(ctx context.Context) ([]Series, error) {
 			Name:          d.Name,
 			ItemType:      d.ItemType,
 			Publisher:     d.Publisher,
-			ExpectedTotal: d.ExpectedTotal,
+			ExpectedTotal: cloneIntPtr(d.ExpectedTotal),
 			Notes:         d.Notes,
 			CreatedAt:     d.CreatedAt,
 			UpdatedAt:     d.UpdatedAt,
@@ -2424,7 +2440,9 @@ func (s *FirestoreStore) ConfirmScanCandidate(ctx context.Context, sessionID, ca
 	if err != nil {
 		return err
 	}
-	return s.refreshScanSessionStatus(ctx, sessionID)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	return s.refreshScanSessionStatus(refreshCtx, sessionID)
 }
 
 // ConfirmScanCandidatesBatch updates all confirmed candidate documents via BulkWriter
@@ -2459,6 +2477,11 @@ func (s *FirestoreStore) ConfirmScanCandidatesBatch(ctx context.Context, session
 		})
 		if jErr != nil {
 			bw.End()
+			if len(jobs) > 0 {
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				_ = s.refreshScanSessionStatus(refreshCtx, sessionID)
+				cancel()
+			}
 			return fmt.Errorf("enqueue batch candidate confirm: %w", jErr)
 		}
 		jobs = append(jobs, job)
@@ -2524,7 +2547,9 @@ func (s *FirestoreStore) SetScanCandidateStatus(ctx context.Context, sessionID, 
 	if err != nil {
 		return err
 	}
-	return s.refreshScanSessionStatus(ctx, sessionID)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	return s.refreshScanSessionStatus(refreshCtx, sessionID)
 }
 
 func (s *FirestoreStore) DeleteScanSession(ctx context.Context, sessionID string) (string, error) {
@@ -2681,20 +2706,36 @@ func (s *FirestoreStore) GetCatalogCache(ctx context.Context, isbn13, lang strin
 	return &ent, nil
 }
 
+func sanitizeCatalogCacheEntry(entry CatalogCacheEntry) (CatalogCacheEntry, string) {
+	key := catalogCacheDocID(entry.ISBN13, entry.Language)
+	if key == "" {
+		return entry, ""
+	}
+	entry.Key = key
+	entry.ISBN13 = cleanISBN(entry.ISBN13)
+	lang := strings.ToLower(strings.TrimSpace(entry.Language))
+	if !isSafeCacheLang(lang) {
+		lang = "any"
+	}
+	entry.Language = lang
+	if entry.CoverPath != "" && !strings.HasPrefix(entry.CoverPath, "shared:") {
+		entry.CoverPath = ""
+		entry.CoverSourceURL = ""
+	}
+	entry.UpdatedAt = nowRFC3339()
+	return entry, key
+}
+
 // PutCatalogCache stores globally reusable public ISBN-13 metadata/cover references
 // using a transaction that never overwrites existing verified fields.
 func (s *FirestoreStore) PutCatalogCache(ctx context.Context, entry CatalogCacheEntry) error {
 	if s == nil || s.client == nil {
 		return nil
 	}
-	key := catalogCacheDocID(entry.ISBN13, entry.Language)
+	entry, key := sanitizeCatalogCacheEntry(entry)
 	if key == "" {
 		return nil
 	}
-	entry.Key = key
-	entry.ISBN13 = cleanISBN(entry.ISBN13)
-	entry.Language = strings.ToLower(strings.TrimSpace(entry.Language))
-	entry.UpdatedAt = nowRFC3339()
 
 	ref := s.client.Collection("catalog_cache").Doc(key)
 	return s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {

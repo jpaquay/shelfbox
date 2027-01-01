@@ -331,7 +331,8 @@ func VertexModelResource(project, location, model string) string {
 	if loc == "" {
 		loc = DefaultVertexLocation
 	}
-	if !isValidVertexLocation(strings.ToLower(loc)) {
+	loc = strings.ToLower(loc)
+	if !isValidVertexLocation(loc) {
 		return ""
 	}
 	raw := strings.TrimSpace(model)
@@ -369,7 +370,7 @@ func hasControlChar(s string) bool {
 }
 
 func isCleanPathSegment(s string) bool {
-	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\?#`) {
+	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\?#%`) {
 		return false
 	}
 	for _, r := range s {
@@ -408,6 +409,12 @@ func cloneExtraBodyValue(v any, depth int) any {
 		return cloneExtraBodyMap(x, depth)
 	case map[string]string:
 		return maps.Clone(x)
+	case map[string]int:
+		return maps.Clone(x)
+	case map[string]float64:
+		return maps.Clone(x)
+	case map[string]bool:
+		return maps.Clone(x)
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
@@ -416,7 +423,17 @@ func cloneExtraBodyValue(v any, depth int) any {
 		return out
 	case []string:
 		return slices.Clone(x)
+	case []byte:
+		return slices.Clone(x)
+	case []bool:
+		return slices.Clone(x)
 	case []int:
+		return slices.Clone(x)
+	case []int32:
+		return slices.Clone(x)
+	case []int64:
+		return slices.Clone(x)
+	case []float32:
 		return slices.Clone(x)
 	case []float64:
 		return slices.Clone(x)
