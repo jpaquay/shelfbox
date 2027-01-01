@@ -734,16 +734,23 @@ export function createOfflineQueue({
           if (status === 401 || gen !== queueGeneration) {
             break;
           }
-          if (status === 403) {
-            await put({ ...entry, attempts: (entry.attempts || 0) + 1, lastError: msg, status: 'queued' });
-            break;
-          }
-          if (status === 400 || status === 413) {
-            await put({ ...entry, attempts: (entry.attempts || 0) + 1, lastError: msg, status: 'failed' });
+          const stillPresent = (await list()).some((it) => it.id === entry.id);
+          if (!stillPresent || gen !== queueGeneration) {
+            if (status === 403) break;
             continue;
           }
-          await put({ ...entry, attempts: (entry.attempts || 0) + 1, lastError: msg, status: 'queued' });
-          if (code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
+          const nextEntry = {
+            ...entry,
+            attempts: (entry.attempts || 0) + 1,
+            lastError: msg,
+            status: (status === 400 || status === 413) ? 'failed' : 'queued',
+          };
+          try {
+            await put(nextEntry);
+          } catch {
+            // Preserve loop progress even if localStorage metadata update hits quota.
+          }
+          if (status === 403 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
             break;
           }
         }
@@ -866,8 +873,13 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   body.replaceChildren();
   let previewDebounceTimer = null;
+  let isClosed = false;
+  let isSubmitting = false;
+  let isSyncing = false;
+  let fileReadSeq = 0;
 
   const runCleanup = () => {
+    isClosed = true;
     if (previewDebounceTimer) {
       clearTimeout(previewDebounceTimer);
       previewDebounceTimer = null;
@@ -1057,8 +1069,8 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
     previewBox.replaceChildren();
     const hasText = parsed.totalCount > 0;
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
-    submitBtn.disabled = !hasText || parsed.overLimit || offline;
-    queueBtn.disabled = !hasText || parsed.overLimit;
+    submitBtn.disabled = isSubmitting || !hasText || parsed.overLimit || offline;
+    queueBtn.disabled = isSubmitting || !hasText || parsed.overLimit;
 
     if (!hasText) {
       previewBox.hidden = true;
@@ -1117,9 +1129,10 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
 
   const renderQueue = async () => {
     const items = await listQueuedBatches(ownerUid || undefined);
+    if (isClosed) return;
     if (typeof onQueueChange === 'function') onQueueChange(items.length);
     queueList.replaceChildren();
-    retrySyncBtn.disabled = items.length === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    retrySyncBtn.disabled = isSyncing || items.length === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false);
     if (items.length === 0) {
       queueList.append(makeEl('p', { class: 'muted import-queue-empty' }, t('import.queueEmpty')));
       return;
@@ -1161,16 +1174,21 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
       fileInput.value = '';
       return;
     }
+    const seq = ++fileReadSeq;
     try {
-      textarea.value = await file.text();
+      const text = await file.text();
+      if (isClosed || seq !== fileReadSeq) return;
+      textarea.value = text;
       updatePreview();
       setLive(t('import.fileLoaded', { name: file.name }));
     } catch {
+      if (isClosed || seq !== fileReadSeq) return;
       setLive(t('import.fileReadError'), true);
     }
   };
 
   const onQueueSubmit = async () => {
+    if (isSubmitting) return;
     if (utf8ByteLength(textarea.value) > MAX_IMPORT_BYTES) {
       setLive(t('import.fileTooLarge'), true);
       return;
@@ -1179,11 +1197,14 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
     if (parsed.totalCount === 0 || parsed.overLimit) return;
     try {
       const { duplicate } = await enqueueImportBatch(buildPayload(), parsed.totalCount, ownerUid);
+      if (isClosed) return;
       await renderQueue();
+      if (isClosed) return;
       const msg = duplicate ? t('import.alreadyQueuedMsg') : t('import.queuedMsg', { count: parsed.totalCount });
       setLive(msg);
       if (typeof toast === 'function') toast(msg);
     } catch (err) {
+      if (isClosed) return;
       const msg = err?.message || t('app.requestFailed');
       setLive(msg, true);
       if (typeof toast === 'function') toast(msg, true);
@@ -1191,12 +1212,14 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   };
 
   const onSubmitNow = async () => {
+    if (isSubmitting) return;
     if (utf8ByteLength(textarea.value) > MAX_IMPORT_BYTES) {
       setLive(t('import.fileTooLarge'), true);
       return;
     }
     const parsed = parseImportInput(textarea.value);
     if (parsed.totalCount === 0 || parsed.overLimit) return;
+    isSubmitting = true;
     submitBtn.disabled = true;
     queueBtn.disabled = true;
     submitBtn.setAttribute('aria-busy', 'true');
@@ -1207,6 +1230,7 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildPayload()),
       });
+      if (isClosed) return;
       renderResults(res);
       const sum = res?.summary || {};
       const msg = t('import.doneToast', {
@@ -1220,15 +1244,25 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
         onImported(res);
       }
     } catch (err) {
-      const isOfflineErr = err?.code === 'OFFLINE' || err?.status === 503 || err?.status === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false);
+      if (isClosed) return;
+      const status = Number(err?.status || 0);
+      const isOfflineErr = status !== 401 && status !== 403 && (
+        err?.code === 'OFFLINE'
+        || status === 503
+        || status === 0
+        || (typeof navigator !== 'undefined' && navigator.onLine === false)
+      );
       if (isOfflineErr) {
         try {
           await enqueueImportBatch(buildPayload(), parsed.totalCount, ownerUid);
+          if (isClosed) return;
           await renderQueue();
+          if (isClosed) return;
           const msg = t('import.offlineFallbackQueued', { count: parsed.totalCount });
           setLive(msg);
           if (typeof toast === 'function') toast(msg);
         } catch (qErr) {
+          if (isClosed) return;
           const msg = qErr?.message || t('app.requestFailed');
           setLive(msg, true);
           if (typeof toast === 'function') toast(msg, true);
@@ -1237,35 +1271,49 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
         setLive(err?.message || t('app.requestFailed'), true);
       }
     } finally {
+      isSubmitting = false;
       submitBtn.removeAttribute('aria-busy');
-      updatePreview();
+      if (!isClosed) updatePreview();
     }
   };
 
   const onRetrySync = async () => {
+    if (isSyncing) return;
+    isSyncing = true;
     retrySyncBtn.disabled = true;
     setLive(t('import.syncingQueueMsg'));
-    const out = await flushImportQueue({
-      apiFn,
-      expectedOwnerUid: ownerUid,
-      onBatchResult: (_entry, res) => {
-        renderResults(res);
-        if (typeof onImported === 'function' && (res?.summary?.created || 0) > 0) {
-          onImported(res);
-        }
-      },
-    });
-    await renderQueue();
-    if (out.flushed > 0) {
-      const msg = t('import.syncCompleteToast', { flushed: out.flushed, remaining: out.remaining });
-      setLive(msg);
-      if (typeof toast === 'function') toast(msg);
-    } else if (out.remaining > 0) {
-      setLive(t('import.syncIncompleteMsg', { remaining: out.remaining }), true);
+    try {
+      const out = await flushImportQueue({
+        apiFn,
+        expectedOwnerUid: ownerUid,
+        onBatchResult: (_entry, res) => {
+          if (isClosed) return;
+          renderResults(res);
+          if (typeof onImported === 'function' && (res?.summary?.created || 0) > 0) {
+            onImported(res);
+          }
+        },
+      });
+      if (isClosed) return;
+      await renderQueue();
+      if (isClosed) return;
+      if (out.flushed > 0) {
+        const msg = t('import.syncCompleteToast', { flushed: out.flushed, remaining: out.remaining });
+        setLive(msg);
+        if (typeof toast === 'function') toast(msg);
+      } else if (out.remaining > 0) {
+        setLive(t('import.syncIncompleteMsg', { remaining: out.remaining }), true);
+      }
+    } catch (err) {
+      if (!isClosed) setLive(err?.message || t('app.requestFailed'), true);
+    } finally {
+      isSyncing = false;
+      if (!isClosed) renderQueue().catch(() => {});
     }
   };
 
   const onOnlineStatus = () => {
+    if (isClosed) return;
     updatePreview();
     renderQueue().catch(() => {});
   };
@@ -1304,5 +1352,5 @@ export async function openImportModal({ apiFn, t, toast, onImported, onQueueChan
   if (!modal.open) modal.showModal();
   textarea.focus();
   await renderQueue();
-  updatePreview();
+  if (!isClosed) updatePreview();
 }

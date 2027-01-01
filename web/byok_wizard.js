@@ -1,4 +1,4 @@
-import { api, esc, state, toast, trapDialogTab } from './app.js';
+import { api, esc, isAbortError, state, toast, trapDialogTab } from './app.js';
 import { t, tHtml } from './i18n.js';
 
 function getReasonCopy(reason) {
@@ -45,7 +45,7 @@ function getReasonCopy(reason) {
 }
 
 export function renderQuotaPill(quota) {
-  if (!quota) return '';
+  if (!quota || typeof quota !== 'object') return '';
   if (quota.has_user_key) {
     if (quota.user_key_status === 'invalid') {
       return `<span class="quota-pill danger">${esc(t('byok.pillInvalid', { fp: quota.user_key_fingerprint || 'BYOK' }))}</span>`;
@@ -57,14 +57,27 @@ export function renderQuotaPill(quota) {
     return `<span class="quota-pill ok">${esc(t('byok.pillUnlimited'))}</span>`;
   }
   if (quota.server_key_available) {
-    const scanLimit = quota.starter_scans_limit || 5;
-    const voiceLimit = quota.starter_voice_limit || 5;
-    const scansLeft = Math.max(0, scanLimit - (quota.starter_scans_used || 0));
-    const voiceLeft = Math.max(0, voiceLimit - (quota.starter_voice_used || 0));
+    const scanLimit = Number(quota.starter_scans_limit) || 5;
+    const voiceLimit = Number(quota.starter_voice_limit) || 5;
+    const scanUsed = Number(quota.starter_scans_used) || 0;
+    const voiceUsed = Number(quota.starter_voice_used) || 0;
+    const scansLeft = Math.max(0, scanLimit - scanUsed);
+    const voiceLeft = Math.max(0, voiceLimit - voiceUsed);
     const cls = scansLeft === 0 || voiceLeft === 0 ? 'danger' : (scansLeft <= 2 ? 'warn' : 'ok');
     return `<span class="quota-pill ${cls}">${esc(t('byok.pillStarter', { scans: scansLeft, scanLimit, voice: voiceLeft, voiceLimit }))}</span>`;
   }
   return `<span class="quota-pill warn">${esc(t('byok.pillRequired'))}</span>`;
+}
+
+let activeWizardGen = 0;
+let activeByokCleanup = null;
+
+function clearKeyInput(root) {
+  const input = root?.querySelector?.('#byok-key-input');
+  if (input) {
+    input.value = '';
+    input.type = 'password';
+  }
 }
 
 export function openByokWizard(opts = {}) {
@@ -72,22 +85,64 @@ export function openByokWizard(opts = {}) {
   const body = document.getElementById('byok-modal-body');
   if (!modal || !body) return;
 
+  if (typeof activeByokCleanup === 'function') {
+    activeByokCleanup();
+    activeByokCleanup = null;
+  }
+
+  const wizardGen = ++activeWizardGen;
   const reason = opts.reason || '';
   const onConnected = typeof opts.onConnected === 'function' ? opts.onConnected : null;
   const openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   let step = (reason === 'USER_KEY_INVALID' || reason === 'USER_KEY_UNREADABLE') ? 2 : 1;
   let connectedResult = null;
   let saving = false;
+  let closed = false;
+  let notified = false;
+  let inFlightController = null;
+
+  const isActive = () => !closed && wizardGen === activeWizardGen;
+
+  const abortInFlight = () => {
+    if (inFlightController) {
+      try { inFlightController.abort(); } catch {}
+      inFlightController = null;
+    }
+  };
+
+  const notifyConnectedOnce = () => {
+    if (notified || !connectedResult || !onConnected) return;
+    notified = true;
+    onConnected(connectedResult);
+  };
+
+  const runCleanup = () => {
+    if (closed) return;
+    closed = true;
+    abortInFlight();
+    clearKeyInput(body);
+    body.replaceChildren();
+    modal.removeEventListener('close', onClose);
+    if (activeByokCleanup === runCleanup) activeByokCleanup = null;
+  };
 
   const closeModal = () => {
+    abortInFlight();
+    clearKeyInput(body);
     try {
       if (modal.open) modal.close();
     } catch {}
   };
 
-  modal.addEventListener('close', () => {
+  const onClose = () => {
+    const shouldNotify = Boolean(connectedResult);
+    runCleanup();
     if (openerEl && openerEl.isConnected) openerEl.focus();
-  }, { once: true });
+    if (shouldNotify) notifyConnectedOnce();
+  };
+
+  activeByokCleanup = runCleanup;
+  modal.addEventListener('close', onClose);
 
   if (!modal.dataset.backdropBound) {
     modal.dataset.backdropBound = '1';
@@ -186,12 +241,15 @@ export function openByokWizard(opts = {}) {
       `;
       body.querySelector('#byok-close-x')?.addEventListener('click', closeModal);
       body.querySelector('#byok-back-btn')?.addEventListener('click', () => {
+        abortInFlight();
+        clearKeyInput(body);
         step = 1;
         render();
       });
       const input = body.querySelector('#byok-key-input');
       const toggleVis = body.querySelector('#byok-toggle-vis');
       toggleVis?.addEventListener('click', () => {
+        if (!input) return;
         const show = input.type === 'password';
         input.type = show ? 'text' : 'password';
         toggleVis.textContent = show ? t('byok.s2Hide') : t('byok.s2Show');
@@ -227,13 +285,18 @@ export function openByokWizard(opts = {}) {
         }
         saving = true;
         submitBtn.disabled = true;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        inFlightController = controller;
+        const reqSignal = controller ? { signal: controller.signal } : {};
         showStatus(t('byok.probing'), 'info');
         try {
           const probe = await api('/api/settings/test-key', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ gemini_api_key: key }),
+            ...reqSignal,
           });
+          if (!isActive() || controller?.signal?.aborted) return;
           if (!probe || typeof probe !== 'object' || !probe.valid) {
             showStatus(probe?.message || t('byok.probeFailed'), 'error');
             return;
@@ -246,8 +309,12 @@ export function openByokWizard(opts = {}) {
               gemini_api_key: key,
               verify_key: true,
             }),
+            ...reqSignal,
           });
-          const latest = await api('/api/settings');
+          if (!isActive() || controller?.signal?.aborted) return;
+          clearKeyInput(body);
+          const latest = await api('/api/settings', reqSignal);
+          if (!isActive() || controller?.signal?.aborted) return;
           const safeLatest = (latest && typeof latest === 'object') ? latest : {};
           state.quota = safeLatest.quota || null;
           connectedResult = {
@@ -258,10 +325,12 @@ export function openByokWizard(opts = {}) {
           toast(t('byok.connectedToast'));
           render();
         } catch (err) {
-          showStatus(err.message || t('byok.validateError'), 'error');
+          if (isAbortError(err) || !isActive() || controller?.signal?.aborted) return;
+          showStatus(err?.message || t('byok.validateError'), 'error');
         } finally {
+          if (inFlightController === controller) inFlightController = null;
           saving = false;
-          if (submitBtn) submitBtn.disabled = false;
+          if (submitBtn && isActive()) submitBtn.disabled = false;
         }
       });
 
@@ -303,7 +372,7 @@ export function openByokWizard(opts = {}) {
     `;
     const finish = () => {
       closeModal();
-      if (onConnected) onConnected(connectedResult);
+      notifyConnectedOnce();
     };
     body.querySelector('#byok-close-x')?.addEventListener('click', finish);
     body.querySelector('#byok-done-btn')?.addEventListener('click', finish);

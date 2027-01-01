@@ -39,10 +39,62 @@ const READONLY_API_PATTERNS = [
   /^\/api\/stats$/,
 ];
 
+const MAX_DECODE_PASSES = 5;
+
+function hasTraversalOrUnsafeChars(pathStr) {
+  if (!pathStr || typeof pathStr !== 'string' || !pathStr.startsWith('/')) return true;
+  if (/[\x00-\x1f\x7f\\?#;]/.test(pathStr)) return true;
+  if (pathStr.includes('//')) return true;
+  const parts = pathStr.split('/');
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i] === '.' || parts[i] === '..') return true;
+  }
+  return false;
+}
+
+function inspectRequestPath(rawPathname) {
+  const raw = typeof rawPathname === 'string' ? rawPathname : '';
+  const rawLower = raw.toLowerCase();
+  const rawSlashCount = (raw.match(/\//g) || []).length;
+  let isApi = rawLower.includes('/api/') || rawLower.endsWith('/api');
+  let unsafe = hasTraversalOrUnsafeChars(raw);
+
+  let decoded = raw;
+  let settled = false;
+  for (let i = 0; i < MAX_DECODE_PASSES; i += 1) {
+    let next;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      return { decoded, isApi: true, unsafe: true };
+    }
+    const nextLower = next.toLowerCase();
+    if (nextLower.includes('/api/') || nextLower.endsWith('/api')) {
+      isApi = true;
+    }
+    if (next === decoded) {
+      settled = true;
+      break;
+    }
+    decoded = next;
+  }
+
+  if (!settled) {
+    unsafe = true;
+  }
+  const decodedSlashCount = (decoded.match(/\//g) || []).length;
+  if (decodedSlashCount !== rawSlashCount || hasTraversalOrUnsafeChars(decoded)) {
+    unsafe = true;
+  }
+  return { decoded, isApi, unsafe };
+}
+
 function isReadOnlyLibraryApi(pathname) {
-  const apiIdx = pathname.indexOf('/api/');
+  const info = inspectRequestPath(pathname);
+  if (info.unsafe || !info.isApi) return false;
+  const apiIdx = info.decoded.toLowerCase().indexOf('/api/');
   if (apiIdx < 0) return false;
-  const apiPath = pathname.slice(apiIdx);
+  const apiPath = info.decoded.slice(apiIdx);
   return READONLY_API_PATTERNS.some((re) => re.test(apiPath));
 }
 
@@ -79,7 +131,11 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'CLEAR_USER_CACHE') {
     const p = clearAllDataCaches().then(() => {
       if (event.ports && event.ports[0]) {
-        event.ports[0].postMessage({ ok: true });
+        try {
+          event.ports[0].postMessage({ ok: true });
+        } catch {
+          // ignore closed port
+        }
       }
     });
     event.waitUntil(p);
@@ -100,14 +156,20 @@ self.addEventListener('fetch', (event) => {
   // Read-only offline PWA: never intercept or cache non-GET requests.
   if (request.method !== 'GET') return;
 
-  const reqUrl = new URL(request.url);
+  let reqUrl;
+  try {
+    reqUrl = new URL(request.url);
+  } catch {
+    return;
+  }
   if (reqUrl.origin !== self.location.origin) return;
 
-  const pathname = reqUrl.pathname;
+  const hasAuthHeader = Boolean(request.headers && request.headers.get('Authorization'));
+  const pathInfo = inspectRequestPath(reqUrl.pathname);
 
-  // Never cache auth, settings, scans, voice, exports, or backups.
-  if (pathname.includes('/api/')) {
-    if (!isReadOnlyLibraryApi(pathname)) return;
+  // Never cache auth, sensitive endpoints, or multi-encoded /api/ paths in shell or data caches.
+  if (pathInfo.isApi) {
+    if (pathInfo.unsafe || hasAuthHeader || !isReadOnlyLibraryApi(pathInfo.decoded)) return;
 
     const reqGen = dataCacheGeneration;
     event.respondWith(
@@ -117,7 +179,7 @@ self.addEventListener('fetch', (event) => {
             clearAllDataCaches().catch(() => {});
             return res;
           }
-          if (res.ok && reqGen === dataCacheGeneration) {
+          if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && reqGen === dataCacheGeneration) {
             const copy = res.clone();
             caches.open(DATA_CACHE)
               .then((cache) => {
@@ -131,7 +193,8 @@ self.addEventListener('fetch', (event) => {
         })
         .catch(async () => {
           if (reqGen === dataCacheGeneration) {
-            const cached = await caches.match(request);
+            const dataCache = await caches.open(DATA_CACHE);
+            const cached = await dataCache.match(request);
             if (cached) return cached;
           }
           return new Response(
@@ -147,7 +210,7 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetchWithTimeout(request, SHELL_FETCH_TIMEOUT_MS)
       .then((res) => {
-        if (res.ok && res.type === 'basic') {
+        if (!pathInfo.unsafe && !hasAuthHeader && res.ok && res.status === 200 && !res.redirected && res.type === 'basic') {
           const copy = res.clone();
           caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
         }
