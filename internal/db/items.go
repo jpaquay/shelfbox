@@ -507,8 +507,14 @@ func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int,
 		args = append(args, ftsQ)
 	}
 
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if strings.TrimSpace(f.LocationID) != "" {
-		ids, err := s.locationSubtreeIDs(ctx, strings.TrimSpace(f.LocationID))
+		ids, err := locationSubtreeIDsTx(ctx, tx, strings.TrimSpace(f.LocationID))
 		if err == sql.ErrNoRows {
 			return []Item{}, 0, nil
 		}
@@ -581,7 +587,7 @@ func (s *SQLiteStore) ListItems(ctx context.Context, f ItemFilter) ([]Item, int,
 	limit := normalizeListLimit(f.Limit)
 	offset := normalizeListOffset(f.Offset)
 
-	return s.queryItems(ctx, whereSQL, args, orderSQL, limit, offset)
+	return s.queryItemsTx(ctx, tx, whereSQL, args, orderSQL, limit, offset)
 }
 
 // ListItemsNeedingEnrichment returns item IDs missing either a local cover or a summary.

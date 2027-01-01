@@ -126,49 +126,86 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 	return s.readDB.PingContext(ctx)
 }
 
+func (s *SQLiteStore) runMigrationTx(ctx context.Context, fn func(context.Context, *sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	// Serialize schema checks and DDL across concurrent Open() calls on a fresh or
+	// partially migrated database so two callers never race on ALTER TABLE ADD COLUMN.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	if err := fn(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 func (s *SQLiteStore) migrate(ctx context.Context) error {
+	return s.runMigrationTx(ctx, s.migrateConn)
+}
+
+func (s *SQLiteStore) migrateV2(ctx context.Context) error {
+	return s.runMigrationTx(ctx, s.migrateV2Conn)
+}
+
+func (s *SQLiteStore) migrateConn(ctx context.Context, conn *sql.Conn) error {
 	var exists int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&exists)
+	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&exists)
 	if err != nil {
 		return err
 	}
 
 	if exists > 0 {
 		var count int
-		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&count)
+		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&count)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
 		if err == nil && count > 0 {
-			return s.migrateV2(ctx)
+			return s.migrateV2Conn(ctx, conn)
 		}
 	}
 
-	if _, err := s.db.ExecContext(ctx, migration001); err != nil {
+	if _, err := conn.ExecContext(ctx, migration001); err != nil {
 		return err
 	}
 
-	if _, err := s.db.ExecContext(ctx,
+	if _, err := conn.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`,
 		nowRFC3339(),
 	); err != nil {
 		return err
 	}
-	return s.migrateV2(ctx)
+	return s.migrateV2Conn(ctx, conn)
 }
 
-func (s *SQLiteStore) migrateV2(ctx context.Context) error {
+func (s *SQLiteStore) migrateV2Conn(ctx context.Context, conn *sql.Conn) error {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count)
+	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&count)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if err == nil && count > 0 {
-		return s.migrateV3(ctx)
+		return s.migrateV3Conn(ctx, conn)
 	}
 
 	hasTriageCol := false
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
 	if err != nil {
 		return err
 	}
@@ -190,32 +227,32 @@ func (s *SQLiteStore) migrateV2(ctx context.Context) error {
 	}
 
 	if !hasTriageCol {
-		if _, err := s.db.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN triage_json TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN triage_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
 
-	if _, err := s.db.ExecContext(ctx,
+	if _, err := conn.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`,
 		nowRFC3339(),
 	); err != nil {
 		return err
 	}
-	return s.migrateV3(ctx)
+	return s.migrateV3Conn(ctx, conn)
 }
 
-func (s *SQLiteStore) migrateV3(ctx context.Context) error {
+func (s *SQLiteStore) migrateV3Conn(ctx context.Context, conn *sql.Conn) error {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&count)
+	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&count)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if err == nil && count > 0 {
-		return s.migrateV4(ctx)
+		return s.migrateV4Conn(ctx, conn)
 	}
 
 	hasProgressCol := false
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(scan_sessions)`)
 	if err != nil {
 		return err
 	}
@@ -237,30 +274,30 @@ func (s *SQLiteStore) migrateV3(ctx context.Context) error {
 	}
 
 	if !hasProgressCol {
-		if _, err := s.db.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN progress_json TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE scan_sessions ADD COLUMN progress_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
 
-	if _, err := s.db.ExecContext(ctx,
+	if _, err := conn.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`,
 		nowRFC3339(),
 	); err != nil {
 		return err
 	}
-	return s.migrateV4(ctx)
+	return s.migrateV4Conn(ctx, conn)
 }
 
-func (s *SQLiteStore) migrateV4(ctx context.Context) error {
+func (s *SQLiteStore) migrateV4Conn(ctx context.Context, conn *sql.Conn) error {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&count)
+	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&count)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if err == nil && count > 0 {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	if _, err := conn.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS global_counters (
 			key TEXT PRIMARY KEY,
 			day TEXT NOT NULL,
@@ -269,7 +306,7 @@ func (s *SQLiteStore) migrateV4(ctx context.Context) error {
 	`); err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx,
+	_, err = conn.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)`,
 		nowRFC3339(),
 	)
