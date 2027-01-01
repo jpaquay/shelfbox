@@ -63,32 +63,26 @@ func (s *SQLiteStore) CreateLocation(ctx context.Context, name, description, par
 	}
 	parentID = strings.TrimSpace(parentID)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if parentID != "" {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
-			return nil, err
-		}
-		if count == 0 {
-			return nil, fmt.Errorf("%w: parent location does not exist", ErrInvalid)
-		}
-	}
-
 	id := newID()
 	now := nowRFC3339()
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO locations(id, name, description, parent_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, id, name, strings.TrimSpace(description), nullIfEmpty(parentID), now, now)
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if parentID != "" {
+			var count int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
+				return err
+			}
+			if count == 0 {
+				return fmt.Errorf("%w: parent location does not exist", ErrInvalid)
+			}
+		}
+
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO locations(id, name, description, parent_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, id, name, strings.TrimSpace(description), nullIfEmpty(parentID), now, now)
+		return err
+	})
 	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetLocation(ctx, id)
@@ -105,50 +99,47 @@ func (s *SQLiteStore) UpdateLocation(ctx context.Context, id, name, description,
 		return nil, fmt.Errorf("%w: location cannot be its own parent", ErrInvalid)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if parentID != "" {
-		descendants, err := locationSubtreeIDsTx(ctx, tx, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, d := range descendants {
-			if d == parentID {
-				return nil, fmt.Errorf("%w: circular parent location", ErrInvalid)
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if parentID != "" {
+			descendants, err := locationSubtreeIDsTx(ctx, conn, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			for _, d := range descendants {
+				if d == parentID {
+					return fmt.Errorf("%w: circular parent location", ErrInvalid)
+				}
+			}
+			var count int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
+				return err
+			}
+			if count == 0 {
+				return fmt.Errorf("%w: parent location not found", ErrInvalid)
 			}
 		}
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations WHERE id = ?`, parentID).Scan(&count); err != nil {
-			return nil, err
-		}
-		if count == 0 {
-			return nil, fmt.Errorf("%w: parent location not found", ErrInvalid)
-		}
-	}
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE locations
-		SET name = ?, description = ?, parent_id = ?, updated_at = ?
-		WHERE id = ?
-	`, name, strings.TrimSpace(description), nullIfEmpty(parentID), nowRFC3339(), id)
+		res, err := conn.ExecContext(ctx, `
+			UPDATE locations
+			SET name = ?, description = ?, parent_id = ?, updated_at = ?
+			WHERE id = ?
+		`, name, strings.TrimSpace(description), nullIfEmpty(parentID), nowRFC3339(), id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, ErrNotFound
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetLocation(ctx, id)
