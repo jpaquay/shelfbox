@@ -570,6 +570,12 @@ func emitScanProgress(onProgress ProgressFunc, p ScanProgress) {
 }
 
 func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte, mimeType, apiKey, model, scanMode string, onProgress ProgressFunc) (*ScanResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	mode := g.normalizeScanMode(scanMode)
 	res := g.resolutionForMode(mode)
 	effectiveModel := g.resolveModel(model)
@@ -599,6 +605,9 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 	// Pass 0: ultra-fast, zero-output-token Gemini Decision 2 triage & boundary planning.
 	triage, triageErr := g.TriageImage(ctx, passBytes, passMime, apiKey)
 	if triageErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if isNonRetryableVisionAuthErr(triageErr) {
 			return nil, triageErr
 		}
@@ -636,6 +645,9 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 		item, singleErr := g.runSingleItemPass(ctx, singleItemPrompt, fastBytes, fastMime, apiKey, readerModel, interactions.MediaResolutionHigh, 512)
 		if singleErr != nil && isNonRetryableVisionAuthErr(singleErr) {
 			return &ScanResult{Triage: triage}, singleErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return &ScanResult{Triage: triage}, ctxErr
 		}
 		if (singleErr != nil || !usableSingleBook(item)) && readerModel != escalationModel {
 			escBytes, escMime := downscaleForPass01(img, workBytes, workMime, 1280)
@@ -691,6 +703,11 @@ func (g *GeminiAnalyzer) analyzeDetailed(ctx context.Context, imageBytes []byte,
 			ReaderModel: readerModel,
 		})
 		detectedBands, layoutErr := g.detectShelfBands(ctx, passBytes, passMime, apiKey, readerModel)
+		if layoutErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return &ScanResult{Triage: triage}, ctxErr
+			}
+		}
 		if layoutErr != nil || len(detectedBands) == 0 {
 			emitScanProgress(onProgress, ScanProgress{
 				Stage:       "reading",

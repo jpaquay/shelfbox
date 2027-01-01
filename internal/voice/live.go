@@ -1084,6 +1084,9 @@ func (b *liveBridge) vertexAccessToken(ctx context.Context) (string, error) {
 func (b *liveBridge) dialAndSetup(ctx context.Context, target aiclient.Target, voice, route, resumeHandle string) (*websocket.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if err := dialCtx.Err(); err != nil {
+		return nil, err
+	}
 
 	endpoint := endpointForTarget(b.cfg, target)
 	headers := http.Header{}
@@ -1228,6 +1231,14 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	defer b.wg.Done()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		b.mu.Lock()
+		if !b.closed && b.epoch == expectedEpoch {
+			b.reconnecting = false
+		}
+		b.mu.Unlock()
+		return
 	}
 
 	if b.cfg.CheckRevoked != nil && b.cfg.CheckRevoked(ctx) {
@@ -1445,14 +1456,20 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessio
 					return
 				}
 				var responses []map[string]any
+				isStillCurrent := func() bool {
+					b.mu.Lock()
+					ok := !b.closed && b.conn == conn && b.epoch == epoch
+					b.mu.Unlock()
+					return ok && ctx.Err() == nil
+				}
 				for _, fc := range calls {
-					if ctx.Err() != nil {
+					if !isStillCurrent() {
 						return
 					}
 					toolCtx, toolCancel := context.WithTimeout(ctx, toolExecTimeout)
 					res, uiAction := ExecuteTool(toolCtx, b.store, fc.Name, fc.Args)
 					toolCancel()
-					if ctx.Err() != nil {
+					if !isStillCurrent() {
 						return
 					}
 					if uiAction != nil {
@@ -1468,10 +1485,7 @@ func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessio
 						"response": res,
 					})
 				}
-				b.mu.Lock()
-				stillCurrent := !b.closed && b.conn == conn && b.epoch == epoch
-				b.mu.Unlock()
-				if !stillCurrent || ctx.Err() != nil {
+				if !isStillCurrent() {
 					return
 				}
 				toolResp := map[string]any{

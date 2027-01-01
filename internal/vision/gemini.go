@@ -430,6 +430,9 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	img, normBytes, normMime, decErr := normalizeImageForVision(imageBytes, mimeType)
 	if errors.Is(decErr, ErrImageTooLarge) {
 		return nil, decErr
@@ -438,6 +441,9 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 	triageBytes, triageMime := downscaleForPass01(img, normBytes, normMime, 1024)
 	triage, triageErr := g.TriageSingleItem(ctx, triageBytes, triageMime, apiKey)
 	if triageErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if isNonRetryableVisionAuthErr(triageErr) {
 			return nil, triageErr
 		}
@@ -465,6 +471,9 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 	book, err := g.runSingleItemPass(ctx, prompt, payloadBytes, payloadMime, apiKey, readerModel, res, maxOut)
 	if err != nil && isNonRetryableVisionAuthErr(err) {
 		return &SingleItemResult{Triage: triage}, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return &SingleItemResult{Triage: triage}, ctxErr
 	}
 
 	if (err != nil || !usableSingleBook(book)) && readerModel != escalationModel {
@@ -574,6 +583,9 @@ func (g *GeminiAnalyzer) runVisionInteractionWithConfig(
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if g.runVisionFunc != nil {
 		return g.runVisionFunc(ctx, prompt, schema, imageBytes, mimeType, apiKey, model, res, thinking, maxOutputTokens)

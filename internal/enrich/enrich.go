@@ -331,6 +331,13 @@ func (s *Service) Start(ctx context.Context) {
 				case <-s.stopCh:
 					return
 				case job := <-s.queue:
+					select {
+					case <-ctx.Done():
+						return
+					case <-s.stopCh:
+						return
+					default:
+					}
 					jobCtx := ctx
 					if job.UserID != "" {
 						jobCtx = db.WithUserID(jobCtx, job.UserID)
@@ -476,6 +483,9 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	it, err := s.Store.GetItem(ctx, itemID)
 	if err != nil {
 		return err
@@ -613,7 +623,7 @@ func (s *Service) EnrichItem(ctx context.Context, itemID string) error {
 					pageCount = m.PageCount
 				}
 			}
-			if coverPath == "" && m.CoverURL != "" {
+			if coverPath == "" && m.CoverURL != "" && ctx.Err() == nil {
 				if downloaded, dlErr := s.DownloadAndCacheCover(ctx, it.ID, m.CoverURL); dlErr == nil {
 					coverPath = downloaded
 					coverSource = m.CoverURL

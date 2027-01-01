@@ -143,6 +143,9 @@ func (g *GeminiAnalyzer) TriageSingleItem(ctx context.Context, imageBytes []byte
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if g.runSingleTriageFunc != nil {
 		return g.runSingleTriageFunc(ctx, imageBytes, mimeType, apiKey)
 	}
@@ -353,6 +356,9 @@ func (g *GeminiAnalyzer) TriageImage(ctx context.Context, imageBytes []byte, mim
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	target, err := g.resolveTarget(apiKey)
 	if err != nil {
