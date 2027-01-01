@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/grpc/codes"
@@ -173,21 +176,39 @@ func preferredISBN(isbn10, isbn13 string) string {
 	return isbn10
 }
 
+func isCleanImportHost(host, port string) bool {
+	if strings.ContainsAny(host, `\%`) || strings.HasSuffix(host, ":") {
+		return false
+	}
+	for _, r := range host {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
 func validateImportCoverURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
 	}
-	if len(trimmed) > 2048 {
+	if len(trimmed) > 2048 || !utf8.ValidString(trimmed) {
 		return "", fmt.Errorf("invalid cover_source_url")
 	}
 	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return "", fmt.Errorf("invalid cover_source_url")
 		}
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || !isCleanImportHost(u.Host, u.Port()) {
 		return "", fmt.Errorf("invalid cover_source_url")
 	}
 	return trimmed, nil

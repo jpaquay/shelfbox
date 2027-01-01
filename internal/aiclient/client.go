@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 )
@@ -176,11 +177,11 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 	if len(opts) > 0 {
 		opt := opts[0]
 		if opt.BaseURL != "" {
-			if hasControlChar(opt.BaseURL) {
+			if !utf8.ValidString(opt.BaseURL) || hasControlChar(opt.BaseURL) {
 				return nil, errors.New("HTTP BaseURL must not contain control characters")
 			}
 			if trimmed := strings.TrimSpace(opt.BaseURL); trimmed != "" {
-				if strings.ContainsAny(trimmed, "?#") {
+				if strings.ContainsAny(trimmed, `?\#`) || hasSpace(trimmed) {
 					return nil, errors.New("HTTP BaseURL must be a valid http or https URL without userinfo, query, or fragment")
 				}
 				u, err := url.Parse(trimmed)
@@ -193,7 +194,7 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 			}
 		}
 		if opt.APIVersion != "" {
-			if hasControlChar(opt.APIVersion) {
+			if !utf8.ValidString(opt.APIVersion) || hasControlChar(opt.APIVersion) {
 				return nil, errors.New("HTTP APIVersion must not contain control characters")
 			}
 			if trimmed := strings.TrimSpace(opt.APIVersion); trimmed != "" {
@@ -378,6 +379,7 @@ func VertexModelResource(project, location, model string) string {
 		return ""
 	}
 	raw := strings.TrimSpace(model)
+	m := ""
 	if strings.HasPrefix(raw, "projects/") {
 		// Only accept full resource names scoped to the exact target project and publisher path.
 		prefix := fmt.Sprintf("projects/%s/locations/", proj)
@@ -393,9 +395,11 @@ func VertexModelResource(project, location, model string) string {
 		if strings.ContainsAny(rawLoc, "/\\?#") || !isValidVertexLocation(strings.ToLower(rawLoc)) {
 			return ""
 		}
-		raw = rest[pubIdx+len("/publishers/google/models/"):]
+		// Do not double-strip nested "models/" or "publishers/google/models/" prefixes.
+		m = strings.TrimSpace(rest[pubIdx+len("/publishers/google/models/"):])
+	} else {
+		m = cleanModelID(raw)
 	}
-	m := cleanModelID(raw)
 	if !isCleanPathSegment(proj) || !isCleanPathSegment(m) {
 		return ""
 	}
@@ -405,6 +409,15 @@ func VertexModelResource(project, location, model string) string {
 func hasControlChar(s string) bool {
 	for _, r := range s {
 		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSpace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) {
 			return true
 		}
 	}
@@ -430,7 +443,7 @@ func isCleanURLHost(host, port string) bool {
 }
 
 func isCleanPathSegment(s string) bool {
-	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\?#%`) {
+	if s == "" || s == "." || s == ".." || !utf8.ValidString(s) || strings.ContainsAny(s, `/\?#%`) {
 		return false
 	}
 	for _, r := range s {
