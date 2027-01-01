@@ -90,24 +90,9 @@ func putFileAtomicAt(ctx context.Context, dataDir, rel string, data []byte) erro
 	defer func() { _ = syscall.Close(dirFD) }()
 
 	base := parts[len(parts)-1]
-	// Reject existing symlink or non-regular target at the final component before replacing.
-	if probeFD, pErr := syscall.Openat(dirFD, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); pErr == nil {
-		var st syscall.Stat_t
-		statErr := syscall.Fstat(probeFD, &st)
-		_ = syscall.Close(probeFD)
-		if statErr != nil {
-			return &os.PathError{Op: "fstat", Path: rel, Err: statErr}
-		}
-		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-			return &os.PathError{Op: "rename", Path: rel, Err: syscall.EISDIR}
-		}
-		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
-			return errors.New("blob is not a regular file")
-		}
-	} else if errors.Is(pErr, syscall.ELOOP) {
-		return errors.New("blob path contains symlink")
-	} else if errors.Is(pErr, syscall.ENXIO) {
-		return errors.New("blob is not a regular file")
+	// Reject existing symlink, directory, or non-regular target (including mode 0000) before replacing.
+	if err := checkTargetRegularAt(dirFD, base, rel, "rename"); err != nil {
+		return err
 	}
 
 	suffix, err := randomTempSuffix()
@@ -164,30 +149,8 @@ func removeRegularFileAt(dataDir, rel string) error {
 	defer func() { _ = syscall.Close(dirFD) }()
 
 	base := parts[len(parts)-1]
-	fd, openErr := syscall.Openat(dirFD, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if openErr != nil {
-		if errors.Is(openErr, syscall.ELOOP) {
-			return errors.New("blob path contains symlink")
-		}
-		if errors.Is(openErr, os.ErrNotExist) {
-			return nil
-		}
-		if !errors.Is(openErr, syscall.EACCES) {
-			return &os.PathError{Op: "openat", Path: rel, Err: openErr}
-		}
-	} else {
-		var st syscall.Stat_t
-		statErr := syscall.Fstat(fd, &st)
-		_ = syscall.Close(fd)
-		if statErr != nil {
-			return &os.PathError{Op: "fstat", Path: rel, Err: statErr}
-		}
-		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-			return &os.PathError{Op: "unlinkat", Path: rel, Err: syscall.EISDIR}
-		}
-		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
-			return errors.New("blob is not a regular file")
-		}
+	if err := checkTargetRegularAt(dirFD, base, rel, "unlinkat"); err != nil {
+		return err
 	}
 
 	if err := syscall.Unlinkat(dirFD, base); err != nil {

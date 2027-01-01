@@ -117,6 +117,11 @@ func parseMatchTokens(queryString string) (posTokens, negTokens []string) {
 		}
 		if strings.HasPrefix(t, "-") && len(t) > 1 {
 			tok := strings.ToLower(strings.TrimPrefix(t, "-"))
+			// Ignore pure multi-hyphen separators (e.g. "--", "---") so they do not
+			// exclude hyphenated items or consume MaxQueryTokens budget.
+			if strings.TrimLeft(tok, "-") == "" {
+				continue
+			}
 			if _, ok := seenNeg[tok]; ok {
 				continue
 			}
