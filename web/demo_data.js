@@ -607,10 +607,36 @@ for (const item of DEMO_ITEMS) {
   }
 }
 
+function safeDecodeSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    const err = new Error('Invalid resource identifier');
+    err.status = 400;
+    throw err;
+  }
+}
+
+function expandLocationIDs(rootLocId) {
+  const ids = new Set([rootLocId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const loc of DEMO_LOCATIONS) {
+      if (loc.parent_id && ids.has(loc.parent_id) && !ids.has(loc.id)) {
+        ids.add(loc.id);
+        changed = true;
+      }
+    }
+  }
+  return ids;
+}
+
 function filterDemoItems(urlObj) {
   const p = urlObj.searchParams;
   const q = (p.get('q') || '').trim().toLowerCase();
   const loc = p.get('location_id') || '';
+  const locIDs = loc ? expandLocationIDs(loc) : null;
   const lbl = p.get('label_id') || '';
   const tp = p.get('item_type') || '';
   const rs = p.get('reading_status') || '';
@@ -618,15 +644,17 @@ function filterDemoItems(urlObj) {
   const loaned = p.get('loaned') || '';
   const ser = p.get('series_id') || '';
   const sort = p.get('sort') || 'updated_desc';
-  const limit = Math.max(1, Number(p.get('limit') || 120));
-  const offset = Math.max(0, Number(p.get('offset') || 0));
+  const rawLimit = Number(p.get('limit'));
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 120;
+  const rawOffset = Number(p.get('offset'));
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
 
   let list = DEMO_ITEMS.filter((it) => {
     if (q) {
       const hay = `${it.title} ${it.series_name} ${it.authors} ${it.illustrators} ${it.publisher} ${it.isbn13}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
-    if (loc && it.location_id !== loc) return false;
+    if (locIDs && !locIDs.has(it.location_id)) return false;
     if (lbl && !(it.labels || []).some((l) => l.id === lbl)) return false;
     if (tp && it.item_type !== tp) return false;
     if (rs && it.reading_status !== rs) return false;
@@ -656,7 +684,7 @@ function filterDemoItems(urlObj) {
 }
 
 export async function handleDemoApi(path, opts = {}) {
-  const method = String(opts.method || 'GET').toUpperCase();
+  const method = String((opts && opts.method) || 'GET').toUpperCase();
   if (method !== 'GET') {
     const err = new Error(t('demo.readOnlyError'));
     err.status = 403;
@@ -664,7 +692,19 @@ export async function handleDemoApi(path, opts = {}) {
     throw err;
   }
 
-  const urlObj = new URL(path, 'https://demo.local');
+  let urlObj;
+  try {
+    urlObj = new URL(String(path || '/'), 'https://demo.local');
+  } catch {
+    const err = new Error('Invalid request path');
+    err.status = 400;
+    throw err;
+  }
+  if (urlObj.origin !== 'https://demo.local') {
+    const err = new Error('Invalid request path');
+    err.status = 400;
+    throw err;
+  }
   const clean = urlObj.pathname;
 
   if (clean === '/api/stats') return computeStats();
@@ -673,7 +713,7 @@ export async function handleDemoApi(path, opts = {}) {
   if (clean === '/api/items') return filterDemoItems(urlObj);
 
   if (clean.startsWith('/api/items/')) {
-    const id = decodeURIComponent(clean.slice('/api/items/'.length));
+    const id = safeDecodeSegment(clean.slice('/api/items/'.length));
     const item = DEMO_ITEMS.find((i) => i.id === id);
     if (!item) {
       const err = new Error('Sample item not found');
@@ -685,7 +725,7 @@ export async function handleDemoApi(path, opts = {}) {
 
   if (clean === '/api/series') return { series: DEMO_SERIES };
   if (clean.startsWith('/api/series/')) {
-    const id = decodeURIComponent(clean.slice('/api/series/'.length));
+    const id = safeDecodeSegment(clean.slice('/api/series/'.length));
     const ser = DEMO_SERIES.find((s) => s.id === id);
     if (!ser) {
       const err = new Error('Sample series not found');
@@ -693,7 +733,7 @@ export async function handleDemoApi(path, opts = {}) {
       throw err;
     }
     return {
-      series: ser,
+      ...ser,
       items: DEMO_ITEMS.filter((i) => i.series_id === id).sort(
         (a, b) => (a.volume_number || 0) - (b.volume_number || 0)
       ),
@@ -703,7 +743,7 @@ export async function handleDemoApi(path, opts = {}) {
   if (clean === '/api/lookup' || clean.endsWith('/lookup')) return { matches: [] };
   if (clean === '/api/scans') return { scans: DEMO_SCANS };
   if (clean.startsWith('/api/scans/')) {
-    const id = decodeURIComponent(clean.slice('/api/scans/'.length));
+    const id = safeDecodeSegment(clean.slice('/api/scans/'.length));
     const scan = DEMO_SCANS.find((s) => s.id === id);
     if (!scan) {
       const err = new Error('Sample scan not found');

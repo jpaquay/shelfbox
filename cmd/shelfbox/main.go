@@ -192,6 +192,9 @@ func resumePendingEnrichment(ctx context.Context, wg *sync.WaitGroup, store db.S
 }
 
 func run(ctx context.Context, cfg config.Config) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := validateStartupConfig(cfg); err != nil {
 		return fmt.Errorf("startup config error: %w", err)
 	}
@@ -204,13 +207,18 @@ func run(ctx context.Context, cfg config.Config) error {
 	if authMode == "" {
 		authMode = "none"
 	}
+	cfg.StorageBackend = storageBackend
+	cfg.AuthMode = authMode
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
 	var (
 		store db.Store
 		err   error
 	)
 	if storageBackend == "firestore" {
-		store, err = db.OpenFirestore(ctx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
+		store, err = db.OpenFirestore(runCtx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
 		if err != nil {
 			return fmt.Errorf("open firestore: %w", err)
 		}
@@ -222,7 +230,7 @@ func run(ctx context.Context, cfg config.Config) error {
 		if err := os.MkdirAll(cfg.ScansDir, 0o750); err != nil {
 			return fmt.Errorf("create scans dir: %w", err)
 		}
-		store, err = db.Open(ctx, cfg.DBPath)
+		store, err = db.Open(runCtx, cfg.DBPath)
 		if err != nil {
 			return fmt.Errorf("open sqlite db: %w", err)
 		}
@@ -232,7 +240,7 @@ func run(ctx context.Context, cfg config.Config) error {
 
 	var blobs blob.Store
 	if cfg.GCSBucket != "" {
-		gcsBlobs, gErr := blob.NewGCSStore(ctx, cfg.GCSBucket)
+		gcsBlobs, gErr := blob.NewGCSStore(runCtx, cfg.GCSBucket)
 		if gErr != nil {
 			return fmt.Errorf("open gcs blob store: %w", gErr)
 		}
@@ -268,14 +276,16 @@ func run(ctx context.Context, cfg config.Config) error {
 		enricher.GeminiSummary.SummaryThinkingLevel = cfg.GeminiSummaryThinkingLevel
 		enricher.GeminiSummary.SummaryMaxOutputTokens = cfg.GeminiSummaryMaxOutputTokens
 	}
-	enricher.Start(ctx)
+	enricher.Start(runCtx)
 	defer enricher.Stop()
 
 	// Resume any incomplete/pending enrichment items after pod restarts on single-tenant SQLite.
 	var resumeWG sync.WaitGroup
 	defer resumeWG.Wait()
+	// Cancel runCtx BEFORE resumeWG.Wait() and enricher.Stop() on any early return (LIFO defers).
+	defer cancelRun()
 	if storageBackend == "sqlite" {
-		resumePendingEnrichment(ctx, &resumeWG, store, enricher, startupResumeEnrichLimit)
+		resumePendingEnrichment(runCtx, &resumeWG, store, enricher, startupResumeEnrichLimit)
 	}
 
 	srv, sErr := api.NewServerWithError(cfg, store, analyzer, enricher, web.Assets, blobs)
@@ -283,14 +293,14 @@ func run(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("server init error: %w", sErr)
 	}
 
-	httpServer := newHTTPServer(ctx, cfg, srv.Handler())
+	httpServer := newHTTPServer(runCtx, cfg, srv.Handler())
 	ln, err := net.Listen("tcp", httpServer.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", httpServer.Addr, err)
 	}
 
 	log.Printf("ShelfBox listening on http://%s (backend=%s auth=%s)", httpServer.Addr, storageBackend, authMode)
-	return serveWithShutdown(ctx, httpServer, ln, defaultShutdownTimeout)
+	return serveWithShutdown(runCtx, httpServer, ln, defaultShutdownTimeout)
 }
 
 func main() {
