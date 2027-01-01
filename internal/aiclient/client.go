@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode"
@@ -173,6 +174,23 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 	}
 	if len(opts) > 0 {
 		opt := opts[0]
+		if opt.BaseURL != "" {
+			if hasControlChar(opt.BaseURL) {
+				return nil, errors.New("HTTP BaseURL must not contain control characters")
+			}
+			if trimmed := strings.TrimSpace(opt.BaseURL); trimmed != "" {
+				u, err := url.Parse(trimmed)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
+					return nil, errors.New("HTTP BaseURL must be a valid http or https URL without userinfo")
+				}
+				opt.BaseURL = trimmed
+			} else {
+				opt.BaseURL = ""
+			}
+		}
+		if opt.APIVersion != "" && hasControlChar(opt.APIVersion) {
+			return nil, errors.New("HTTP APIVersion must not contain control characters")
+		}
 		// Clone mutable map/header/pointer fields so callers sharing HTTPOptions across goroutines never race.
 		if opt.Headers != nil {
 			opt.Headers = opt.Headers.Clone()
@@ -265,11 +283,15 @@ func (t Target) NewClient(ctx context.Context, opts ...genai.HTTPOptions) (*gena
 }
 
 // LiveEndpoint returns the appropriate Gemini Live WebSocket endpoint for this Target.
+// Unpinned or unrecognized backends return "".
 func (t Target) LiveEndpoint() string {
 	if t.IsVertex() {
 		return VertexLiveEndpoint(t.EffectiveLocation())
 	}
-	return AIStudioLiveEndpoint
+	if t.IsAIStudio() {
+		return AIStudioLiveEndpoint
+	}
+	return ""
 }
 
 // ModelResource formats a model identifier for this Target's API protocol
