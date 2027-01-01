@@ -87,6 +87,9 @@ func (g *GCSStore) objectKey(ctx context.Context, kind, filename string) (string
 	if g == nil {
 		return "", errors.New("gcs store not initialized")
 	}
+	if !isValidBucketName(g.bucket) {
+		return "", errors.New("invalid GCS_BUCKET name")
+	}
 	k, base, err := validateKindAndBase(kind, filename)
 	if err != nil {
 		return "", err
@@ -167,6 +170,10 @@ func (g *GCSStore) Get(ctx context.Context, kind, filename string) ([]byte, stri
 	}
 	defer r.Close()
 
+	// GCS uses -1 for unknown/chunked length; reject any other negative size.
+	if r.Attrs.Size < -1 {
+		return nil, "", fmt.Errorf("invalid gcs object %s size %d", key, r.Attrs.Size)
+	}
 	if r.Attrs.Size > maxBlobReadBytes {
 		return nil, "", fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	}
@@ -250,6 +257,10 @@ func (g *GCSStore) OpenReader(ctx context.Context, kind, filename string) (io.Re
 	}
 	ct := sanitizeGCSContentType(r.Attrs.ContentType)
 	size := r.Attrs.Size
+	if size < -1 {
+		_ = r.Close()
+		return nil, BlobMeta{}, fmt.Errorf("invalid gcs object %s size %d", key, size)
+	}
 	limitMsg := fmt.Sprintf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	if size > maxBlobReadBytes {
 		_ = r.Close()
@@ -353,8 +364,13 @@ func sanitizeGCSETag(raw string) string {
 	if strings.HasPrefix(etag, `"`) && strings.HasSuffix(etag, `"`) && len(etag) >= 2 {
 		etag = etag[1 : len(etag)-1]
 	}
-	if etag == "" || strings.ContainsAny(etag, `"\ `) {
+	if etag == "" || strings.ContainsAny(etag, `"\ ,;`) {
 		return ""
+	}
+	for _, r := range etag {
+		if r < 0x21 || r > 0x7e {
+			return ""
+		}
 	}
 	return etag
 }
