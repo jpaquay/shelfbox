@@ -1153,7 +1153,7 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 	qAuthor := vision.NormalizeText(primaryAuthor(q.Author))
 	qLang := strings.ToLower(strings.TrimSpace(q.Language))
 
-	seen := make(map[string]bool)
+	bestByKey := make(map[string]int)
 	var unique []MetadataCandidate
 
 	for i := range cands {
@@ -1174,10 +1174,6 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 		c.ISBN10 = vision.SanitizeISBN(c.ISBN10)
 		c.ISBN13 = vision.SanitizeISBN(c.ISBN13)
 		key := vision.NormalizeText(c.Title) + "|" + c.ISBN13 + "|" + c.Source
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
 
 		score := 10
 		isbnMatch := qISBN != "" && (c.ISBN13 == qISBN || c.ISBN10 == qISBN)
@@ -1226,35 +1222,46 @@ func rankAndDedup(q SearchQuery, cands []MetadataCandidate) []MetadataCandidate 
 			score += 5
 		}
 		c.Score = score
+		if idx, exists := bestByKey[key]; exists {
+			if candidateRanksBefore(c, unique[idx]) {
+				unique[idx] = c
+			}
+			continue
+		}
+		bestByKey[key] = len(unique)
 		unique = append(unique, c)
 	}
 
 	sort.SliceStable(unique, func(i, j int) bool {
-		if unique[i].Score != unique[j].Score {
-			return unique[i].Score > unique[j].Score
-		}
-		if unique[i].Title != unique[j].Title {
-			return unique[i].Title < unique[j].Title
-		}
-		if unique[i].Source != unique[j].Source {
-			return unique[i].Source < unique[j].Source
-		}
-		if unique[i].ISBN13 != unique[j].ISBN13 {
-			return unique[i].ISBN13 < unique[j].ISBN13
-		}
-		if unique[i].Authors != unique[j].Authors {
-			return unique[i].Authors < unique[j].Authors
-		}
-		if unique[i].Subtitle != unique[j].Subtitle {
-			return unique[i].Subtitle < unique[j].Subtitle
-		}
-		return unique[i].Publisher < unique[j].Publisher
+		return candidateRanksBefore(unique[i], unique[j])
 	})
 
 	if len(unique) > 6 {
 		unique = unique[:6]
 	}
 	return unique
+}
+
+func candidateRanksBefore(a, b MetadataCandidate) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	if a.Title != b.Title {
+		return a.Title < b.Title
+	}
+	if a.Source != b.Source {
+		return a.Source < b.Source
+	}
+	if a.ISBN13 != b.ISBN13 {
+		return a.ISBN13 < b.ISBN13
+	}
+	if a.Authors != b.Authors {
+		return a.Authors < b.Authors
+	}
+	if a.Subtitle != b.Subtitle {
+		return a.Subtitle < b.Subtitle
+	}
+	return a.Publisher < b.Publisher
 }
 
 func tokenOverlapScore(a, b string) int {
