@@ -199,7 +199,16 @@ func ensureWALMode(ctx context.Context, sqlDB *sql.DB) error {
 	})
 }
 
+type sqlExecQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 func (s *SQLiteStore) runImmediateTx(ctx context.Context, fn func(context.Context, *sql.Conn) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err

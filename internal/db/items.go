@@ -90,7 +90,7 @@ func pickCandidateISBN(edited ItemInput) string {
 	return isbn10
 }
 
-func (s *SQLiteStore) ensureSeriesTx(ctx context.Context, tx *sql.Tx, seriesName, itemType, publisher string) (string, error) {
+func (s *SQLiteStore) ensureSeriesTx(ctx context.Context, tx sqlExecQuerier, seriesName, itemType, publisher string) (string, error) {
 	seriesName = strings.TrimSpace(seriesName)
 	if seriesName == "" {
 		return "", nil
@@ -124,7 +124,7 @@ func (s *SQLiteStore) ensureSeriesTx(ctx context.Context, tx *sql.Tx, seriesName
 	return id, nil
 }
 
-func (s *SQLiteStore) setItemLabelsTx(ctx context.Context, tx *sql.Tx, itemID string, labelIDs []string) error {
+func (s *SQLiteStore) setItemLabelsTx(ctx context.Context, tx sqlExecQuerier, itemID string, labelIDs []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM item_labels WHERE item_id = ?`, itemID); err != nil {
 		return err
 	}
@@ -167,20 +167,8 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 
 	volSort := parseVolumeSort(in.VolumeNumber)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	seriesName := truncateRunes(in.SeriesName, maxItemMetaRunes)
 	publisher := truncateRunes(in.Publisher, maxItemMetaRunes)
-
-	seriesID, err := s.ensureSeriesTx(ctx, tx, seriesName, itemType, publisher)
-	if err != nil {
-		return nil, err
-	}
-
 	id := newID()
 	now := nowRFC3339()
 
@@ -189,53 +177,57 @@ func (s *SQLiteStore) CreateItem(ctx context.Context, in ItemInput) (*Item, erro
 		volSortVal = *volSort
 	}
 
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO items(
-			id, title, subtitle, item_type, series_id, series_name, volume_number, volume_num_sort,
-			authors, illustrators, publisher, published_year, isbn10, isbn13, language, page_count,
-			summary, notes, location_id, reading_status, rating, loaned_to, loaned_at, loan_due_at,
-			cover_source_url, enrich_status, scan_candidate_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		id,
-		title,
-		truncateRunes(in.Subtitle, maxItemTitleRunes),
-		itemType,
-		nullIfEmpty(seriesID),
-		seriesName,
-		truncateRunes(in.VolumeNumber, 64),
-		volSortVal,
-		truncateRunes(in.Authors, maxItemMetaRunes),
-		truncateRunes(in.Illustrators, maxItemMetaRunes),
-		publisher,
-		in.PublishedYear,
-		isbn10,
-		isbn13,
-		strings.ToLower(truncateRunes(in.Language, 16)),
-		in.PageCount,
-		truncateRunes(in.Summary, maxItemSummaryRunes),
-		truncateRunes(in.Notes, maxItemNotesRunes),
-		nullIfEmpty(strings.TrimSpace(in.LocationID)),
-		readingStatus,
-		rating,
-		truncateRunes(in.LoanedTo, maxItemMetaRunes),
-		strings.TrimSpace(in.LoanedAt),
-		strings.TrimSpace(in.LoanDueAt),
-		truncateRunes(in.CoverSourceURL, 2048),
-		enrichStatus,
-		nullIfEmpty(strings.TrimSpace(in.ScanCandidateID)),
-		now,
-		now,
-	)
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		seriesID, err := s.ensureSeriesTx(ctx, conn, seriesName, itemType, publisher)
+		if err != nil {
+			return err
+		}
+
+		_, err = conn.ExecContext(ctx, `
+			INSERT INTO items(
+				id, title, subtitle, item_type, series_id, series_name, volume_number, volume_num_sort,
+				authors, illustrators, publisher, published_year, isbn10, isbn13, language, page_count,
+				summary, notes, location_id, reading_status, rating, loaned_to, loaned_at, loan_due_at,
+				cover_source_url, enrich_status, scan_candidate_id, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			id,
+			title,
+			truncateRunes(in.Subtitle, maxItemTitleRunes),
+			itemType,
+			nullIfEmpty(seriesID),
+			seriesName,
+			truncateRunes(in.VolumeNumber, 64),
+			volSortVal,
+			truncateRunes(in.Authors, maxItemMetaRunes),
+			truncateRunes(in.Illustrators, maxItemMetaRunes),
+			publisher,
+			in.PublishedYear,
+			isbn10,
+			isbn13,
+			strings.ToLower(truncateRunes(in.Language, 16)),
+			in.PageCount,
+			truncateRunes(in.Summary, maxItemSummaryRunes),
+			truncateRunes(in.Notes, maxItemNotesRunes),
+			nullIfEmpty(strings.TrimSpace(in.LocationID)),
+			readingStatus,
+			rating,
+			truncateRunes(in.LoanedTo, maxItemMetaRunes),
+			strings.TrimSpace(in.LoanedAt),
+			strings.TrimSpace(in.LoanDueAt),
+			truncateRunes(in.CoverSourceURL, 2048),
+			enrichStatus,
+			nullIfEmpty(strings.TrimSpace(in.ScanCandidateID)),
+			now,
+			now,
+		)
+		if err != nil {
+			return err
+		}
+
+		return s.setItemLabelsTx(ctx, conn, id, in.LabelIDs)
+	})
 	if err != nil {
-		return nil, err
-	}
-
-	if err := s.setItemLabelsTx(ctx, tx, id, in.LabelIDs); err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetItem(ctx, id)
@@ -260,19 +252,8 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 	isbn10, isbn13 := normalizeISBNPair(in.ISBN10, in.ISBN13)
 	volSort := parseVolumeSort(in.VolumeNumber)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	seriesName := truncateRunes(in.SeriesName, maxItemMetaRunes)
 	publisher := truncateRunes(in.Publisher, maxItemMetaRunes)
-
-	seriesID, err := s.ensureSeriesTx(ctx, tx, seriesName, itemType, publisher)
-	if err != nil {
-		return nil, err
-	}
 
 	var volSortVal any
 	if volSort != nil {
@@ -284,64 +265,71 @@ func (s *SQLiteStore) UpdateItem(ctx context.Context, id string, in ItemInput) (
 		enrichStatus = "manual"
 	}
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE items SET
-			title = ?, subtitle = ?, item_type = ?, series_id = ?, series_name = ?,
-			volume_number = ?, volume_num_sort = ?, authors = ?, illustrators = ?,
-			publisher = ?, published_year = ?, isbn10 = ?, isbn13 = ?, language = ?,
-			page_count = ?, summary = ?, notes = ?, location_id = ?, reading_status = ?,
-			rating = ?, loaned_to = ?, loaned_at = ?, loan_due_at = ?,
-			cover_source_url = CASE WHEN ? != '' THEN ? ELSE cover_source_url END,
-			enrich_status = ?, updated_at = ?
-		WHERE id = ?
-	`,
-		title,
-		truncateRunes(in.Subtitle, maxItemTitleRunes),
-		itemType,
-		nullIfEmpty(seriesID),
-		seriesName,
-		truncateRunes(in.VolumeNumber, 64),
-		volSortVal,
-		truncateRunes(in.Authors, maxItemMetaRunes),
-		truncateRunes(in.Illustrators, maxItemMetaRunes),
-		publisher,
-		in.PublishedYear,
-		isbn10,
-		isbn13,
-		strings.ToLower(truncateRunes(in.Language, 16)),
-		in.PageCount,
-		truncateRunes(in.Summary, maxItemSummaryRunes),
-		truncateRunes(in.Notes, maxItemNotesRunes),
-		nullIfEmpty(strings.TrimSpace(in.LocationID)),
-		readingStatus,
-		rating,
-		truncateRunes(in.LoanedTo, maxItemMetaRunes),
-		strings.TrimSpace(in.LoanedAt),
-		strings.TrimSpace(in.LoanDueAt),
-		truncateRunes(in.CoverSourceURL, 2048),
-		truncateRunes(in.CoverSourceURL, 2048),
-		enrichStatus,
-		nowRFC3339(),
-		id,
-	)
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, ErrNotFound
-	}
-
-	if in.LabelIDs != nil {
-		if err := s.setItemLabelsTx(ctx, tx, id, in.LabelIDs); err != nil {
-			return nil, err
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		seriesID, err := s.ensureSeriesTx(ctx, conn, seriesName, itemType, publisher)
+		if err != nil {
+			return err
 		}
-	}
 
-	if err := tx.Commit(); err != nil {
+		res, err := conn.ExecContext(ctx, `
+			UPDATE items SET
+				title = ?, subtitle = ?, item_type = ?, series_id = ?, series_name = ?,
+				volume_number = ?, volume_num_sort = ?, authors = ?, illustrators = ?,
+				publisher = ?, published_year = ?, isbn10 = ?, isbn13 = ?, language = ?,
+				page_count = ?, summary = ?, notes = ?, location_id = ?, reading_status = ?,
+				rating = ?, loaned_to = ?, loaned_at = ?, loan_due_at = ?,
+				cover_source_url = CASE WHEN ? != '' THEN ? ELSE cover_source_url END,
+				enrich_status = ?, updated_at = ?
+			WHERE id = ?
+		`,
+			title,
+			truncateRunes(in.Subtitle, maxItemTitleRunes),
+			itemType,
+			nullIfEmpty(seriesID),
+			seriesName,
+			truncateRunes(in.VolumeNumber, 64),
+			volSortVal,
+			truncateRunes(in.Authors, maxItemMetaRunes),
+			truncateRunes(in.Illustrators, maxItemMetaRunes),
+			publisher,
+			in.PublishedYear,
+			isbn10,
+			isbn13,
+			strings.ToLower(truncateRunes(in.Language, 16)),
+			in.PageCount,
+			truncateRunes(in.Summary, maxItemSummaryRunes),
+			truncateRunes(in.Notes, maxItemNotesRunes),
+			nullIfEmpty(strings.TrimSpace(in.LocationID)),
+			readingStatus,
+			rating,
+			truncateRunes(in.LoanedTo, maxItemMetaRunes),
+			strings.TrimSpace(in.LoanedAt),
+			strings.TrimSpace(in.LoanDueAt),
+			truncateRunes(in.CoverSourceURL, 2048),
+			truncateRunes(in.CoverSourceURL, 2048),
+			enrichStatus,
+			nowRFC3339(),
+			id,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+
+		if in.LabelIDs != nil {
+			if err := s.setItemLabelsTx(ctx, conn, id, in.LabelIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return s.GetItem(ctx, id)

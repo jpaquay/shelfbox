@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -349,245 +350,237 @@ func (s *SQLiteStore) BulkImportItems(ctx context.Context, rows []ImportItemRow)
 		return res, nil
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return BulkImportResult{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	by13 := make(map[string]string)
-	by10 := make(map[string]string)
-	existingRows, err := tx.QueryContext(ctx, `SELECT id, isbn10, isbn13 FROM items WHERE isbn10 != '' OR isbn13 != ''`)
-	if err != nil {
-		return BulkImportResult{}, err
-	}
-	for existingRows.Next() {
-		var id, i10, i13 string
-		if err := existingRows.Scan(&id, &i10, &i13); err != nil {
-			_ = existingRows.Close()
-			return BulkImportResult{}, err
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		by13 := make(map[string]string)
+		by10 := make(map[string]string)
+		existingRows, err := conn.QueryContext(ctx, `SELECT id, isbn10, isbn13 FROM items WHERE isbn10 != '' OR isbn13 != ''`)
+		if err != nil {
+			return err
 		}
-		indexExistingISBNs(by13, by10, id, i10, i13)
-	}
-	if err := existingRows.Err(); err != nil {
-		_ = existingRows.Close()
-		return BulkImportResult{}, err
-	}
-	_ = existingRows.Close()
-
-	validLocs := make(map[string]bool)
-	locRows, err := tx.QueryContext(ctx, `SELECT id FROM locations`)
-	if err != nil {
-		return BulkImportResult{}, err
-	}
-	for locRows.Next() {
-		var id string
-		if err := locRows.Scan(&id); err != nil {
-			_ = locRows.Close()
-			return BulkImportResult{}, err
-		}
-		validLocs[id] = true
-	}
-	if err := locRows.Err(); err != nil {
-		_ = locRows.Close()
-		return BulkImportResult{}, err
-	}
-	_ = locRows.Close()
-
-	validLabels := make(map[string]bool)
-	lblRows, err := tx.QueryContext(ctx, `SELECT id FROM labels`)
-	if err != nil {
-		return BulkImportResult{}, err
-	}
-	for lblRows.Next() {
-		var id string
-		if err := lblRows.Scan(&id); err != nil {
-			_ = lblRows.Close()
-			return BulkImportResult{}, err
-		}
-		validLabels[id] = true
-	}
-	if err := lblRows.Err(); err != nil {
-		_ = lblRows.Close()
-		return BulkImportResult{}, err
-	}
-	_ = lblRows.Close()
-
-	type cachedSeries struct {
-		id        string
-		publisher string
-	}
-	seriesByLower := make(map[string]cachedSeries)
-	serRows, err := tx.QueryContext(ctx, `SELECT id, name, publisher FROM series`)
-	if err != nil {
-		return BulkImportResult{}, err
-	}
-	for serRows.Next() {
-		var id, name, pub string
-		if err := serRows.Scan(&id, &name, &pub); err != nil {
-			_ = serRows.Close()
-			return BulkImportResult{}, err
-		}
-		seriesByLower[strings.ToLower(strings.TrimSpace(name))] = cachedSeries{id: id, publisher: pub}
-	}
-	if err := serRows.Err(); err != nil {
-		_ = serRows.Close()
-		return BulkImportResult{}, err
-	}
-	_ = serRows.Close()
-
-	now := nowRFC3339()
-	createdAny := false
-	for idx, row := range rows {
-		if err := ctx.Err(); err != nil {
-			return BulkImportResult{}, err
-		}
-		line, in, isbn10, isbn13, errMsg := prepareImportItem(row, idx+1)
-		pref := preferredISBN(isbn10, isbn13)
-		if errMsg != "" {
-			recordBulkResult(&res, ImportRowResult{
-				Line:   line,
-				Status: ImportStatusInvalid,
-				ISBN:   pref,
-				Title:  truncateRunes(row.Input.Title, maxItemTitleRunes),
-				Reason: errMsg,
-			})
-			continue
-		}
-		if refErr := validateImportRefs(in.LocationID, in.LabelIDs, validLocs, validLabels); refErr != "" {
-			recordBulkResult(&res, ImportRowResult{
-				Line:   line,
-				Status: ImportStatusInvalid,
-				ISBN:   pref,
-				Title:  in.Title,
-				Reason: refErr,
-			})
-			continue
-		}
-		if in.ScanCandidateID != "" {
-			var found int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_candidates WHERE id = ?`, in.ScanCandidateID).Scan(&found); err != nil {
-				return BulkImportResult{}, err
+		for existingRows.Next() {
+			var id, i10, i13 string
+			if err := existingRows.Scan(&id, &i10, &i13); err != nil {
+				_ = existingRows.Close()
+				return err
 			}
-			if found == 0 {
+			indexExistingISBNs(by13, by10, id, i10, i13)
+		}
+		if err := existingRows.Err(); err != nil {
+			_ = existingRows.Close()
+			return err
+		}
+		_ = existingRows.Close()
+
+		validLocs := make(map[string]bool)
+		locRows, err := conn.QueryContext(ctx, `SELECT id FROM locations`)
+		if err != nil {
+			return err
+		}
+		for locRows.Next() {
+			var id string
+			if err := locRows.Scan(&id); err != nil {
+				_ = locRows.Close()
+				return err
+			}
+			validLocs[id] = true
+		}
+		if err := locRows.Err(); err != nil {
+			_ = locRows.Close()
+			return err
+		}
+		_ = locRows.Close()
+
+		validLabels := make(map[string]bool)
+		lblRows, err := conn.QueryContext(ctx, `SELECT id FROM labels`)
+		if err != nil {
+			return err
+		}
+		for lblRows.Next() {
+			var id string
+			if err := lblRows.Scan(&id); err != nil {
+				_ = lblRows.Close()
+				return err
+			}
+			validLabels[id] = true
+		}
+		if err := lblRows.Err(); err != nil {
+			_ = lblRows.Close()
+			return err
+		}
+		_ = lblRows.Close()
+
+		type cachedSeries struct {
+			id        string
+			publisher string
+		}
+		seriesByLower := make(map[string]cachedSeries)
+		serRows, err := conn.QueryContext(ctx, `SELECT id, name, publisher FROM series`)
+		if err != nil {
+			return err
+		}
+		for serRows.Next() {
+			var id, name, pub string
+			if err := serRows.Scan(&id, &name, &pub); err != nil {
+				_ = serRows.Close()
+				return err
+			}
+			seriesByLower[strings.ToLower(strings.TrimSpace(name))] = cachedSeries{id: id, publisher: pub}
+		}
+		if err := serRows.Err(); err != nil {
+			_ = serRows.Close()
+			return err
+		}
+		_ = serRows.Close()
+
+		now := nowRFC3339()
+		for idx, row := range rows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			line, in, isbn10, isbn13, errMsg := prepareImportItem(row, idx+1)
+			pref := preferredISBN(isbn10, isbn13)
+			if errMsg != "" {
+				recordBulkResult(&res, ImportRowResult{
+					Line:   line,
+					Status: ImportStatusInvalid,
+					ISBN:   pref,
+					Title:  truncateRunes(row.Input.Title, maxItemTitleRunes),
+					Reason: errMsg,
+				})
+				continue
+			}
+			if refErr := validateImportRefs(in.LocationID, in.LabelIDs, validLocs, validLabels); refErr != "" {
 				recordBulkResult(&res, ImportRowResult{
 					Line:   line,
 					Status: ImportStatusInvalid,
 					ISBN:   pref,
 					Title:  in.Title,
-					Reason: "invalid scan_candidate_id",
+					Reason: refErr,
 				})
 				continue
 			}
-		}
-		if dupID, dup := findDuplicateISBN(by13, by10, isbn10, isbn13); dup {
+			if in.ScanCandidateID != "" {
+				var found int
+				if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_candidates WHERE id = ?`, in.ScanCandidateID).Scan(&found); err != nil {
+					return err
+				}
+				if found == 0 {
+					recordBulkResult(&res, ImportRowResult{
+						Line:   line,
+						Status: ImportStatusInvalid,
+						ISBN:   pref,
+						Title:  in.Title,
+						Reason: "invalid scan_candidate_id",
+					})
+					continue
+				}
+			}
+			if dupID, dup := findDuplicateISBN(by13, by10, isbn10, isbn13); dup {
+				recordBulkResult(&res, ImportRowResult{
+					Line:   line,
+					Status: ImportStatusDuplicateSkipped,
+					ISBN:   pref,
+					Title:  in.Title,
+					ItemID: dupID,
+					Reason: "duplicate ISBN",
+				})
+				continue
+			}
+
+			seriesID := ""
+			if in.SeriesName != "" {
+				lower := strings.ToLower(in.SeriesName)
+				if existing, ok := seriesByLower[lower]; ok {
+					seriesID = existing.id
+					if in.Publisher != "" && existing.publisher == "" {
+						if _, uErr := conn.ExecContext(ctx,
+							`UPDATE series SET publisher = ?, updated_at = ? WHERE id = ?`,
+							in.Publisher, now, seriesID,
+						); uErr != nil {
+							return uErr
+						}
+						existing.publisher = in.Publisher
+						seriesByLower[lower] = existing
+					}
+				} else {
+					seriesID = newID()
+					if _, err := conn.ExecContext(ctx, `
+						INSERT INTO series(id, name, item_type, publisher, created_at, updated_at)
+						VALUES (?, ?, ?, ?, ?, ?)
+					`, seriesID, in.SeriesName, in.ItemType, in.Publisher, now, now); err != nil {
+						return err
+					}
+					seriesByLower[lower] = cachedSeries{id: seriesID, publisher: in.Publisher}
+				}
+			}
+
+			id := newID()
+			volSort := parseVolumeSort(in.VolumeNumber)
+			var volSortVal any
+			if volSort != nil {
+				volSortVal = *volSort
+			}
+
+			_, err = conn.ExecContext(ctx, `
+				INSERT INTO items(
+					id, title, subtitle, item_type, series_id, series_name, volume_number, volume_num_sort,
+					authors, illustrators, publisher, published_year, isbn10, isbn13, language, page_count,
+					summary, notes, location_id, reading_status, rating, loaned_to, loaned_at, loan_due_at,
+					cover_source_url, enrich_status, scan_candidate_id, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`,
+				id,
+				in.Title,
+				in.Subtitle,
+				in.ItemType,
+				nullIfEmpty(seriesID),
+				in.SeriesName,
+				in.VolumeNumber,
+				volSortVal,
+				in.Authors,
+				in.Illustrators,
+				in.Publisher,
+				in.PublishedYear,
+				isbn10,
+				isbn13,
+				in.Language,
+				in.PageCount,
+				in.Summary,
+				in.Notes,
+				nullIfEmpty(in.LocationID),
+				in.ReadingStatus,
+				in.Rating,
+				in.LoanedTo,
+				in.LoanedAt,
+				in.LoanDueAt,
+				in.CoverSourceURL,
+				in.EnrichStatus,
+				nullIfEmpty(in.ScanCandidateID),
+				now,
+				now,
+			)
+			if err != nil {
+				return err
+			}
+			if len(in.LabelIDs) > 0 {
+				if err := s.setItemLabelsTx(ctx, conn, id, in.LabelIDs); err != nil {
+					return err
+				}
+			}
+
+			indexExistingISBNs(by13, by10, id, isbn10, isbn13)
 			recordBulkResult(&res, ImportRowResult{
 				Line:   line,
-				Status: ImportStatusDuplicateSkipped,
+				Status: ImportStatusCreated,
 				ISBN:   pref,
 				Title:  in.Title,
-				ItemID: dupID,
-				Reason: "duplicate ISBN",
+				ItemID: id,
 			})
-			continue
 		}
-
-		seriesID := ""
-		if in.SeriesName != "" {
-			lower := strings.ToLower(in.SeriesName)
-			if existing, ok := seriesByLower[lower]; ok {
-				seriesID = existing.id
-				if in.Publisher != "" && existing.publisher == "" {
-					if _, uErr := tx.ExecContext(ctx,
-						`UPDATE series SET publisher = ?, updated_at = ? WHERE id = ?`,
-						in.Publisher, now, seriesID,
-					); uErr != nil {
-						return BulkImportResult{}, uErr
-					}
-					existing.publisher = in.Publisher
-					seriesByLower[lower] = existing
-				}
-			} else {
-				seriesID = newID()
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO series(id, name, item_type, publisher, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?)
-				`, seriesID, in.SeriesName, in.ItemType, in.Publisher, now, now); err != nil {
-					return BulkImportResult{}, err
-				}
-				seriesByLower[lower] = cachedSeries{id: seriesID, publisher: in.Publisher}
-			}
-		}
-
-		id := newID()
-		volSort := parseVolumeSort(in.VolumeNumber)
-		var volSortVal any
-		if volSort != nil {
-			volSortVal = *volSort
-		}
-
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO items(
-				id, title, subtitle, item_type, series_id, series_name, volume_number, volume_num_sort,
-				authors, illustrators, publisher, published_year, isbn10, isbn13, language, page_count,
-				summary, notes, location_id, reading_status, rating, loaned_to, loaned_at, loan_due_at,
-				cover_source_url, enrich_status, scan_candidate_id, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`,
-			id,
-			in.Title,
-			in.Subtitle,
-			in.ItemType,
-			nullIfEmpty(seriesID),
-			in.SeriesName,
-			in.VolumeNumber,
-			volSortVal,
-			in.Authors,
-			in.Illustrators,
-			in.Publisher,
-			in.PublishedYear,
-			isbn10,
-			isbn13,
-			in.Language,
-			in.PageCount,
-			in.Summary,
-			in.Notes,
-			nullIfEmpty(in.LocationID),
-			in.ReadingStatus,
-			in.Rating,
-			in.LoanedTo,
-			in.LoanedAt,
-			in.LoanDueAt,
-			in.CoverSourceURL,
-			in.EnrichStatus,
-			nullIfEmpty(in.ScanCandidateID),
-			now,
-			now,
-		)
-		if err != nil {
-			return BulkImportResult{}, err
-		}
-		if len(in.LabelIDs) > 0 {
-			if err := s.setItemLabelsTx(ctx, tx, id, in.LabelIDs); err != nil {
-				return BulkImportResult{}, err
-			}
-		}
-
-		indexExistingISBNs(by13, by10, id, isbn10, isbn13)
-		createdAny = true
-		recordBulkResult(&res, ImportRowResult{
-			Line:   line,
-			Status: ImportStatusCreated,
-			ISBN:   pref,
-			Title:  in.Title,
-			ItemID: id,
-		})
-	}
-
-	if createdAny {
-		if err := tx.Commit(); err != nil {
-			return BulkImportResult{}, err
-		}
+		return nil
+	})
+	if err != nil {
+		return BulkImportResult{}, err
 	}
 	return res, nil
 }

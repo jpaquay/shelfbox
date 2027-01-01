@@ -119,42 +119,108 @@ func (s *SQLiteStore) SaveScanResults(ctx context.Context, sessionID, status, er
 	if !isValidScanSessionStatus(status) {
 		return nil, fmt.Errorf("%w: invalid scan session status", ErrInvalid)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		var curStatus string
+		if err := conn.QueryRowContext(ctx, `SELECT status FROM scan_sessions WHERE id = ?`, sessionID).Scan(&curStatus); err != nil {
+			if err == sql.ErrNoRows {
+				return ErrNotFound
+			}
+			return err
+		}
+		if (curStatus == "failed" || curStatus == "completed") && status != curStatus {
+			return fmt.Errorf("%w: cannot transition scan session from %s to %s", ErrConflict, curStatus, status)
+		}
+
+		now := nowRFC3339()
+		for idx, c := range candidates {
+			pos := c.Position
+			if pos <= 0 {
+				pos = idx + 1
+			}
+			conf := strings.ToLower(strings.TrimSpace(c.Confidence))
+			if conf != "high" && conf != "medium" && conf != "low" {
+				conf = "medium"
+			}
+			_, err := conn.ExecContext(ctx, `
+				INSERT INTO scan_candidates(
+					id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
+					raw_spine_text, title, subtitle, series_name, volume_number,
+					authors, illustrators, publisher, item_type, language, isbn,
+					confidence, status, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+			`,
+				newID(), sessionID, pos, c.BoxYMin, c.BoxXMin, c.BoxYMax, c.BoxXMax,
+				strings.TrimSpace(c.RawSpineText),
+				strings.TrimSpace(c.Title),
+				strings.TrimSpace(c.Subtitle),
+				strings.TrimSpace(c.SeriesName),
+				strings.TrimSpace(c.VolumeNumber),
+				strings.TrimSpace(c.Authors),
+				strings.TrimSpace(c.Illustrators),
+				strings.TrimSpace(c.Publisher),
+				normalizeItemType(c.ItemType),
+				strings.ToLower(strings.TrimSpace(c.Language)),
+				cleanISBN(c.ISBN),
+				conf,
+				now, now,
+			)
+			if err != nil {
+				return err
+			}
+		}
+
+		res, err := conn.ExecContext(ctx, `
+			UPDATE scan_sessions SET status = ?, error_message = ?, updated_at = ? WHERE id = ?
+		`, status, errMsg, now, sessionID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	return s.GetScanSession(ctx, sessionID)
+}
 
-	var curStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM scan_sessions WHERE id = ?`, sessionID).Scan(&curStatus); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	if (curStatus == "failed" || curStatus == "completed") && status != curStatus {
-		return nil, fmt.Errorf("%w: cannot transition scan session from %s to %s", ErrConflict, curStatus, status)
-	}
-
+// AddScanCandidate appends a manually added spine/book candidate to an existing scan session.
+func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c ScanCandidateInput) (*ScanCandidate, error) {
+	id := newID()
 	now := nowRFC3339()
-	for idx, c := range candidates {
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		var exists int
+		if err := conn.QueryRowContext(ctx, `SELECT 1 FROM scan_sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
+			if err == sql.ErrNoRows {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		var maxPos int
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), 0) FROM scan_candidates WHERE session_id = ?`, sessionID).Scan(&maxPos); err != nil {
+			return err
+		}
+
 		pos := c.Position
 		if pos <= 0 {
-			pos = idx + 1
+			pos = maxPos + 1
 		}
-		conf := strings.ToLower(strings.TrimSpace(c.Confidence))
-		if conf != "high" && conf != "medium" && conf != "low" {
-			conf = "medium"
-		}
-		_, err := tx.ExecContext(ctx, `
+		_, err := conn.ExecContext(ctx, `
 			INSERT INTO scan_candidates(
 				id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
 				raw_spine_text, title, subtitle, series_name, volume_number,
 				authors, illustrators, publisher, item_type, language, isbn,
 				confidence, status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'high', 'pending', ?, ?)
 		`,
-			newID(), sessionID, pos, c.BoxYMin, c.BoxXMin, c.BoxYMax, c.BoxXMax,
+			id, sessionID, pos, c.BoxYMin, c.BoxXMin, c.BoxYMax, c.BoxXMax,
 			strings.TrimSpace(c.RawSpineText),
 			strings.TrimSpace(c.Title),
 			strings.TrimSpace(c.Subtitle),
@@ -166,90 +232,14 @@ func (s *SQLiteStore) SaveScanResults(ctx context.Context, sessionID, status, er
 			normalizeItemType(c.ItemType),
 			strings.ToLower(strings.TrimSpace(c.Language)),
 			cleanISBN(c.ISBN),
-			conf,
 			now, now,
 		)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE scan_sessions SET status = ?, error_message = ?, updated_at = ? WHERE id = ?
-	`, status, errMsg, now, sessionID)
+		return refreshScanSessionStatusTx(ctx, conn, sessionID)
+	})
 	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, ErrNotFound
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s.GetScanSession(ctx, sessionID)
-}
-
-// AddScanCandidate appends a manually added spine/book candidate to an existing scan session.
-func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c ScanCandidateInput) (*ScanCandidate, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM scan_sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-
-	var maxPos int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), 0) FROM scan_candidates WHERE session_id = ?`, sessionID).Scan(&maxPos); err != nil {
-		return nil, err
-	}
-
-	id := newID()
-	now := nowRFC3339()
-	pos := c.Position
-	if pos <= 0 {
-		pos = maxPos + 1
-	}
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO scan_candidates(
-			id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
-			raw_spine_text, title, subtitle, series_name, volume_number,
-			authors, illustrators, publisher, item_type, language, isbn,
-			confidence, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'high', 'pending', ?, ?)
-	`,
-		id, sessionID, pos, c.BoxYMin, c.BoxXMin, c.BoxYMax, c.BoxXMax,
-		strings.TrimSpace(c.RawSpineText),
-		strings.TrimSpace(c.Title),
-		strings.TrimSpace(c.Subtitle),
-		strings.TrimSpace(c.SeriesName),
-		strings.TrimSpace(c.VolumeNumber),
-		strings.TrimSpace(c.Authors),
-		strings.TrimSpace(c.Illustrators),
-		strings.TrimSpace(c.Publisher),
-		normalizeItemType(c.ItemType),
-		strings.ToLower(strings.TrimSpace(c.Language)),
-		cleanISBN(c.ISBN),
-		now, now,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetScanCandidate(ctx, sessionID, id)
@@ -413,111 +403,38 @@ func (s *SQLiteStore) GetScanCandidate(ctx context.Context, sessionID, candidate
 
 // ConfirmScanCandidate marks a candidate as confirmed and links it to the created item.
 func (s *SQLiteStore) ConfirmScanCandidate(ctx context.Context, sessionID, candidateID, itemID string, edited ItemInput) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE scan_candidates SET
-			status = 'confirmed',
-			confirmed_item_id = ?,
-			title = ?,
-			subtitle = ?,
-			series_name = ?,
-			volume_number = ?,
-			authors = ?,
-			illustrators = ?,
-			publisher = ?,
-			item_type = ?,
-			language = ?,
-			isbn = ?,
-			updated_at = ?
-		WHERE session_id = ? AND id = ?
-	`,
-		itemID,
-		strings.TrimSpace(edited.Title),
-		strings.TrimSpace(edited.Subtitle),
-		strings.TrimSpace(edited.SeriesName),
-		strings.TrimSpace(edited.VolumeNumber),
-		strings.TrimSpace(edited.Authors),
-		strings.TrimSpace(edited.Illustrators),
-		strings.TrimSpace(edited.Publisher),
-		normalizeItemType(edited.ItemType),
-		strings.ToLower(strings.TrimSpace(edited.Language)),
-		pickCandidateISBN(edited),
-		nowRFC3339(),
-		sessionID,
-		candidateID,
-	)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// ConfirmScanCandidatesBatch marks multiple scan candidates as confirmed in one transaction
-// and refreshes the session status once at the end.
-func (s *SQLiteStore) ConfirmScanCandidatesBatch(ctx context.Context, sessionID string, confirms []ScanCandidateConfirm) error {
-	if len(confirms) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := tx.PrepareContext(ctx, `
-		UPDATE scan_candidates SET
-			status = 'confirmed',
-			confirmed_item_id = ?,
-			title = ?,
-			subtitle = ?,
-			series_name = ?,
-			volume_number = ?,
-			authors = ?,
-			illustrators = ?,
-			publisher = ?,
-			item_type = ?,
-			language = ?,
-			isbn = ?,
-			updated_at = ?
-		WHERE session_id = ? AND id = ?
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	now := nowRFC3339()
-	for _, cf := range confirms {
-		res, err := stmt.ExecContext(ctx,
-			cf.ItemID,
-			strings.TrimSpace(cf.Edited.Title),
-			strings.TrimSpace(cf.Edited.Subtitle),
-			strings.TrimSpace(cf.Edited.SeriesName),
-			strings.TrimSpace(cf.Edited.VolumeNumber),
-			strings.TrimSpace(cf.Edited.Authors),
-			strings.TrimSpace(cf.Edited.Illustrators),
-			strings.TrimSpace(cf.Edited.Publisher),
-			normalizeItemType(cf.Edited.ItemType),
-			strings.ToLower(strings.TrimSpace(cf.Edited.Language)),
-			pickCandidateISBN(cf.Edited),
-			now,
+	return s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+			UPDATE scan_candidates SET
+				status = 'confirmed',
+				confirmed_item_id = ?,
+				title = ?,
+				subtitle = ?,
+				series_name = ?,
+				volume_number = ?,
+				authors = ?,
+				illustrators = ?,
+				publisher = ?,
+				item_type = ?,
+				language = ?,
+				isbn = ?,
+				updated_at = ?
+			WHERE session_id = ? AND id = ?
+		`,
+			itemID,
+			strings.TrimSpace(edited.Title),
+			strings.TrimSpace(edited.Subtitle),
+			strings.TrimSpace(edited.SeriesName),
+			strings.TrimSpace(edited.VolumeNumber),
+			strings.TrimSpace(edited.Authors),
+			strings.TrimSpace(edited.Illustrators),
+			strings.TrimSpace(edited.Publisher),
+			normalizeItemType(edited.ItemType),
+			strings.ToLower(strings.TrimSpace(edited.Language)),
+			pickCandidateISBN(edited),
+			nowRFC3339(),
 			sessionID,
-			cf.CandidateID,
+			candidateID,
 		)
 		if err != nil {
 			return err
@@ -529,11 +446,70 @@ func (s *SQLiteStore) ConfirmScanCandidatesBatch(ctx context.Context, sessionID 
 		if n == 0 {
 			return ErrNotFound
 		}
+		return refreshScanSessionStatusTx(ctx, conn, sessionID)
+	})
+}
+
+// ConfirmScanCandidatesBatch marks multiple scan candidates as confirmed in one transaction
+// and refreshes the session status once at the end.
+func (s *SQLiteStore) ConfirmScanCandidatesBatch(ctx context.Context, sessionID string, confirms []ScanCandidateConfirm) error {
+	if len(confirms) == 0 {
+		return nil
 	}
-	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		stmt, err := conn.PrepareContext(ctx, `
+			UPDATE scan_candidates SET
+				status = 'confirmed',
+				confirmed_item_id = ?,
+				title = ?,
+				subtitle = ?,
+				series_name = ?,
+				volume_number = ?,
+				authors = ?,
+				illustrators = ?,
+				publisher = ?,
+				item_type = ?,
+				language = ?,
+				isbn = ?,
+				updated_at = ?
+			WHERE session_id = ? AND id = ?
+		`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+
+		now := nowRFC3339()
+		for _, cf := range confirms {
+			res, err := stmt.ExecContext(ctx,
+				cf.ItemID,
+				strings.TrimSpace(cf.Edited.Title),
+				strings.TrimSpace(cf.Edited.Subtitle),
+				strings.TrimSpace(cf.Edited.SeriesName),
+				strings.TrimSpace(cf.Edited.VolumeNumber),
+				strings.TrimSpace(cf.Edited.Authors),
+				strings.TrimSpace(cf.Edited.Illustrators),
+				strings.TrimSpace(cf.Edited.Publisher),
+				normalizeItemType(cf.Edited.ItemType),
+				strings.ToLower(strings.TrimSpace(cf.Edited.Language)),
+				pickCandidateISBN(cf.Edited),
+				now,
+				sessionID,
+				cf.CandidateID,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrNotFound
+			}
+		}
+		return refreshScanSessionStatusTx(ctx, conn, sessionID)
+	})
 }
 
 // SetScanCandidateStatus updates a candidate's status to skipped or pending.
@@ -541,65 +517,55 @@ func (s *SQLiteStore) SetScanCandidateStatus(ctx context.Context, sessionID, can
 	if status != "skipped" && status != "pending" {
 		return fmt.Errorf("%w: invalid candidate status", ErrInvalid)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE scan_candidates SET status = ?, updated_at = ? WHERE session_id = ? AND id = ?
-	`, status, nowRFC3339(), sessionID, candidateID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	if err := refreshScanSessionStatusTx(ctx, tx, sessionID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+			UPDATE scan_candidates SET status = ?, updated_at = ? WHERE session_id = ? AND id = ?
+		`, status, nowRFC3339(), sessionID, candidateID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return refreshScanSessionStatusTx(ctx, conn, sessionID)
+	})
 }
 
 // DeleteScanSession removes a scan session and returns its image path so callers can delete the file.
 func (s *SQLiteStore) DeleteScanSession(ctx context.Context, sessionID string) (string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	var imagePath string
-	err = tx.QueryRowContext(ctx, `SELECT image_path FROM scan_sessions WHERE id = ?`, sessionID).Scan(&imagePath)
-	if err == sql.ErrNoRows {
-		return "", ErrNotFound
-	}
+	err := s.runImmediateTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		err := conn.QueryRowContext(ctx, `SELECT image_path FROM scan_sessions WHERE id = ?`, sessionID).Scan(&imagePath)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `DELETE FROM scan_sessions WHERE id = ?`, sessionID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 	if err != nil {
-		return "", err
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM scan_sessions WHERE id = ?`, sessionID)
-	if err != nil {
-		return "", err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	if n == 0 {
-		return "", ErrNotFound
-	}
-	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return imagePath, nil
 }
 
-func refreshScanSessionStatusTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+func refreshScanSessionStatusTx(ctx context.Context, tx sqlExecQuerier, sessionID string) error {
 	var pending, total int
 	err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)

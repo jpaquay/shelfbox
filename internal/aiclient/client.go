@@ -412,7 +412,7 @@ func hasControlChar(s string) bool {
 }
 
 func isCleanURLHost(host, port string) bool {
-	if strings.ContainsAny(host, `\%`) {
+	if strings.ContainsAny(host, `\%`) || strings.HasSuffix(host, ":") {
 		return false
 	}
 	for _, r := range host {
@@ -484,42 +484,99 @@ func cloneExtraBodyValue(v any, depth int) any {
 	case map[string]bool:
 		return maps.Clone(x)
 	case map[string]map[string]any:
+		if x == nil {
+			return x
+		}
 		out := make(map[string]map[string]any, len(x))
 		for k, m := range x {
 			out[k] = cloneExtraBodyMap(m, depth+1)
 		}
 		return out
 	case map[string]map[string]string:
+		if x == nil {
+			return x
+		}
 		out := make(map[string]map[string]string, len(x))
 		for k, m := range x {
 			out[k] = maps.Clone(m)
 		}
 		return out
 	case map[string][]string:
+		if x == nil {
+			return x
+		}
 		out := make(map[string][]string, len(x))
 		for k, s := range x {
 			out[k] = slices.Clone(s)
 		}
 		return out
 	case map[string][]int:
+		if x == nil {
+			return x
+		}
 		out := make(map[string][]int, len(x))
 		for k, s := range x {
 			out[k] = slices.Clone(s)
 		}
 		return out
+	case map[string][]int32:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]int32, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]int64:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]int64, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]float32:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]float32, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
 	case map[string][]float64:
+		if x == nil {
+			return x
+		}
 		out := make(map[string][]float64, len(x))
 		for k, s := range x {
 			out[k] = slices.Clone(s)
 		}
 		return out
+	case map[string][]bool:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]bool, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
 	case map[string][]byte:
+		if x == nil {
+			return x
+		}
 		out := make(map[string][]byte, len(x))
 		for k, s := range x {
 			out[k] = slices.Clone(s)
 		}
 		return out
 	case map[string][]any:
+		if x == nil {
+			return x
+		}
 		out := make(map[string][]any, len(x))
 		for k, s := range x {
 			if s == nil {
@@ -534,18 +591,54 @@ func cloneExtraBodyValue(v any, depth int) any {
 		}
 		return out
 	case []any:
+		if x == nil {
+			return x
+		}
 		out := make([]any, len(x))
 		for i, item := range x {
 			out[i] = cloneExtraBodyValue(item, depth+1)
 		}
 		return out
 	case [][]string:
+		if x == nil {
+			return x
+		}
 		out := make([][]string, len(x))
 		for i, s := range x {
 			out[i] = slices.Clone(s)
 		}
 		return out
+	case [][]int:
+		if x == nil {
+			return x
+		}
+		out := make([][]int, len(x))
+		for i, s := range x {
+			out[i] = slices.Clone(s)
+		}
+		return out
+	case [][]float64:
+		if x == nil {
+			return x
+		}
+		out := make([][]float64, len(x))
+		for i, s := range x {
+			out[i] = slices.Clone(s)
+		}
+		return out
+	case [][]byte:
+		if x == nil {
+			return x
+		}
+		out := make([][]byte, len(x))
+		for i, s := range x {
+			out[i] = slices.Clone(s)
+		}
+		return out
 	case [][]any:
+		if x == nil {
+			return x
+		}
 		out := make([][]any, len(x))
 		for i, s := range x {
 			if s == nil {
@@ -559,24 +652,36 @@ func cloneExtraBodyValue(v any, depth int) any {
 		}
 		return out
 	case []map[string]any:
+		if x == nil {
+			return x
+		}
 		out := make([]map[string]any, len(x))
 		for i, m := range x {
 			out[i] = cloneExtraBodyMap(m, depth+1)
 		}
 		return out
 	case []map[string]string:
+		if x == nil {
+			return x
+		}
 		out := make([]map[string]string, len(x))
 		for i, m := range x {
 			out[i] = maps.Clone(m)
 		}
 		return out
 	case []map[string]int:
+		if x == nil {
+			return x
+		}
 		out := make([]map[string]int, len(x))
 		for i, m := range x {
 			out[i] = maps.Clone(m)
 		}
 		return out
 	case []map[string]float64:
+		if x == nil {
+			return x
+		}
 		out := make([]map[string]float64, len(x))
 		for i, m := range x {
 			out[i] = maps.Clone(m)
@@ -593,6 +698,12 @@ func cloneExtraBodyValue(v any, depth int) any {
 	case []int32:
 		return slices.Clone(x)
 	case []int64:
+		return slices.Clone(x)
+	case []uint:
+		return slices.Clone(x)
+	case []uint32:
+		return slices.Clone(x)
+	case []uint64:
 		return slices.Clone(x)
 	case []float32:
 		return slices.Clone(x)
