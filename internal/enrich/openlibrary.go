@@ -206,6 +206,9 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 				workFetches = append(workFetches, workFetch{outIdx: outIdx, workKey: doc.Key})
 			}
 		}
+		if len(out) == 0 {
+			continue
+		}
 		if len(workFetches) > 0 {
 			var wg sync.WaitGroup
 			for _, wf := range workFetches {
