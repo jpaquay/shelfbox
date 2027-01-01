@@ -1,4 +1,4 @@
-import { initAuth, getAuthState, isDemoMode, renderAuthGate, renderUserChrome, signInWithGoogle } from './auth.js';
+import { clearLocalAuthState, initAuth, getAuthState, isDemoMode, renderAuthGate, renderUserChrome, signInWithGoogle } from './auth.js';
 import { initLocale, t, tHtml } from './i18n.js';
 
 const rawPath = window.location.pathname || '/';
@@ -16,35 +16,50 @@ let importModulePromise = null;
 
 function loadVoiceModule() {
   if (!voiceModulePromise) {
-    voiceModulePromise = import('./voice.js');
+    voiceModulePromise = import('./voice.js').catch((err) => {
+      voiceModulePromise = null;
+      throw err;
+    });
   }
   return voiceModulePromise;
 }
 
 function loadDemoModule() {
   if (!demoModulePromise) {
-    demoModulePromise = import('./demo_data.js');
+    demoModulePromise = import('./demo_data.js').catch((err) => {
+      demoModulePromise = null;
+      throw err;
+    });
   }
   return demoModulePromise;
 }
 
 function loadItemDetailModule() {
   if (!itemDetailModulePromise) {
-    itemDetailModulePromise = import('./views/item_detail.js');
+    itemDetailModulePromise = import('./views/item_detail.js').catch((err) => {
+      itemDetailModulePromise = null;
+      throw err;
+    });
   }
   return itemDetailModulePromise;
 }
 
 function loadByokModule() {
   if (!byokModulePromise) {
-    byokModulePromise = import('./byok_wizard.js');
+    byokModulePromise = import('./byok_wizard.js').catch((err) => {
+      byokModulePromise = null;
+      throw err;
+    });
   }
   return byokModulePromise;
 }
 
 function loadImportModule() {
   if (!importModulePromise) {
-    importModulePromise = import('./import_queue.js');
+    importModulePromise = import('./import_queue.js').catch((err) => {
+      importModulePromise = null;
+      throw err;
+    });
   }
   return importModulePromise;
 }
@@ -266,13 +281,17 @@ export async function api(path, opts = {}) {
     let code = '';
     try {
       const data = await res.json();
-      if (data && data.error) msg = data.error;
+      if (data && typeof data.error === 'string' && data.error) msg = data.error;
       if (data && data.code) code = String(data.code);
     } catch {
       // ignore non-json error
     }
     if (res.status === 401 && !String(path).startsWith('/api/auth/')) {
-      window.dispatchEvent(new CustomEvent('shelfbox:signedout'));
+      const auth = getAuthState();
+      if (auth.auth_mode === 'firebase' && auth.authenticated) {
+        clearLocalAuthState();
+        window.dispatchEvent(new CustomEvent('shelfbox:signedout'));
+      }
     }
     const err = new Error(msg);
     err.status = res.status;
@@ -394,19 +413,29 @@ export async function resizeImageForUpload(file, maxDim = 0) {
           h = maxDim;
         }
       }
+      if (w <= 0 || h <= 0) {
+        return reject(new Error(t('app.encodeImageError')));
+      }
       const canvas = document.createElement('canvas');
       canvas.width = w;
       canvas.height = h;
       const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, w, h);
-      canvas.toBlob(
-        (blob) => {
-          if (!blob) return reject(new Error(t('app.encodeImageError')));
-          resolve({ blob, width: w, height: h });
-        },
-        'image/jpeg',
-        0.9,
-      );
+      if (!ctx) {
+        return reject(new Error(t('app.encodeImageError')));
+      }
+      try {
+        ctx.drawImage(img, 0, 0, w, h);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) return reject(new Error(t('app.encodeImageError')));
+            resolve({ blob, width: w, height: h });
+          },
+          'image/jpeg',
+          0.9,
+        );
+      } catch {
+        reject(new Error(t('app.encodeImageError')));
+      }
     };
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
@@ -958,7 +987,10 @@ async function ensureVoiceInitialized() {
     }
     await mod.refreshVoiceStatus();
     return mod;
-  })();
+  })().catch((err) => {
+    voiceInitPromise = null;
+    throw err;
+  });
   return voiceInitPromise;
 }
 
@@ -1032,14 +1064,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     openQuickAdd();
   });
   window.addEventListener('hashchange', route);
+  let signOutInFlight = false;
   window.addEventListener('shelfbox:signedout', async () => {
-    if (voiceModulePromise) {
-      loadVoiceModule().then((m) => m.stopVoiceSession()).catch(() => {});
+    if (signOutInFlight) return;
+    signOutInFlight = true;
+    try {
+      clearLocalAuthState();
+      if (voiceModulePromise) {
+        loadVoiceModule().then((m) => m.stopVoiceSession()).catch(() => {});
+      }
+      resetUserState();
+      await clearOfflineUserCache();
+      await clearOfflineImportQueue();
+      route();
+    } finally {
+      signOutInFlight = false;
     }
-    resetUserState();
-    await clearOfflineUserCache();
-    await clearOfflineImportQueue();
-    route();
   });
 
   await initAuth();

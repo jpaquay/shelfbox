@@ -52,6 +52,23 @@ function clearSignedInMetadata() {
   } catch {
     // ignore storage errors
   }
+  try {
+    sessionStorage.removeItem(STORAGE_AUTH_REDIRECT);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearLocalAuthState() {
+  authState.authenticated = authState.auth_mode !== 'firebase';
+  authState.offline = false;
+  authState.user = null;
+  clearSignedInMetadata();
+  renderUserChrome();
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !(typeof Response !== 'undefined' && val instanceof Response);
 }
 
 export async function initAuth() {
@@ -63,7 +80,9 @@ export async function initAuth() {
       api('/api/auth/config').catch(() => ({ auth_mode: 'none' })),
     ]);
     if (!me || typeof me !== 'object' || (typeof Response !== 'undefined' && me instanceof Response)) {
-      throw new Error('Malformed /api/auth/me response');
+      const badRespErr = new Error('Malformed /api/auth/me response');
+      badRespErr.code = 'INVALID_RESPONSE';
+      throw badRespErr;
     }
     if (!cfg || typeof cfg !== 'object' || (typeof Response !== 'undefined' && cfg instanceof Response)) {
       cfg = { auth_mode: 'none' };
@@ -80,7 +99,8 @@ export async function initAuth() {
     } catch {
       // ignore storage errors
     }
-    const isOffline = (typeof navigator !== 'undefined' && navigator.onLine === false) || (!err?.status);
+    const isOffline = err?.code !== 'INVALID_RESPONSE'
+      && ((typeof navigator !== 'undefined' && navigator.onLine === false) || (!err?.status));
     const now = Date.now();
     const cacheValid = Boolean(prevUid) && Number.isFinite(prevAt) && prevAt > 0 && prevAt <= now + 60000 && (now - prevAt) < OFFLINE_CACHE_MAX_AGE_MS;
     if (isOffline && cacheValid) {
@@ -137,37 +157,40 @@ export async function initAuth() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id_token: idToken }),
         });
+        if (!isPlainObject(sessionResp)) {
+          throw new Error('Malformed /api/auth/session response');
+        }
         authState.authenticated = true;
-        authState.user = (sessionResp && typeof sessionResp === 'object' ? sessionResp.user : null) || null;
+        authState.offline = false;
+        authState.user = isPlainObject(sessionResp.user) ? sessionResp.user : null;
       }
     } catch {
       // ignore redirect errors when no redirect occurred
     }
   }
 
-  // Purge cached authenticated /api/* data whenever unauthenticated or signed-in UID changed.
+  // Purge cached authenticated /api/* data whenever unauthenticated, UID missing/changed, or storage unreadable.
   if (authState.auth_mode === 'firebase') {
     const uid = authState.user?.uid || authState.user?.email || '';
+    let prevUid = '';
+    let storageFailed = false;
     try {
-      const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
-      if (!authState.authenticated) {
-        await clearOfflineUserCache();
-        await clearOfflineImportQueue();
-        resetUserState();
-        clearSignedInMetadata();
-      } else if (uid && prevUid && prevUid !== uid) {
-        await clearOfflineUserCache();
-        await clearOfflineImportQueue();
-        resetUserState();
-        recordSignedInMetadata(authState.user);
-      } else if (uid) {
-        recordSignedInMetadata(authState.user);
-      }
+      prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
     } catch {
-      if (!authState.authenticated) {
-        await clearOfflineUserCache();
-        await clearOfflineImportQueue();
-      }
+      storageFailed = true;
+    }
+    if (!authState.authenticated) {
+      await clearOfflineUserCache();
+      await clearOfflineImportQueue();
+      resetUserState();
+      clearSignedInMetadata();
+    } else if (storageFailed || !uid || (prevUid && prevUid !== uid)) {
+      await clearOfflineUserCache();
+      await clearOfflineImportQueue();
+      resetUserState();
+      if (uid) recordSignedInMetadata(authState.user);
+    } else {
+      recordSignedInMetadata(authState.user);
     }
   }
 
@@ -205,20 +228,26 @@ export async function signInWithGoogle() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id_token: idToken }),
     });
-    authState.authenticated = true;
-    authState.user = (sessionResp && typeof sessionResp === 'object' ? sessionResp.user : null) || null;
-    try {
-      const uid = authState.user?.uid || authState.user?.email || '';
-      const prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
-      if (prevUid && uid && prevUid !== uid) {
-        await clearOfflineUserCache();
-        await clearOfflineImportQueue();
-        resetUserState();
-      }
-      if (uid) recordSignedInMetadata(authState.user);
-    } catch {
-      // ignore storage errors
+    if (!isPlainObject(sessionResp)) {
+      throw new Error(t('auth.signInFailed'));
     }
+    authState.authenticated = true;
+    authState.offline = false;
+    authState.user = isPlainObject(sessionResp.user) ? sessionResp.user : null;
+    const uid = authState.user?.uid || authState.user?.email || '';
+    let prevUid = '';
+    let storageFailed = false;
+    try {
+      prevUid = localStorage.getItem(STORAGE_LAST_UID) || '';
+    } catch {
+      storageFailed = true;
+    }
+    if (storageFailed || !uid || !prevUid || prevUid !== uid) {
+      await clearOfflineUserCache();
+      await clearOfflineImportQueue();
+      resetUserState();
+    }
+    if (uid) recordSignedInMetadata(authState.user);
     renderUserChrome();
     return authState;
   } catch (err) {
@@ -247,14 +276,10 @@ export async function signOutUser() {
       // ignore
     }
   }
-  authState.authenticated = authState.auth_mode !== 'firebase';
-  authState.offline = false;
-  authState.user = null;
-  clearSignedInMetadata();
+  clearLocalAuthState();
   resetUserState();
   await clearOfflineUserCache();
   await clearOfflineImportQueue();
-  renderUserChrome();
 }
 
 export function renderAuthGate(container, onSignedIn) {
