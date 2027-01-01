@@ -33,7 +33,7 @@ func isValidBucketName(name string) bool {
 	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") {
 		return false
 	}
-	if strings.ContainsAny(name, `/\?#@%`) {
+	if strings.ContainsAny(name, `/\?#@%&;`) {
 		return false
 	}
 	for _, r := range name {
@@ -72,7 +72,7 @@ func isValidTenantUID(uid string) bool {
 	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
-	if strings.ContainsAny(uid, `/\?#@%`) {
+	if strings.ContainsAny(uid, `/\?#@%&;`) {
 		return false
 	}
 	for _, r := range uid {
@@ -225,7 +225,7 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 		etag = hex.EncodeToString(attrs.MD5)
 	} else if sanitized := sanitizeGCSETag(attrs.Etag); sanitized != "" {
 		etag = sanitized
-	} else if attrs.Generation != 0 {
+	} else if attrs.Generation > 0 {
 		etag = strconv.FormatInt(attrs.Generation, 10)
 	}
 	return BlobMeta{
@@ -309,7 +309,7 @@ func (g *GCSStore) Exists(ctx context.Context, kind, filename string) bool {
 		return false
 	}
 	attrs, err := g.client.Bucket(g.bucket).Object(key).Attrs(ctx)
-	return err == nil && attrs != nil && attrs.Size >= 60
+	return err == nil && attrs != nil && attrs.Size >= 60 && attrs.Size <= maxBlobReadBytes
 }
 
 // Delete removes the object from GCS if it exists.

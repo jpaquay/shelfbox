@@ -162,7 +162,7 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 }
 
 func (l *LocalStore) relPath(kind, filename string) (string, error) {
-	if l == nil || strings.TrimSpace(l.dataDir) == "" || !utf8.ValidString(l.dataDir) || strings.ContainsFunc(l.dataDir, isUnsafeControlOrFormat) {
+	if l == nil || strings.TrimSpace(l.dataDir) == "" || !utf8.ValidString(l.dataDir) || strings.ContainsFunc(l.dataDir, isUnsafeControlFormatOrNonASCIISpace) {
 		return "", errors.New("blob data dir not configured")
 	}
 	k, base, err := validateKindAndBase(kind, filename)
@@ -352,7 +352,7 @@ func (l *LocalStore) Exists(ctx context.Context, kind, filename string) bool {
 		return false
 	}
 	_ = f.Close()
-	return info.Mode().IsRegular() && info.Size() >= 60
+	return info.Mode().IsRegular() && info.Size() >= 60 && info.Size() <= maxBlobReadBytes
 }
 
 // Delete removes the local blob file if present without following symlinks.
