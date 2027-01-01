@@ -2834,7 +2834,7 @@ img.user-avatar {
 
 .quota-pill.danger {
   background: rgba(239, 68, 68, 0.14);
-  color: #dc2626;
+  color: var(--danger);
   border-color: rgba(239, 68, 68, 0.28);
 }
 
@@ -2864,7 +2864,7 @@ img.user-avatar {
 
 .byok-banner.danger {
   background: rgba(239, 68, 68, 0.12);
-  color: #dc2626;
+  color: var(--danger);
   border-color: rgba(239, 68, 68, 0.3);
 }
 
@@ -2958,7 +2958,7 @@ img.user-avatar {
 
 .byok-status-msg.error {
   background: rgba(239, 68, 68, 0.14);
-  color: #dc2626;
+  color: var(--danger);
 }
 
 :root[data-theme="dark"] .byok-status-msg.error {
@@ -3470,7 +3470,8 @@ label.btn:has(.sr-only:focus-visible) {
     border-color: Highlight;
   }
 
-  .progress-fill {
+  .progress-fill,
+  .tab-item[aria-current="page"]:not(.tab-scan)::before {
     background: Highlight;
   }
 
