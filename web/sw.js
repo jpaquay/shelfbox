@@ -57,6 +57,7 @@ function inspectRequestPath(rawPathname) {
   const rawLower = raw.toLowerCase();
   const rawSlashCount = (raw.match(/\//g) || []).length;
   let isApi = rawLower.includes('/api/') || rawLower.endsWith('/api');
+  let isWs = rawLower.includes('/ws/') || rawLower.endsWith('/ws');
   let unsafe = hasTraversalOrUnsafeChars(raw);
 
   let decoded = raw;
@@ -66,11 +67,14 @@ function inspectRequestPath(rawPathname) {
     try {
       next = decodeURIComponent(decoded);
     } catch {
-      return { decoded, isApi: true, unsafe: true };
+      return { decoded, isApi: true, isWs: false, unsafe: true };
     }
     const nextLower = next.toLowerCase();
     if (nextLower.includes('/api/') || nextLower.endsWith('/api')) {
       isApi = true;
+    }
+    if (nextLower.includes('/ws/') || nextLower.endsWith('/ws')) {
+      isWs = true;
     }
     if (next === decoded) {
       settled = true;
@@ -86,7 +90,7 @@ function inspectRequestPath(rawPathname) {
   if (decodedSlashCount !== rawSlashCount || hasTraversalOrUnsafeChars(decoded)) {
     unsafe = true;
   }
-  return { decoded, isApi, unsafe };
+  return { decoded, isApi, isWs, unsafe };
 }
 
 function isReadOnlyLibraryApi(pathname) {
@@ -167,6 +171,9 @@ self.addEventListener('fetch', (event) => {
   const hasAuthHeader = Boolean(request.headers && request.headers.get('Authorization'));
   const pathInfo = inspectRequestPath(reqUrl.pathname);
 
+  // Never intercept or cache WebSocket endpoints in shell or data caches.
+  if (pathInfo.isWs) return;
+
   // Never cache auth, sensitive endpoints, or multi-encoded /api/ paths in shell or data caches.
   if (pathInfo.isApi) {
     if (pathInfo.unsafe || hasAuthHeader || !isReadOnlyLibraryApi(pathInfo.decoded)) return;
@@ -182,7 +189,10 @@ self.addEventListener('fetch', (event) => {
           const contentType = res.headers && typeof res.headers.get === 'function'
             ? String(res.headers.get('Content-Type') || '').toLowerCase()
             : '';
-          if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && !contentType.includes('text/html') && reqGen === dataCacheGeneration) {
+          const isUnsafeApiType = contentType.includes('text/html')
+            || contentType.includes('application/xhtml+xml')
+            || contentType.includes('image/svg+xml');
+          if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && !isUnsafeApiType && reqGen === dataCacheGeneration) {
             const copy = res.clone();
             caches.open(DATA_CACHE)
               .then((cache) => {
