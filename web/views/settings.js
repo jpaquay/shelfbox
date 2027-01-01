@@ -15,7 +15,7 @@ function getModelOptions() {
 }
 
 function renderModelSelect(name, current) {
-  const active = (current || 'gemini-4-helium').trim();
+  const active = (typeof current === 'string' && current.trim()) ? current.trim() : 'gemini-4-helium';
   const options = getModelOptions();
   const hasActive = options.some((m) => m.id === active);
   const opts = hasActive
@@ -40,8 +40,8 @@ export async function renderSettings(container, signal) {
     settings = {};
   }
   if (signal?.aborted) return;
-  const st = state.stats || {};
-  const quota = settings.quota || {};
+  const st = (state.stats && typeof state.stats === 'object') ? state.stats : {};
+  const quota = (settings.quota && typeof settings.quota === 'object' && !Array.isArray(settings.quota)) ? settings.quota : {};
   state.quota = quota;
   const currentLocale = getLocale();
   const currentTheme = getThemePreference();
@@ -123,7 +123,7 @@ export async function renderSettings(container, signal) {
         <form id="settings-form" class="form-grid">
           <fieldset ${demo ? 'disabled' : ''} class="fieldset-contents">
           <label class="field full">${esc(t('settings.fieldPasteKey'))}
-            <input type="password" name="gemini_api_key" placeholder="${esc(t('settings.pasteKeyPlaceholder'))}" autocomplete="off">
+            <input type="password" name="gemini_api_key" placeholder="${esc(t('settings.pasteKeyPlaceholder'))}" autocomplete="off" spellcheck="false" autocapitalize="off">
           </label>
           <label class="field full">${esc(t('settings.fieldVisionModel'))}
             ${renderModelSelect('vision_model', settings.vision_model || 'gemini-4-helium')}
@@ -170,7 +170,7 @@ export async function renderSettings(container, signal) {
         <section class="panel">
           <h2 class="panel-heading-top">${esc(t('settings.enrichSectionTitle'))}</h2>
           <p class="muted">
-            ${tHtml('settings.missingStatsHtml', { covers: st.missing_covers || 0, summaries: st.missing_summaries || 0 })}
+            ${tHtml('settings.missingStatsHtml', { covers: Number(st.missing_covers) || 0, summaries: Number(st.missing_summaries) || 0 })}
           </p>
           <div class="settings-enrich-actions">
             <button type="button" class="btn btn-blue" id="btn-enrich-all" ${demo ? 'disabled' : ''}>${esc(t('settings.fetchMissingBtn'))}</button>
@@ -208,7 +208,7 @@ export async function renderSettings(container, signal) {
   document.getElementById('btn-open-byok-wizard')?.addEventListener('click', () => {
     openByokWizard({
       reason: quota.user_key_status === 'invalid' ? 'USER_KEY_INVALID' : '',
-      onConnected: () => renderSettings(container),
+      onConnected: () => { if (!signal?.aborted) renderSettings(container, signal); },
     });
   });
 
@@ -231,15 +231,17 @@ export async function renderSettings(container, signal) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ use_saved: true }),
       });
+      if (signal?.aborted) return;
       const valid = Boolean(res && typeof res === 'object' && res.valid);
       if (msgBox) {
         msgBox.className = `byok-status-msg ${valid ? 'info' : 'error'}`;
         msgBox.setAttribute('role', valid ? 'status' : 'alert');
         msgBox.setAttribute('aria-live', valid ? 'polite' : 'assertive');
-        msgBox.textContent = (res && res.message) || (valid ? t('settings.savedKeyValid') : t('settings.savedKeyInvalid'));
+        msgBox.textContent = (res && typeof res === 'object' && typeof res.message === 'string' && res.message) || (valid ? t('settings.savedKeyValid') : t('settings.savedKeyInvalid'));
       }
       if (!valid) renderSettings(container, signal);
     } catch (err) {
+      if (signal?.aborted) return;
       if (msgBox) {
         msgBox.className = 'byok-status-msg error';
         msgBox.setAttribute('role', 'alert');
@@ -256,10 +258,11 @@ export async function renderSettings(container, signal) {
       message: t('settings.confirmRemoveKeyBody'),
       confirmLabel: t('settings.removeKey'),
     });
-    if (!ok) return;
+    if (!ok || signal?.aborted) return;
     await withSubmitLock(btn, async () => {
       try {
         await api('/api/settings/api-key', { method: 'DELETE' });
+        if (signal?.aborted) return;
         toast(t('settings.removedKeyToast'));
         renderSettings(container, signal);
       } catch (err) {
@@ -278,7 +281,7 @@ export async function renderSettings(container, signal) {
         summary_model: fd.get('summary_model'),
         preferred_language: fd.get('preferred_language'),
       };
-      const key = fd.get('gemini_api_key').trim();
+      const key = String(fd.get('gemini_api_key') || '').trim();
       if (key) {
         payload.gemini_api_key = key;
         payload.verify_key = true;
@@ -290,6 +293,8 @@ export async function renderSettings(container, signal) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
+        if (form.gemini_api_key) form.gemini_api_key.value = '';
+        if (signal?.aborted) return;
         toast(t('settings.savedToast'));
         renderSettings(container, signal);
       } catch (err) {
@@ -301,7 +306,8 @@ export async function renderSettings(container, signal) {
   document.getElementById('btn-enrich-all')?.addEventListener('click', (e) => withSubmitLock(e.currentTarget, async () => {
     try {
       const res = await api('/api/enrich/missing', { method: 'POST' });
-      toast(t('settings.queuedEnrichToast', { count: res.queued }));
+      if (signal?.aborted) return;
+      toast(t('settings.queuedEnrichToast', { count: Number(res?.queued) || 0 }));
     } catch (err) {
       toast(err.message, true);
     }
