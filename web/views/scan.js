@@ -70,23 +70,36 @@ function stageStepIndex(stage) {
   }
 }
 
+function safeConfidence(raw) {
+  return raw === 'high' || raw === 'medium' || raw === 'low' ? raw : 'medium';
+}
+
+function clampCoord(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1000, Math.round(n)));
+}
+
 function renderInProgressSummaryLine(progress) {
   if (!progress || !progress.stage) return '';
   const parts = [scanStageLabel(progress.stage)];
-  if (progress.total_tiles > 0) {
+  const totalTiles = Math.max(0, Number.isFinite(Number(progress.total_tiles)) ? Number(progress.total_tiles) : 0);
+  const doneTiles = Math.max(0, Math.min(Number.isFinite(Number(progress.completed_tiles)) ? Number(progress.completed_tiles) : 0, totalTiles));
+  if (totalTiles > 0) {
     parts.push(t('scan.progressTiles', {
-      done: Math.min(progress.completed_tiles || 0, progress.total_tiles),
-      total: progress.total_tiles,
+      done: doneTiles,
+      total: totalTiles,
     }));
   }
-  if (progress.detected_so_far > 0) {
-    parts.push(t('scan.progressSpinesSoFar', { count: progress.detected_so_far }));
+  const detectedSoFar = Math.max(0, Number.isFinite(Number(progress.detected_so_far)) ? Number(progress.detected_so_far) : 0);
+  if (detectedSoFar > 0) {
+    parts.push(t('scan.progressSpinesSoFar', { count: detectedSoFar }));
   }
   return `<div class="muted scan-summary-line">${esc(parts.join(' · '))}</div>`;
 }
 
 function renderScanProgressCard(progress, opts = {}) {
-  const p = progress || {};
+  const p = progress && typeof progress === 'object' ? progress : {};
   const stage = p.stage || 'preparing';
   const stepIdx = stageStepIndex(stage);
   const steps = [
@@ -97,8 +110,8 @@ function renderScanProgressCard(progress, opts = {}) {
     t('scan.stepSaving'),
   ];
 
-  const totalTiles = Number(p.total_tiles || 0);
-  const doneTiles = Math.min(Number(p.completed_tiles || 0), totalTiles);
+  const totalTiles = Math.max(0, Number.isFinite(Number(p.total_tiles)) ? Number(p.total_tiles) : 0);
+  const doneTiles = Math.max(0, Math.min(Number.isFinite(Number(p.completed_tiles)) ? Number(p.completed_tiles) : 0, totalTiles));
   let pct = Math.max(8, Math.round(((stepIdx + 0.4) / steps.length) * 100));
   if (totalTiles > 0 && stage === 'reading') {
     pct = Math.max(35, Math.min(82, 35 + Math.round((doneTiles / totalTiles) * 47)));
@@ -127,16 +140,22 @@ function renderScanProgressCard(progress, opts = {}) {
   if (totalTiles > 0) {
     tags.push(t('scan.progressTiles', { done: doneTiles, total: totalTiles }));
   }
-  if (p.detected_so_far > 0) {
-    tags.push(t('scan.progressSpinesSoFar', { count: p.detected_so_far }));
+  const detectedSoFar = Math.max(0, Number.isFinite(Number(p.detected_so_far)) ? Number(p.detected_so_far) : 0);
+  if (detectedSoFar > 0) {
+    tags.push(t('scan.progressSpinesSoFar', { count: detectedSoFar }));
   }
-  if (p.retried_tiles > 0) {
-    tags.push(p.retried_tiles === 1
-      ? t('scan.progressRetries', { count: p.retried_tiles })
-      : t('scan.progressRetriesPlural', { count: p.retried_tiles }));
+  const retriedTiles = Math.max(0, Number.isFinite(Number(p.retried_tiles)) ? Number(p.retried_tiles) : 0);
+  if (retriedTiles > 0) {
+    tags.push(retriedTiles === 1
+      ? t('scan.progressRetries', { count: retriedTiles })
+      : t('scan.progressRetriesPlural', { count: retriedTiles }));
   }
 
-  const startedAtMs = opts.startedAtMs || (opts.createdAt ? Date.parse(opts.createdAt) : 0);
+  const parsedCreated = opts.createdAt ? Date.parse(opts.createdAt) : NaN;
+  const optStart = Number(opts.startedAtMs);
+  const startedAtMs = Number.isFinite(optStart) && optStart > 0
+    ? optStart
+    : (Number.isFinite(parsedCreated) && parsedCreated > 0 ? parsedCreated : 0);
   const elapsedSec = startedAtMs > 0 ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)) : null;
 
   return `
@@ -265,10 +284,15 @@ export async function postScanWithProgress(formData, onProgress, signal) {
     }
   };
 
+  let streamDone = false;
   try {
     while (true) {
+      if (signal?.aborted) break;
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        streamDone = true;
+        break;
+      }
       buf += decoder.decode(value, { stream: true });
       const parts = buf.split(/\r?\n\r?\n/);
       buf = parts.pop() || '';
@@ -276,7 +300,7 @@ export async function postScanWithProgress(formData, onProgress, signal) {
         if (part.trim()) processFrame(part);
       }
     }
-    if (buf.trim()) {
+    if (buf.trim() && !signal?.aborted) {
       processFrame(buf);
     }
   } catch (err) {
@@ -284,6 +308,19 @@ export async function postScanWithProgress(formData, onProgress, signal) {
       return { resumeSessionId: lastSessionId };
     }
     throw err;
+  } finally {
+    if (!streamDone) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release errors
+    }
   }
 
   if (completedSession) {
@@ -307,7 +344,7 @@ function formatRouteLabel(route) {
 }
 
 function formatModelShort(model) {
-  if (!model) return 'Neon';
+  if (typeof model !== 'string' || !model) return 'Neon';
   if (model.includes('helium')) return 'Helium';
   if (model.includes('neon')) return 'Neon';
   if (model.includes('hydrogen')) return 'Hydrogen';
@@ -327,7 +364,7 @@ function formatMediaLabel(media) {
 
 function renderTriageSummaryLine(triage) {
   if (!triage || !triage.model) return '';
-  const parts = [`⚡ ${triage.latency_ms}ms`, formatRouteLabel(triage.route)];
+  const parts = [`⚡ ${Number(triage.latency_ms) || 0}ms`, formatRouteLabel(triage.route)];
   if (triage.tile_count > 0) {
     parts.push(`${triage.tile_count} ${triage.tile_count === 1 ? t('scan.tileSingular') : t('scan.tilePlural')}`);
   }
@@ -349,7 +386,7 @@ function isSuboptimalGeometry(sess, triage) {
 function renderTriageStrip(triage, sess) {
   if (!triage || !triage.model) return '';
   const pills = [];
-  pills.push(`<span class="triage-pill accent">${esc(t('scan.triagePass0', { ms: triage.latency_ms, tokens: triage.output_tokens || 0 }))}</span>`);
+  pills.push(`<span class="triage-pill accent">${esc(t('scan.triagePass0', { ms: Number(triage.latency_ms) || 0, tokens: Number(triage.output_tokens) || 0 }))}</span>`);
   pills.push(`<span class="triage-pill">${esc(formatRouteLabel(triage.route))}</span>`);
   if (triage.skipped_pass1) {
     pills.push(`<span class="triage-pill fast">${esc(t('scan.pass1Skipped'))}</span>`);
@@ -444,11 +481,18 @@ export async function renderScan(container, sessionId, signal) {
   }
   if (signal?.aborted) return;
 
+  if (!sess || typeof sess !== 'object' || (typeof Response !== 'undefined' && sess instanceof Response)) {
+    toast(t('app.requestFailed'), true);
+    state.activeScanId = '';
+    await renderUploadView(container, signal);
+    return;
+  }
+
   if (lastSessionForMode !== sess.id) {
     lastSessionForMode = sess.id;
     const cands = Array.isArray(sess?.candidates) ? sess.candidates : [];
     reviewMode = cands.length >= 8 ? 'batch' : 'guided';
-    selectedBatchIds = new Set(cands.filter((c) => c.status === 'pending').map((c) => c.id));
+    selectedBatchIds = new Set(cands.filter((c) => c && c.status === 'pending').map((c) => c.id));
   }
 
   await renderReviewWorkspace(container, sess, signal);
@@ -481,6 +525,7 @@ async function renderUploadView(container, signal) {
   const hasAI = Boolean(safeSettings.has_api_key || quota.server_key_available || quota.has_user_key);
   const demo = isDemoMode();
   const needsSetup = !demo && (!hasAI || quota.user_key_status === 'invalid' || (!quota.has_user_key && !quota.unlimited && quota.server_key_available && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit));
+  const safeLocations = Array.isArray(state.locations) ? state.locations : [];
 
   container.innerHTML = `
     <div class="scan-landing-grid">
@@ -541,12 +586,12 @@ async function renderUploadView(container, signal) {
           <label class="field">${esc(t('scan.fieldDefaultLoc'))}
             <select id="scan-loc-select">
               <option value="">${esc(t('scan.assignLater'))}</option>
-              ${state.locations.map((l) => `<option value="${esc(l.id)}">${esc(l.path)}</option>`).join('')}
+              ${safeLocations.map((l) => `<option value="${esc(l.id)}">${esc(l.path)}</option>`).join('')}
             </select>
           </label>
         </div>
 
-        <div id="scan-dropzone" class="dropzone" aria-label="${esc(t('scan.dropzoneAria'))}">
+        <div id="scan-dropzone" class="dropzone" role="region" aria-label="${esc(t('scan.dropzoneAria'))}">
           <p class="dropzone-title">${esc(t('scan.dropTitle'))}</p>
           <p class="muted dropzone-sub">${esc(t('scan.dropSubtitle'))}</p>
           <div class="row-actions dropzone-actions">
@@ -604,25 +649,27 @@ async function renderUploadView(container, signal) {
   const batchInput = document.getElementById('scan-batch-input');
 
   const submitFiles = async (fileList) => {
-    const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
+    const files = Array.from(fileList || []).filter((f) => f && typeof f.type === 'string' && f.type.startsWith('image/'));
     if (!files.length) return;
     clearActiveTimers();
     const scanMode = document.getElementById('scan-mode-select')?.value || defaultMode;
     const selectedModeObj = modes.find((m) => m.id === scanMode) || modes[0] || {};
     const maxDim = Number(selectedModeObj.max_dim || 0);
-    const locationID = document.getElementById('scan-loc-select').value;
+    const locationID = document.getElementById('scan-loc-select')?.value || '';
     const prog = document.getElementById('scan-progress');
     const errBox = document.getElementById('scan-error-box');
     if (errBox) {
       errBox.hidden = true;
       errBox.textContent = '';
     }
+    if (!prog) return;
     prog.hidden = false;
 
     const createdSessions = [];
     let warnedPortrait = false;
     try {
       for (let i = 0; i < files.length; i++) {
+        if (signal?.aborted) return;
         const startedAtMs = Date.now();
         const renderBatchProgress = (p) => {
           prog.innerHTML = renderScanProgressCard(p, {
@@ -640,6 +687,7 @@ async function renderUploadView(container, signal) {
         startElapsedTicker(prog, startedAtMs);
 
         const { blob, width, height } = await resizeImageForUpload(files[i], maxDim);
+        if (signal?.aborted) return;
         if (!warnedPortrait && (width < 900 || height > width * 1.15)) {
           warnedPortrait = true;
           toast(t('scan.portraitHintToast', { w: width, h: height }));
@@ -652,12 +700,13 @@ async function renderUploadView(container, signal) {
         if (scanMode) fd.append('scan_mode', scanMode);
 
         const outcome = await postScanWithProgress(fd, renderBatchProgress, signal);
+        if (signal?.aborted) return;
         if (outcome.resumeSessionId) {
           clearActiveTimers();
           state.activeScanId = outcome.resumeSessionId;
           activeCandidateId = '';
           lastSessionForMode = '';
-          navigate('#/scan/' + outcome.resumeSessionId);
+          navigate('#/scan/' + encodeURIComponent(outcome.resumeSessionId));
           return;
         }
         if (outcome.session) {
@@ -666,7 +715,7 @@ async function renderUploadView(container, signal) {
       }
 
       clearActiveTimers();
-      const totalFound = createdSessions.reduce((acc, s) => acc + (s.total_candidates || 0), 0);
+      const totalFound = createdSessions.reduce((acc, s) => acc + (Number(s?.total_candidates) || 0), 0);
       toast(
         createdSessions.length > 1
           ? t('scan.batchCompleteToast', { photos: createdSessions.length, spines: totalFound })
@@ -679,7 +728,7 @@ async function renderUploadView(container, signal) {
       state.activeScanId = first.id;
       activeCandidateId = '';
       lastSessionForMode = '';
-      navigate('#/scan/' + first.id);
+      navigate('#/scan/' + encodeURIComponent(first.id));
     } catch (err) {
       clearActiveTimers();
       if (isAbortError(err) || signal?.aborted) return;
@@ -697,7 +746,7 @@ async function renderUploadView(container, signal) {
     const r = quota.user_key_status === 'invalid'
       ? 'USER_KEY_INVALID'
       : (!quota.has_user_key && !quota.unlimited && quota.starter_scans_limit > 0 && quota.starter_scans_used >= quota.starter_scans_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
-    openByokWizard({ reason: r, onConnected: () => renderUploadView(container) });
+    openByokWizard({ reason: r, onConnected: () => { if (!signal?.aborted) renderUploadView(container, signal); } });
   };
   document.getElementById('scan-btn-byok')?.addEventListener('click', openWizardForScan);
   document.getElementById('scan-banner-byok')?.addEventListener('click', openWizardForScan);
@@ -712,7 +761,7 @@ async function renderUploadView(container, signal) {
   dz?.addEventListener('drop', (e) => {
     e.preventDefault();
     dz.classList.remove('dragover');
-    if (e.dataTransfer.files && e.dataTransfer.files.length) {
+    if (e.dataTransfer?.files?.length) {
       submitFiles(e.dataTransfer.files);
     }
   });
@@ -721,7 +770,7 @@ async function renderUploadView(container, signal) {
     btn.addEventListener('click', () => {
       activeCandidateId = '';
       lastSessionForMode = '';
-      navigate('#/scan/' + btn.dataset.resumeScan);
+      navigate('#/scan/' + encodeURIComponent(btn.dataset.resumeScan));
     });
   });
 
@@ -732,10 +781,11 @@ async function renderUploadView(container, signal) {
         message: t('scan.confirmDeleteBody'),
         confirmLabel: t('scan.deleteBtn'),
       });
-      if (!ok) return;
+      if (!ok || signal?.aborted) return;
       await withSubmitLock(btn, async () => {
         try {
           await api('/api/scans/' + encodeURIComponent(btn.dataset.delScan), { method: 'DELETE' });
+          if (signal?.aborted) return;
           toast(t('scan.deletedToast'));
           renderUploadView(container, signal);
         } catch (err) {
@@ -766,7 +816,8 @@ async function renderReviewWorkspace(container, sess, signal) {
     const scanCfg = state.scanConfig || await getScanConfig({ signal }).catch(() => null);
     if (signal?.aborted) return;
 
-    const createdMs = sess.created_at ? Date.parse(sess.created_at) : Date.now();
+    const parsedCreated = sess.created_at ? Date.parse(sess.created_at) : NaN;
+    const createdMs = Number.isFinite(parsedCreated) && parsedCreated > 0 ? parsedCreated : Date.now();
     const prog = sess.progress || {
       stage: 'preparing',
       reader_model: sess.model_used || '',
@@ -859,7 +910,7 @@ async function renderReviewWorkspace(container, sess, signal) {
         </div>
       </div>
     `;
-    document.getElementById('btn-scan-another').addEventListener('click', () => {
+    document.getElementById('btn-scan-another')?.addEventListener('click', () => {
       state.activeScanId = '';
       lastSessionForMode = '';
       navigate('#/scan');
@@ -880,11 +931,6 @@ async function renderReviewWorkspace(container, sess, signal) {
   const doneCount = sess.confirmed_count + sess.skipped_count;
   const pct = sess.total_candidates > 0 ? Math.round((doneCount / sess.total_candidates) * 100) : 0;
   const workspaceImgSrc = safeImageUrl(sess.image_url);
-  const clampCoord = (v) => {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return 0;
-    return Math.max(0, Math.min(1000, Math.round(n)));
-  };
   const safeCandStatus = (raw) => (raw === 'confirmed' || raw === 'skipped' ? raw : 'pending');
 
   container.innerHTML = `
@@ -902,8 +948,8 @@ async function renderReviewWorkspace(container, sess, signal) {
       </div>
       <div class="row-actions">
         <div class="mode-tabs" role="tablist" aria-label="${esc(t('scan.modeTabsAria'))}">
-          <button type="button" class="mode-tab ${reviewMode === 'guided' ? 'active' : ''}" role="tab" aria-selected="${reviewMode === 'guided' ? 'true' : 'false'}" data-set-mode="guided">${esc(t('scan.modeGuidedTab'))}</button>
-          <button type="button" class="mode-tab ${reviewMode === 'batch' ? 'active' : ''}" role="tab" aria-selected="${reviewMode === 'batch' ? 'true' : 'false'}" data-set-mode="batch">${esc(t('scan.modeBatchTab'))}</button>
+          <button type="button" class="mode-tab ${reviewMode === 'guided' ? 'active' : ''}" role="tab" tabindex="${reviewMode === 'guided' ? '0' : '-1'}" aria-selected="${reviewMode === 'guided' ? 'true' : 'false'}" data-set-mode="guided">${esc(t('scan.modeGuidedTab'))}</button>
+          <button type="button" class="mode-tab ${reviewMode === 'batch' ? 'active' : ''}" role="tab" tabindex="${reviewMode === 'batch' ? '0' : '-1'}" aria-selected="${reviewMode === 'batch' ? 'true' : 'false'}" data-set-mode="batch">${esc(t('scan.modeBatchTab'))}</button>
         </div>
         ${isDemoMode()
           ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>`
@@ -1000,7 +1046,7 @@ async function renderReviewWorkspace(container, sess, signal) {
   modeTabs.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
       reviewMode = btn.dataset.setMode;
-      renderReviewWorkspace(container, sess);
+      renderReviewWorkspace(container, sess, signal);
     });
     btn.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -1009,7 +1055,7 @@ async function renderReviewWorkspace(container, sess, signal) {
         const nextTab = modeTabs[nextIdx];
         if (nextTab) {
           reviewMode = nextTab.dataset.setMode;
-          renderReviewWorkspace(container, sess);
+          renderReviewWorkspace(container, sess, signal);
           container.querySelector(`[data-set-mode="${CSS.escape(reviewMode)}"]`)?.focus();
         }
       }
@@ -1019,7 +1065,7 @@ async function renderReviewWorkspace(container, sess, signal) {
   const pickCandidate = (candId) => {
     activeCandidateId = candId;
     reviewMode = 'guided';
-    renderReviewWorkspace(container, sess);
+    renderReviewWorkspace(container, sess, signal);
   };
 
   container.querySelectorAll('[data-pick-cand]').forEach((el) => {
@@ -1038,7 +1084,7 @@ async function renderReviewWorkspace(container, sess, signal) {
     lastSessionForMode = '';
     navigate('#/scan');
   };
-  document.getElementById('btn-new-scan').addEventListener('click', startNewScan);
+  document.getElementById('btn-new-scan')?.addEventListener('click', startNewScan);
   document.getElementById('btn-coach-reshoot')?.addEventListener('click', startNewScan);
 
   const missedModal = document.getElementById('missed-spine-modal');
@@ -1091,10 +1137,11 @@ async function renderReviewWorkspace(container, sess, signal) {
         if (!res || !res.candidate?.id || !res.session) {
           throw new Error(t('app.requestFailed'));
         }
+        if (signal?.aborted) return;
         closeMissedModal();
         activeCandidateId = res.candidate.id;
         selectedBatchIds.add(res.candidate.id);
-        renderReviewWorkspace(container, res.session);
+        renderReviewWorkspace(container, res.session, signal);
       } catch (err) {
         toast(err.message, true);
       }
@@ -1102,13 +1149,14 @@ async function renderReviewWorkspace(container, sess, signal) {
   });
 
   if (reviewMode === 'batch') {
-    wireBatchPaneEvents(container, sess, cands);
+    wireBatchPaneEvents(container, sess, cands, signal);
   } else {
-    wireGuidedPaneEvents(container, sess, cands, cand, currentIdx);
+    wireGuidedPaneEvents(container, sess, cands, cand, currentIdx, signal);
   }
 }
 
 function renderBatchPaneHTML(sess, cands) {
+  const safeLocations = Array.isArray(state.locations) ? state.locations : [];
   const pendingCands = cands.filter((c) => c.status === 'pending');
   const highPendingCount = pendingCands.filter((c) => c.confidence === 'high').length;
   const selectedPending = pendingCands.filter((c) => selectedBatchIds.has(c.id));
@@ -1124,7 +1172,7 @@ function renderBatchPaneHTML(sess, cands) {
         </div>
         <select id="batch-loc-select" class="batch-loc-select" aria-label="${esc(t('scan.batchLocAria'))}" ${demo ? 'disabled' : ''}>
           <option value="">${esc(t('scan.batchDefaultLoc'))}</option>
-          ${state.locations.map((l) => `<option value="${esc(l.id)}" ${sess.default_location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
+          ${safeLocations.map((l) => `<option value="${esc(l.id)}" ${sess.default_location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
         </select>
       </div>
 
@@ -1163,7 +1211,7 @@ function renderBatchPaneHTML(sess, cands) {
               ${c.raw_spine_text && c.confidence === 'low' ? `<div class="muted batch-ocr">OCR: "${esc(c.raw_spine_text)}"</div>` : ''}
             </div>
             <div class="batch-actions">
-              <span class="badge conf-${esc(c.confidence)}">${esc(tConfidence(c.confidence))}</span>
+              <span class="badge conf-${esc(safeConfidence(c.confidence))}">${esc(tConfidence(c.confidence))}</span>
               ${st !== 'pending' ? `<span class="badge badge-${st === 'confirmed' ? 'read' : ''}">${esc(tScanStatus(st))}</span>` : ''}
               <button type="button" class="btn btn-sm" data-edit-cand="${esc(c.id)}" aria-label="${esc(t('scan.batchEditBtn') + ': ' + c.title)}">${esc(t('scan.batchEditBtn'))}</button>
             </div>
@@ -1174,7 +1222,7 @@ function renderBatchPaneHTML(sess, cands) {
   `;
 }
 
-function wireBatchPaneEvents(container, sess, cands) {
+function wireBatchPaneEvents(container, sess, cands, signal) {
   const pendingIds = cands.filter((c) => c.status === 'pending').map((c) => c.id);
   const confirmSelBtn = document.getElementById('btn-confirm-selected');
   const skipSelBtn = document.getElementById('btn-skip-selected');
@@ -1225,7 +1273,7 @@ function wireBatchPaneEvents(container, sess, cands) {
     btn.addEventListener('click', () => {
       activeCandidateId = btn.dataset.editCand;
       reviewMode = 'guided';
-      renderReviewWorkspace(container, sess);
+      renderReviewWorkspace(container, sess, signal);
     });
   });
 
@@ -1237,10 +1285,14 @@ function wireBatchPaneEvents(container, sess, cands) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        toast(t('scan.batchConfirmedToast', { count: res.confirmed_count }));
-        const nextPending = (res.session.candidates || []).filter((c) => c.status === 'pending').map((c) => c.id);
+        if (!res || typeof res !== 'object' || !res.session || typeof res.session !== 'object') {
+          throw new Error(t('app.requestFailed'));
+        }
+        if (signal?.aborted) return;
+        toast(t('scan.batchConfirmedToast', { count: Number(res.confirmed_count) || 0 }));
+        const nextPending = (Array.isArray(res.session.candidates) ? res.session.candidates : []).filter((c) => c && c.status === 'pending').map((c) => c.id);
         selectedBatchIds = new Set(nextPending);
-        renderReviewWorkspace(container, res.session);
+        renderReviewWorkspace(container, res.session, signal);
       } catch (err) {
         toast(err.message, true);
       }
@@ -1269,9 +1321,13 @@ function wireBatchPaneEvents(container, sess, cands) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ candidate_ids: ids }),
         });
+        if (!updated || typeof updated !== 'object') {
+          throw new Error(t('app.requestFailed'));
+        }
+        if (signal?.aborted) return;
         toast(t('scan.batchSkippedToast', { count: ids.length }));
-        selectedBatchIds = new Set((updated.candidates || []).filter((c) => c.status === 'pending').map((c) => c.id));
-        renderReviewWorkspace(container, updated);
+        selectedBatchIds = new Set((Array.isArray(updated.candidates) ? updated.candidates : []).filter((c) => c && c.status === 'pending').map((c) => c.id));
+        renderReviewWorkspace(container, updated, signal);
       } catch (err) {
         toast(err.message, true);
       }
@@ -1281,13 +1337,15 @@ function wireBatchPaneEvents(container, sess, cands) {
 
 function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
   const demo = isDemoMode();
+  const safeLocations = Array.isArray(state.locations) ? state.locations : [];
+  const safeLabels = Array.isArray(state.labels) ? state.labels : [];
   return `
     <div class="spine-crop-bar">
-      <canvas id="spine-crop-canvas" class="spine-crop-canvas"></canvas>
+      <canvas id="spine-crop-canvas" class="spine-crop-canvas" role="img" aria-label="${esc(t('scan.spineTitle', { num: currentIdx + 1 }))}"></canvas>
       <div class="spine-crop-meta">
         <div class="spine-crop-head">
           <strong>${esc(t('scan.spineTitle', { num: currentIdx + 1 }))}</strong>
-          <span class="badge conf-${esc(cand.confidence)}">${esc(tConfidence(cand.confidence))} · ${esc(tScanStatus(cand.status))}</span>
+          <span class="badge conf-${esc(safeConfidence(cand.confidence))}">${esc(tConfidence(cand.confidence))} · ${esc(tScanStatus(cand.status))}</span>
         </div>
         ${cand.raw_spine_text ? `<div class="muted spine-ocr-line">OCR: "${esc(cand.raw_spine_text)}"</div>` : ''}
         <button type="button" class="btn btn-sm spine-rotate-btn" id="btn-rotate-crop">${esc(t('scan.rotateBtn'))}</button>
@@ -1328,14 +1386,14 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
       <label class="field full">${esc(t('scan.fieldLocation'))}
         <select name="location_id">
           <option value="">${esc(t('scan.noneOption'))}</option>
-          ${state.locations.map((l) => `<option value="${esc(l.id)}" ${sess.default_location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
+          ${safeLocations.map((l) => `<option value="${esc(l.id)}" ${sess.default_location_id === l.id ? 'selected' : ''}>${esc(l.path)}</option>`).join('')}
         </select>
       </label>
-      ${state.labels.length ? `
+      ${safeLabels.length ? `
         <div class="full">
           <span class="labels-group-heading">${esc(t('scan.labelsHeading'))}</span>
           <div class="labels-pill-list">
-            ${state.labels.map((lb) => `
+            ${safeLabels.map((lb) => `
               <label class="label-check-pill">
                 <input type="checkbox" name="label_ids" value="${esc(lb.id)}">
                 <span class="label-dot label-dot-pill" data-bg-color="${esc(safeColor(lb.color))}"></span>${esc(lb.name)}
@@ -1377,13 +1435,15 @@ function renderGuidedPaneHTML(sess, cands, cand, currentIdx) {
   `;
 }
 
-function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
+function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx, signal) {
   const imgEl = document.getElementById('shelf-photo-img');
   const drawCrop = () => drawSpineCrop(imgEl, document.getElementById('spine-crop-canvas'), cand, spineRotationDeg);
-  if (imgEl.complete && imgEl.naturalWidth > 0) {
-    drawCrop();
-  } else {
-    imgEl.addEventListener('load', drawCrop, { once: true });
+  if (imgEl) {
+    if (imgEl.complete && imgEl.naturalWidth > 0) {
+      drawCrop();
+    } else {
+      imgEl.addEventListener('load', drawCrop, { once: true });
+    }
   }
 
   document.getElementById('btn-rotate-crop')?.addEventListener('click', () => {
@@ -1397,22 +1457,27 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
     box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.lookupSearching'))}</div>`;
     try {
       let data;
+      const reqOpts = signal ? { signal } : {};
       if (customForm) {
-        const fd = new FormData(document.getElementById('cand-confirm-form'));
+        const formEl = document.getElementById('cand-confirm-form');
+        if (!formEl) return;
+        const fd = new FormData(formEl);
         const qs = new URLSearchParams({
-          isbn: fd.get('isbn13'),
-          title: fd.get('title'),
-          series: fd.get('series_name'),
-          volume: fd.get('volume_number'),
-          author: fd.get('authors'),
-          lang: fd.get('language'),
+          isbn: String(fd.get('isbn13') || ''),
+          title: String(fd.get('title') || ''),
+          series: String(fd.get('series_name') || ''),
+          volume: String(fd.get('volume_number') || ''),
+          author: String(fd.get('authors') || ''),
+          lang: String(fd.get('language') || ''),
         });
-        data = await api('/api/lookup?' + qs.toString());
+        data = await api('/api/lookup?' + qs.toString(), reqOpts);
       } else {
-        data = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/lookup`);
+        data = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/lookup`, reqOpts);
       }
+      if (signal?.aborted || activeCandidateId !== cand.id) return;
       renderMatchCards(box, Array.isArray(data?.matches) ? data.matches : []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted || activeCandidateId !== cand.id) return;
       box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.lookupUnavailable'))}</div>`;
     }
   };
@@ -1422,26 +1487,26 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
   document.getElementById('btn-prev-cand')?.addEventListener('click', () => {
     if (currentIdx > 0) {
       activeCandidateId = cands[currentIdx - 1].id;
-      renderReviewWorkspace(container, sess);
+      renderReviewWorkspace(container, sess, signal);
     }
   });
   document.getElementById('btn-next-cand')?.addEventListener('click', () => {
     if (currentIdx < cands.length - 1) {
       activeCandidateId = cands[currentIdx + 1].id;
-      renderReviewWorkspace(container, sess);
+      renderReviewWorkspace(container, sess, signal);
     }
   });
 
   const advanceToNextPending = (updatedSess) => {
-    const list = updatedSess.candidates || [];
-    const nextPending = list.find((c, i) => i > currentIdx && c.status === 'pending')
-      || list.find((c) => c.status === 'pending');
+    const list = Array.isArray(updatedSess?.candidates) ? updatedSess.candidates : [];
+    const nextPending = list.find((c, i) => i > currentIdx && c && c.status === 'pending')
+      || list.find((c) => c && c.status === 'pending');
     if (nextPending) {
       activeCandidateId = nextPending.id;
-      renderReviewWorkspace(container, updatedSess);
+      renderReviewWorkspace(container, updatedSess, signal);
     } else {
       toast(t('scan.allReviewedToast'));
-      renderReviewWorkspace(container, updatedSess);
+      renderReviewWorkspace(container, updatedSess, signal);
     }
   };
 
@@ -1450,6 +1515,10 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
       const updated = await api(`/api/scans/${encodeURIComponent(sess.id)}/candidates/${encodeURIComponent(cand.id)}/skip`, {
         method: 'POST',
       });
+      if (!updated || typeof updated !== 'object') {
+        throw new Error(t('app.requestFailed'));
+      }
+      if (signal?.aborted) return;
       advanceToNextPending(updated);
     } catch (err) {
       toast(err.message, true);
@@ -1488,6 +1557,7 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
         if (!res || !res.item || !res.session) {
           throw new Error(t('app.requestFailed'));
         }
+        if (signal?.aborted) return;
         toast(t('scan.savedItemToast', { title: res.item.title }));
         advanceToNextPending(res.session);
       } catch (err) {
@@ -1497,6 +1567,7 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
   });
 
   keyHandler = (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (document.querySelector('dialog[open]')) return;
     const tag = (e.target && e.target.tagName) || '';
     const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(e.target?.isContentEditable);
@@ -1513,11 +1584,12 @@ function wireGuidedPaneEvents(container, sess, cands, cand, currentIdx) {
 }
 
 function renderMatchCards(box, matches) {
-  if (!matches.length) {
+  const safeMatches = (Array.isArray(matches) ? matches : []).filter((m) => m && typeof m === 'object');
+  if (!safeMatches.length) {
     box.innerHTML = `<div class="muted picker-status-note">${esc(t('scan.noMatches'))}</div>`;
     return;
   }
-  box.innerHTML = matches.map((m, idx) => {
+  box.innerHTML = safeMatches.map((m, idx) => {
     const safeCover = safeHttpUrl(m.cover_url);
     return `
     <button type="button" class="match-card" data-match-idx="${idx}" aria-pressed="false">
@@ -1537,43 +1609,49 @@ function renderMatchCards(box, matches) {
 
   box.querySelectorAll('.match-card').forEach((card) => {
     card.addEventListener('click', () => {
+      const idx = Number(card.dataset.matchIdx);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= safeMatches.length) return;
       box.querySelectorAll('.match-card').forEach((c) => {
         c.classList.remove('selected');
         c.setAttribute('aria-pressed', 'false');
       });
       card.classList.add('selected');
       card.setAttribute('aria-pressed', 'true');
-      const m = matches[Number(card.dataset.matchIdx)];
+      const m = safeMatches[idx];
       const form = document.getElementById('cand-confirm-form');
       if (!form) return;
-      if (m.authors && !form.authors.value) form.authors.value = m.authors;
-      if (m.publisher) form.publisher.value = m.publisher;
-      if (m.isbn13) form.isbn13.value = m.isbn13;
-      else if (m.isbn10 && !form.isbn13.value) form.isbn13.value = m.isbn10;
-      if (m.language && !form.language.value) form.language.value = m.language;
-      if (m.summary) form.summary.value = m.summary;
+      if (m.authors && form.authors && !form.authors.value) form.authors.value = m.authors;
+      if (m.publisher && form.publisher) form.publisher.value = m.publisher;
+      if (m.isbn13 && form.isbn13) form.isbn13.value = m.isbn13;
+      else if (m.isbn10 && form.isbn13 && !form.isbn13.value) form.isbn13.value = m.isbn10;
+      if (m.language && form.language && !form.language.value) form.language.value = m.language;
+      if (m.summary && form.summary) form.summary.value = m.summary;
       const safeMatchCover = safeHttpUrl(m.cover_url);
-      if (safeMatchCover) form.cover_source_url.value = safeMatchCover;
-      if (m.published_year) form.published_year.value = String(m.published_year);
+      if (safeMatchCover && form.cover_source_url) form.cover_source_url.value = safeMatchCover;
+      if (m.published_year && form.published_year) form.published_year.value = String(m.published_year);
       toast(t('scan.appliedMatchToast'));
     });
   });
 
-  if (matches[0] && (matches[0].cover_url || matches[0].summary)) {
+  if (safeMatches[0] && (safeMatches[0].cover_url || safeMatches[0].summary)) {
     box.querySelector('.match-card')?.click();
   }
 }
 
 function drawSpineCrop(img, canvas, cand, rotationDeg) {
-  if (!img || !canvas || !img.naturalWidth) return;
+  if (!img || !canvas || !cand || !img.naturalWidth || !img.naturalHeight) return;
   const w = img.naturalWidth;
   const h = img.naturalHeight;
-  const padX = Math.round((cand.box_xmax - cand.box_xmin) * 0.15);
-  const padY = Math.round((cand.box_ymax - cand.box_ymin) * 0.08);
-  const x0 = Math.max(0, Math.floor(((cand.box_xmin - padX) / 1000) * w));
-  const y0 = Math.max(0, Math.floor(((cand.box_ymin - padY) / 1000) * h));
-  const x1 = Math.min(w, Math.ceil(((cand.box_xmax + padX) / 1000) * w));
-  const y1 = Math.min(h, Math.ceil(((cand.box_ymax + padY) / 1000) * h));
+  const xmin = clampCoord(cand.box_xmin);
+  const ymin = clampCoord(cand.box_ymin);
+  const xmax = Math.max(xmin, clampCoord(cand.box_xmax));
+  const ymax = Math.max(ymin, clampCoord(cand.box_ymax));
+  const padX = Math.round((xmax - xmin) * 0.15);
+  const padY = Math.round((ymax - ymin) * 0.08);
+  const x0 = Math.max(0, Math.floor(((xmin - padX) / 1000) * w));
+  const y0 = Math.max(0, Math.floor(((ymin - padY) / 1000) * h));
+  const x1 = Math.min(w, Math.ceil(((xmax + padX) / 1000) * w));
+  const y1 = Math.min(h, Math.ceil(((ymax + padY) / 1000) * h));
   const sw = Math.max(10, x1 - x0);
   const sh = Math.max(10, y1 - y0);
 
@@ -1581,6 +1659,7 @@ function drawSpineCrop(img, canvas, cand, rotationDeg) {
   canvas.width = rotated ? sh : sw;
   canvas.height = rotated ? sw : sh;
   const ctx = canvas.getContext('2d');
+  if (!ctx) return;
   ctx.save();
   ctx.translate(canvas.width / 2, canvas.height / 2);
   ctx.rotate((rotationDeg * Math.PI) / 180);

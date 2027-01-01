@@ -12,11 +12,29 @@ const seriesUiState = {
 
 let seriesFetchController = null;
 let seriesDebounceTimer = null;
+let detachParentAbort = null;
+
+function safeReadingStatus(raw) {
+  switch (raw) {
+    case 'unread':
+    case 'reading':
+    case 'read':
+    case 'abandoned':
+    case 'wishlist':
+      return raw;
+    default:
+      return 'unread';
+  }
+}
 
 export async function renderSeries(container, selectedSeriesId, opts = {}) {
   if (seriesDebounceTimer) {
     clearTimeout(seriesDebounceTimer);
     seriesDebounceTimer = null;
+  }
+  if (detachParentAbort) {
+    detachParentAbort();
+    detachParentAbort = null;
   }
   if (seriesFetchController) {
     seriesFetchController.abort();
@@ -29,13 +47,16 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
       controller.abort();
       return;
     }
-    parentSignal.addEventListener('abort', () => {
+    const onParentAbort = () => {
       controller.abort();
       if (seriesDebounceTimer) {
         clearTimeout(seriesDebounceTimer);
         seriesDebounceTimer = null;
       }
-    }, { once: true });
+      detachParentAbort = null;
+    };
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    detachParentAbort = () => parentSignal.removeEventListener('abort', onParentAbort);
   }
   const { signal } = controller;
 
@@ -61,7 +82,10 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   let detail = null;
   if (selectedSeriesId) {
     try {
-      detail = await api('/api/series/' + encodeURIComponent(selectedSeriesId), { signal });
+      const rawDetail = await api('/api/series/' + encodeURIComponent(selectedSeriesId), { signal });
+      if (rawDetail && typeof rawDetail === 'object' && !(typeof Response !== 'undefined' && rawDetail instanceof Response)) {
+        detail = rawDetail;
+      }
     } catch (err) {
       if (isAbortError(err) || signal.aborted) return;
       detail = null;
@@ -69,18 +93,19 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   }
   if (signal.aborted) return;
 
-  const withGapsCount = allSeries.filter((s) => (s.missing_volumes || []).length > 0).length;
+  const missingLen = (s) => (Array.isArray(s?.missing_volumes) ? s.missing_volumes.length : 0);
+  const withGapsCount = allSeries.filter((s) => missingLen(s) > 0).length;
   const completeCount = allSeries.length - withGapsCount;
-  const totalMissingVols = allSeries.reduce((acc, s) => acc + (s.missing_volumes || []).length, 0);
+  const totalMissingVols = allSeries.reduce((acc, s) => acc + missingLen(s), 0);
 
   const qLower = seriesUiState.q.trim().toLowerCase();
   const computeFiltered = () => {
     const list = allSeries.filter((sr) => {
-      if (seriesUiState.filter === 'gaps' && (sr.missing_volumes || []).length === 0) return false;
-      if (seriesUiState.filter === 'complete' && (sr.missing_volumes || []).length > 0) return false;
+      if (seriesUiState.filter === 'gaps' && missingLen(sr) === 0) return false;
+      if (seriesUiState.filter === 'complete' && missingLen(sr) > 0) return false;
       if (qLower || seriesUiState.q.trim()) {
         const ql = seriesUiState.q.trim().toLowerCase();
-        const hay = `${sr.name} ${sr.publisher || ''}`.toLowerCase();
+        const hay = `${sr.name || ''} ${sr.publisher || ''}`.toLowerCase();
         if (!hay.includes(ql)) return false;
       }
       return true;
@@ -94,8 +119,8 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
         return aName.localeCompare(bName, loc);
       }
       if (seriesUiState.sort === 'missing_desc') {
-        const am = Array.isArray(a.missing_volumes) ? a.missing_volumes.length : 0;
-        const bm = Array.isArray(b.missing_volumes) ? b.missing_volumes.length : 0;
+        const am = missingLen(a);
+        const bm = missingLen(b);
         if (bm !== am) return bm - am;
         return aName.localeCompare(bName, loc);
       }
@@ -133,8 +158,10 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     scopeEl.querySelectorAll('[data-wishlist-vol]').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (isDemoMode()) return;
         const sid = btn.dataset.seriesId;
         const vol = Number(btn.dataset.wishlistVol);
+        if (!sid || !Number.isInteger(vol) || vol <= 0) return;
         btn.disabled = true;
         try {
           await api(`/api/series/${encodeURIComponent(sid)}/wishlist-missing`, {
@@ -142,6 +169,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ volume: vol }),
           });
+          if (signal.aborted) return;
           toast(t('series.addedWishlistToast', { vol }));
           renderSeries(container, selectedSeriesId, { signal: parentSignal });
         } catch (err) {
@@ -188,7 +216,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
 
   const resultsEl = document.getElementById('series-results');
   const updateGridOnly = () => {
-    if (!resultsEl) return;
+    if (!resultsEl || signal.aborted) return;
     resultsEl.innerHTML = renderGridHTML(computeFiltered());
     applyDynamicVisuals(resultsEl);
     wireGridEvents(resultsEl);
@@ -205,6 +233,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     if (sClear) sClear.hidden = !sInput.value;
     clearTimeout(seriesDebounceTimer);
     seriesDebounceTimer = setTimeout(() => {
+      if (signal.aborted) return;
       seriesUiState.q = sInput.value;
       updateGridOnly();
     }, 150);
@@ -214,6 +243,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     if (isComposing) return;
     clearTimeout(seriesDebounceTimer);
     seriesDebounceTimer = setTimeout(() => {
+      if (signal.aborted) return;
       seriesUiState.q = sInput.value;
       updateGridOnly();
     }, 150);
@@ -230,6 +260,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
     }
   });
   sClear?.addEventListener('click', () => {
+    if (!sInput) return;
     clearTimeout(seriesDebounceTimer);
     sInput.value = '';
     sClear.hidden = true;
@@ -263,7 +294,8 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
   });
 
   if (detail) {
-    wireGridEvents(container);
+    const detailPanel = container.querySelector('.series-detail-panel');
+    if (detailPanel) wireGridEvents(detailPanel);
   }
 
   const editForm = document.getElementById('series-edit-form');
@@ -272,8 +304,12 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
       e.preventDefault();
       withSubmitLock(editForm, async () => {
         const fd = new FormData(editForm);
-        const expRaw = fd.get('expected_total').trim();
+        const expRaw = String(fd.get('expected_total') || '').trim();
         const exp = expRaw === '' ? null : Number(expRaw);
+        if (exp !== null && (!Number.isInteger(exp) || exp < 1)) {
+          toast(t('app.requestFailed'), true);
+          return;
+        }
         try {
           await api('/api/series/' + encodeURIComponent(detail.id), {
             method: 'PUT',
@@ -285,6 +321,7 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
               notes: fd.get('notes'),
             }),
           });
+          if (signal.aborted) return;
           toast(t('series.updatedToast'));
           renderSeries(container, detail.id, { signal: parentSignal });
         } catch (err) {
@@ -301,8 +338,9 @@ export async function renderSeries(container, selectedSeriesId, opts = {}) {
 
 function renderSeriesCard(sr) {
   const ownedVols = Array.isArray(sr.owned_volumes) ? sr.owned_volumes : [];
-  const denom = Number(sr.expected_total) || Number(sr.max_volume) || Number(sr.owned_count) || 0;
-  const pct = denom > 0 ? Math.min(100, Math.round((ownedVols.length / denom) * 100)) : 100;
+  const rawDenom = Math.max(0, Number(sr.expected_total) || 0) || Math.max(0, Number(sr.max_volume) || 0) || Math.max(0, Number(sr.owned_count) || 0);
+  const denom = Number.isFinite(rawDenom) ? rawDenom : 0;
+  const pct = denom > 0 ? Math.max(0, Math.min(100, Math.round((ownedVols.length / denom) * 100))) : 100;
   const coverSrc = coverImgUrl(sr);
 
   return `
@@ -337,11 +375,11 @@ function renderSeriesCard(sr) {
 }
 
 function renderVolumePills(sr) {
-  const owned = new Set(sr.owned_volumes || []);
-  const wish = new Set(sr.wishlist_volumes || []);
-  const missing = new Set(sr.missing_volumes || []);
-  const maxV = Math.max(sr.max_volume || 0, sr.expected_total || 0);
-  if (maxV === 0) return '';
+  const owned = new Set(Array.isArray(sr.owned_volumes) ? sr.owned_volumes : []);
+  const wish = new Set(Array.isArray(sr.wishlist_volumes) ? sr.wishlist_volumes : []);
+  const missing = new Set(Array.isArray(sr.missing_volumes) ? sr.missing_volumes : []);
+  const maxV = Math.max(Number(sr.max_volume) || 0, Number(sr.expected_total) || 0);
+  if (!Number.isFinite(maxV) || maxV <= 0) return '';
   const demo = isDemoMode();
 
   const pills = [];
@@ -351,7 +389,8 @@ function renderVolumePills(sr) {
     } else if (wish.has(v)) {
       pills.push(`<span class="vol-pill wishlist" title="${esc(t('series.volWishlistTitle'))}">#${v}</span>`);
     } else if (missing.has(v)) {
-      pills.push(`<button type="button" class="vol-pill missing" data-series-id="${esc(sr.id)}" data-wishlist-vol="${v}" title="${esc(demo ? t('demo.readOnlyBadge') : t('series.volMissingTitle', { vol: v }))}" ${demo ? 'disabled' : ''}>+ #${v}</button>`);
+      const label = demo ? t('demo.readOnlyBadge') : t('series.volMissingTitle', { vol: v });
+      pills.push(`<button type="button" class="vol-pill missing" data-series-id="${esc(sr.id)}" data-wishlist-vol="${v}" title="${esc(label)}" aria-label="${esc(label)}" ${demo ? 'disabled' : ''}>+ #${v}</button>`);
     }
   }
   if (maxV > MAX_VOLUME_PILLS) {
@@ -363,12 +402,13 @@ function renderVolumePills(sr) {
 
 function renderSeriesDetail(sr) {
   const demo = isDemoMode();
+  const missingCount = Array.isArray(sr.missing_volumes) ? sr.missing_volumes.length : 0;
   return `
     <div class="panel series-detail-panel">
       <div class="series-detail-head">
         <div>
           <h2 class="series-detail-title">${esc(sr.name)} ${demo ? `<span class="badge">${esc(t('demo.readOnlyBadge'))}</span>` : ''}</h2>
-          <span class="muted">${esc(t('series.detailStats', { owned: sr.owned_count, missing: (sr.missing_volumes || []).length }))}</span>
+          <span class="muted">${esc(t('series.detailStats', { owned: sr.owned_count, missing: missingCount }))}</span>
         </div>
         <a href="#/series" class="btn btn-sm">${esc(t('series.backAll'))}</a>
       </div>
@@ -398,7 +438,7 @@ function renderSeriesDetail(sr) {
       </form>
 
       <div class="items-grid series-items-grid">
-        ${(Array.isArray(sr.items) ? sr.items : []).map((it) => {
+        ${(Array.isArray(sr.items) ? sr.items : []).filter((it) => it && typeof it === 'object').map((it) => {
           const itemCover = coverImgUrl(it);
           return `
           <article class="book-card">
@@ -412,7 +452,7 @@ function renderSeriesDetail(sr) {
             <div class="book-card-body">
               <button type="button" class="book-card-btn" data-item-id="${esc(it.id)}">${esc(it.title)}</button>
               <div class="book-card-footer">
-                <span class="badge badge-${esc(it.reading_status)}">${esc(tReadingStatus(it.reading_status))}</span>
+                <span class="badge badge-${esc(safeReadingStatus(it.reading_status))}">${esc(tReadingStatus(it.reading_status))}</span>
               </div>
             </div>
           </article>
