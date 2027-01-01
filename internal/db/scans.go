@@ -202,6 +202,14 @@ func (s *SQLiteStore) AddScanCandidate(ctx context.Context, sessionID string, c 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM scan_sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
 	var maxPos int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), 0) FROM scan_candidates WHERE session_id = ?`, sessionID).Scan(&maxPos); err != nil {
 		return nil, err

@@ -3,6 +3,7 @@ package db
 import (
 	"math"
 	"net/url"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,8 +19,9 @@ func CoverURLForItem(itemID, coverPath string) string {
 	}
 	base := "/api/items/" + url.PathEscape(itemID) + "/cover"
 	if strings.HasPrefix(coverPath, "shared:") {
-		name := filepath.Base(strings.TrimPrefix(coverPath, "shared:"))
-		if name == "." || name == ".." {
+		rawName := strings.ReplaceAll(strings.TrimPrefix(coverPath, "shared:"), `\`, `/`)
+		name := path.Base(rawName)
+		if name == "." || name == ".." || name == "/" {
 			return base
 		}
 		hash := strings.TrimSuffix(name, filepath.Ext(name))
@@ -91,10 +93,11 @@ func boundedSearchTerms(q string) []string {
 	if len(q) > maxSearchQueryBytes {
 		b := q[:maxSearchQueryBytes]
 		// Trim only a trailing incomplete multi-byte UTF-8 sequence.
-		for len(b) > 0 && !utf8.FullRuneInString(b[max(0, len(b)-utf8.UTFMax):]) {
-			b = b[:len(b)-1]
-		}
-		for len(b) > 0 && !utf8.ValidString(b) {
+		for len(b) > 0 {
+			r, size := utf8.DecodeLastRuneInString(b)
+			if r != utf8.RuneError || size != 1 {
+				break
+			}
 			b = b[:len(b)-1]
 		}
 		q = b
@@ -246,8 +249,13 @@ func buildLocationTree(locs []Location) []Location {
 		locs[i].TotalCount = calcTotal(locs[i].ID, make(map[string]bool))
 	}
 
-	sort.Slice(locs, func(i, j int) bool {
-		return strings.ToLower(locs[i].Path) < strings.ToLower(locs[j].Path)
+	sort.SliceStable(locs, func(i, j int) bool {
+		pi := strings.ToLower(locs[i].Path)
+		pj := strings.ToLower(locs[j].Path)
+		if pi != pj {
+			return pi < pj
+		}
+		return locs[i].ID < locs[j].ID
 	})
 	return locs
 }

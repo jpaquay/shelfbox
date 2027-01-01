@@ -30,6 +30,9 @@ type SQLiteStore struct {
 
 // Open initializes the SQLite database, enables WAL & foreign keys, and applies migrations.
 func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
@@ -67,7 +70,8 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	}
 
 	// Open a separate bounded read-only pool for concurrent WAL readers on file-backed DBs.
-	if dbPath != ":memory:" && !strings.Contains(dbPath, "mode=memory") && !strings.HasPrefix(dbPath, "file:") {
+	// Skip URI construction if dbPath contains URI meta-characters (?, #, %).
+	if dbPath != ":memory:" && !strings.Contains(dbPath, "mode=memory") && !strings.HasPrefix(dbPath, "file:") && !strings.ContainsAny(dbPath, "?#%") {
 		roDSN := dbPath + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 		if roDB, roErr := sql.Open("sqlite", roDSN); roErr == nil {
 			roDB.SetMaxOpenConns(4)
@@ -377,6 +381,9 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 // IncrementQuotaIfUnderLimit atomically increments a numeric setting key if current value < limit.
 // A limit <= 0 or a corrupt/negative stored value fails closed and never allows increments.
 func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
+	if s == nil || s.db == nil {
+		return 0, false, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
 	if limit <= 0 {
 		cur, err := s.GetSetting(ctx, key)
 		if err != nil {
@@ -426,6 +433,9 @@ func (s *SQLiteStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string
 // ReserveGlobalDailyCap atomically increments a daily global counter if under capLimit for day.
 // A capLimit <= 0 or a negative stored counter for the active day fails closed.
 func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
 	if capLimit <= 0 {
 		return false, nil
 	}
@@ -463,6 +473,9 @@ func (s *SQLiteStore) ReserveGlobalDailyCap(ctx context.Context, key, day string
 
 // GetSetting retrieves a setting value by key.
 func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error) {
+	if s == nil || s.readDB == nil {
+		return "", fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
 	var val string
 	err := s.readDB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
 	if err == sql.ErrNoRows {
@@ -473,6 +486,9 @@ func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error
 
 // SetSetting stores or updates a setting key/value pair.
 func (s *SQLiteStore) SetSetting(ctx context.Context, key, value string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		key, value,
@@ -483,6 +499,9 @@ func (s *SQLiteStore) SetSetting(ctx context.Context, key, value string) error {
 // GetStats returns aggregate collection counters for the dashboard.
 func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 	var st Stats
+	if s == nil || s.readDB == nil {
+		return st, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT
 			COUNT(*) AS total_items,
