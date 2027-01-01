@@ -198,6 +198,8 @@ type Service struct {
 	queue          chan enrichJob
 	stopCh         chan struct{}
 	stopOnce       sync.Once
+	lifecycleMu    sync.Mutex
+	stopped        bool
 	wg             sync.WaitGroup
 	droppedJobs    atomic.Int64
 	coverDecodeSem chan struct{}
@@ -268,6 +270,9 @@ func NewServiceWithTarget(store db.Store, coversDir string, serverTarget aiclien
 
 // DroppedJobs returns the number of Enqueue calls dropped because the background queue was full.
 func (s *Service) DroppedJobs() int64 {
+	if s == nil {
+		return 0
+	}
 	return s.droppedJobs.Load()
 }
 
@@ -309,8 +314,14 @@ func (s *Service) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.lifecycleMu.Lock()
+	if s.stopped {
+		s.lifecycleMu.Unlock()
+		return
+	}
+	s.wg.Add(3)
+	s.lifecycleMu.Unlock()
 	for i := 0; i < 3; i++ {
-		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
 			for {
@@ -341,11 +352,14 @@ func (s *Service) Stop() {
 	if s == nil {
 		return
 	}
+	s.lifecycleMu.Lock()
+	s.stopped = true
 	s.stopOnce.Do(func() {
 		if s.stopCh != nil {
 			close(s.stopCh)
 		}
 	})
+	s.lifecycleMu.Unlock()
 	s.wg.Wait()
 }
 

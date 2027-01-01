@@ -379,6 +379,9 @@ func (g *GeminiAnalyzer) executeTile(ctx context.Context, prompt string, cropByt
 }
 
 func (g *GeminiAnalyzer) executeTileWithRetry(parentCtx context.Context, prompt string, cropBytes []byte, apiKey, model string, res interactions.MediaResolution, onRetry func()) (outText string, retries int, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	timeout := g.tileTimeout()
 	maxRetries := g.tileMaxRetries()
 	baseDelay := g.tileRetryBaseDelay()
@@ -768,8 +771,51 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 	retriedTiles := 0
 	detectedSoFar := 0
 
-	emitReading := func() {
-		emitScanProgress(onProgress, ScanProgress{
+	// Dispatch onProgress callbacks outside progMu via a single FIFO goroutine so slow or
+	// blocking callbacks never stall sibling tile workers yet remain strictly sequential.
+	var (
+		progQueue  []ScanProgress
+		progCond   = sync.NewCond(&progMu)
+		progClosed bool
+		progDone   chan struct{}
+	)
+	if onProgress != nil {
+		progDone = make(chan struct{})
+		go func() {
+			defer close(progDone)
+			for {
+				progMu.Lock()
+				for len(progQueue) == 0 && !progClosed {
+					progCond.Wait()
+				}
+				if len(progQueue) == 0 && progClosed {
+					progMu.Unlock()
+					return
+				}
+				batch := progQueue
+				progQueue = nil
+				progMu.Unlock()
+				for _, p := range batch {
+					emitScanProgress(onProgress, p)
+				}
+			}
+		}()
+	}
+	drainProgress := func() {
+		if progDone == nil {
+			return
+		}
+		progMu.Lock()
+		progClosed = true
+		progCond.Broadcast()
+		progMu.Unlock()
+		<-progDone
+	}
+	enqueueReadingLocked := func() {
+		if onProgress == nil {
+			return
+		}
+		progQueue = append(progQueue, ScanProgress{
 			Stage:          "reading",
 			ScanMode:       scanMode,
 			Resolution:     string(res),
@@ -780,9 +826,13 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 			FailedTiles:    failedTiles,
 			RetriedTiles:   retriedTiles,
 			DetectedSoFar:  detectedSoFar,
+			UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
 		})
+		progCond.Signal()
 	}
-	emitReading()
+	progMu.Lock()
+	enqueueReadingLocked()
+	progMu.Unlock()
 
 	for i, tile := range tiles {
 		wg.Add(1)
@@ -793,7 +843,7 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Lock()
 				completedTiles++
 				failedTiles++
-				emitReading()
+				enqueueReadingLocked()
 				progMu.Unlock()
 				return
 			}
@@ -805,7 +855,7 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Lock()
 				completedTiles++
 				failedTiles++
-				emitReading()
+				enqueueReadingLocked()
 				progMu.Unlock()
 				return
 			}
@@ -814,7 +864,7 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Lock()
 				completedTiles++
 				failedTiles++
-				emitReading()
+				enqueueReadingLocked()
 				progMu.Unlock()
 				return
 			}
@@ -825,14 +875,14 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Lock()
 				completedTiles++
 				failedTiles++
-				emitReading()
+				enqueueReadingLocked()
 				progMu.Unlock()
 				return
 			}
 			outText, retries, err := g.executeTileWithRetry(ctx, tilePrompt, cropBytes, apiKey, readerModel, res, func() {
 				progMu.Lock()
 				retriedTiles++
-				emitReading()
+				enqueueReadingLocked()
 				progMu.Unlock()
 			})
 			if err != nil {
@@ -840,7 +890,7 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 				progMu.Lock()
 				completedTiles++
 				failedTiles++
-				emitReading()
+				enqueueReadingLocked()
 				progMu.Unlock()
 				return
 			}
@@ -853,11 +903,12 @@ func (g *GeminiAnalyzer) runTiledAnalysis(
 			} else {
 				detectedSoFar += len(items)
 			}
-			emitReading()
+			enqueueReadingLocked()
 			progMu.Unlock()
 		}(i, tile)
 	}
 	wg.Wait()
+	drainProgress()
 
 	var allDets []tileDetection
 	successCount := 0

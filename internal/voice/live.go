@@ -1232,10 +1232,14 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 
 	if b.cfg.CheckRevoked != nil && b.cfg.CheckRevoked(ctx) {
 		b.mu.Lock()
-		if !b.closed && b.epoch == expectedEpoch {
+		stillCurrent := !b.closed && b.epoch == expectedEpoch
+		if stillCurrent {
 			b.reconnecting = false
 		}
 		b.mu.Unlock()
+		if !stillCurrent {
+			return
+		}
 		b.sendErrorCode("SESSION_REVOKED", "Session has been revoked.")
 		b.Stop()
 		return
@@ -1244,20 +1248,28 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 		freshTarget, fromServer := b.resolveTarget(ctx)
 		if !freshTarget.IsConfigured() {
 			b.mu.Lock()
-			if !b.closed && b.epoch == expectedEpoch {
+			stillCurrent := !b.closed && b.epoch == expectedEpoch
+			if stillCurrent {
 				b.reconnecting = false
 			}
 			b.mu.Unlock()
+			if !stillCurrent {
+				return
+			}
 			b.sendErrorCode("GEMINI_KEY_REQUIRED", "Gemini API key unavailable or invalid.")
 			b.Stop()
 			return
 		}
 		if keySource == "settings" && fromServer {
 			b.mu.Lock()
-			if !b.closed && b.epoch == expectedEpoch {
+			stillCurrent := !b.closed && b.epoch == expectedEpoch
+			if stillCurrent {
 				b.reconnecting = false
 			}
 			b.mu.Unlock()
+			if !stillCurrent {
+				return
+			}
 			b.sendErrorCode("USER_KEY_INVALID", "Your saved Gemini API key was removed or invalidated.")
 			b.Stop()
 			return

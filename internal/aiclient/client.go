@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
@@ -168,6 +169,17 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 	}
 	if len(opts) > 0 {
 		opt := opts[0]
+		// Clone mutable map/header/pointer fields so callers sharing HTTPOptions across goroutines never race.
+		if opt.Headers != nil {
+			opt.Headers = opt.Headers.Clone()
+		}
+		if opt.Timeout != nil {
+			t := *opt.Timeout
+			opt.Timeout = &t
+		}
+		if opt.ExtraBody != nil {
+			opt.ExtraBody = maps.Clone(opt.ExtraBody)
+		}
 		if opt.RetryOptions != nil {
 			// Copy before clamping so callers sharing RetryOptions across goroutines never race.
 			ro := *opt.RetryOptions
