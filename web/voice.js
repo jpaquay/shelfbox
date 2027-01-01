@@ -45,6 +45,8 @@ let dockOpen = false;
 let liveState = 'idle'; // 'idle' | 'connecting' | 'listening' | 'speaking' | 'error'
 let ws = null;
 let connectPromise = null;
+let connectTimer = 0;
+let cancelPendingConnect = null;
 let pingTimer = 0;
 
 // Playback WebAudio (24kHz PCM)
@@ -590,25 +592,39 @@ async function ensureSessionReady() {
   if (connectPromise) return connectPromise;
 
   setLiveState('connecting');
-  connectPromise = new Promise((resolve, reject) => {
+  const pendingPromise = new Promise((resolve, reject) => {
     let readyResolved = false;
     let wsOpened = false;
     const socket = new WebSocket(wsURL());
     socket.binaryType = 'arraybuffer';
     ws = socket;
 
+    const settleConnectError = (err) => {
+      if (readyResolved) return;
+      readyResolved = true;
+      if (connectTimer === timeout) {
+        clearTimeout(timeout);
+        connectTimer = 0;
+      }
+      if (connectPromise === pendingPromise) {
+        connectPromise = null;
+        cancelPendingConnect = null;
+      }
+      if (ws === socket) {
+        clearPing();
+        ws = null;
+      }
+      reject(err);
+    };
+
     const timeout = setTimeout(() => {
       if (!readyResolved) {
-        readyResolved = true;
-        if (ws === socket) {
-          clearPing();
-          ws = null;
-        }
-        connectPromise = null;
         try { socket.close(); } catch {}
-        reject(new Error(t('voice.connectTimeout')));
+        settleConnectError(new Error(t('voice.connectTimeout')));
       }
     }, 14000);
+    connectTimer = timeout;
+    cancelPendingConnect = () => settleConnectError(new Error(t('voice.wsClosed')));
 
     socket.addEventListener('open', () => {
       if (ws !== socket) {
@@ -652,7 +668,11 @@ async function ensureSessionReady() {
             if (!readyResolved) {
               readyResolved = true;
               clearTimeout(timeout);
-              connectPromise = null;
+              if (connectTimer === timeout) connectTimer = 0;
+              if (connectPromise === pendingPromise) {
+                connectPromise = null;
+                cancelPendingConnect = null;
+              }
               resolve(socket);
             }
           } else if (msg.state === 'connecting' || msg.state === 'reconnecting') {
@@ -698,10 +718,7 @@ async function ensureSessionReady() {
             diagnoseVoiceBYOK();
           }
           if (!readyResolved) {
-            readyResolved = true;
-            clearTimeout(timeout);
-            connectPromise = null;
-            reject(new Error(errMsg));
+            settleConnectError(new Error(errMsg));
           }
           break;
         }
@@ -710,13 +727,16 @@ async function ensureSessionReady() {
 
     socket.addEventListener('close', (ev) => {
       clearTimeout(timeout);
-      clearPing();
+      if (connectTimer === timeout) connectTimer = 0;
       if (ws === socket) {
         ws = null;
-        connectPromise = null;
+        clearPing();
+        if (connectPromise === pendingPromise) {
+          connectPromise = null;
+          cancelPendingConnect = null;
+        }
         stopMicCapture(false);
         if (!readyResolved) {
-          readyResolved = true;
           const isNormalOrGoingAway = ev && (ev.code === 1000 || ev.code === 1001);
           const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
           // Only diagnose BYOK/quota if the HTTP upgrade handshake itself failed while online;
@@ -724,13 +744,14 @@ async function ensureSessionReady() {
           if (!wsOpened && !isNormalOrGoingAway && isOnline) {
             diagnoseVoiceBYOK();
           }
-          reject(new Error(t('voice.wsClosed')));
+          settleConnectError(new Error(t('voice.wsClosed')));
         } else if (liveState !== 'error') {
           setLiveState('idle');
         }
       }
     });
   });
+  connectPromise = pendingPromise;
 
   return connectPromise;
 }
@@ -854,9 +875,16 @@ export function stopVoiceSession() {
   stopMicCapture(true);
   flushPlayback();
   const prev = ws;
+  const cancel = cancelPendingConnect;
   ws = null;
   connectPromise = null;
+  cancelPendingConnect = null;
+  if (connectTimer) {
+    clearTimeout(connectTimer);
+    connectTimer = 0;
+  }
   clearPing();
+  if (cancel) cancel();
   if (prev) {
     if (prev.readyState === WebSocket.OPEN) {
       try { prev.send(JSON.stringify({ type: 'STOP' })); } catch {}

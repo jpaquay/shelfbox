@@ -799,6 +799,10 @@ function handleVoiceUIAction(action, payload = {}) {
 }
 
 export function resetUserState() {
+  if (activeRouteController) {
+    activeRouteController.abort();
+    activeRouteController = null;
+  }
   state.stats = null;
   state.quota = null;
   state.locations = [];

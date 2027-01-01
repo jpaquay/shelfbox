@@ -189,9 +189,17 @@ self.addEventListener('fetch', (event) => {
           const contentType = res.headers && typeof res.headers.get === 'function'
             ? String(res.headers.get('Content-Type') || '').toLowerCase()
             : '';
+          const contentDisp = res.headers && typeof res.headers.get === 'function'
+            ? String(res.headers.get('Content-Disposition') || '').toLowerCase()
+            : '';
           const isUnsafeApiType = contentType.includes('text/html')
             || contentType.includes('application/xhtml+xml')
-            || contentType.includes('image/svg+xml');
+            || contentType.includes('image/svg+xml')
+            || contentType.includes('text/xml')
+            || contentType.includes('application/xml')
+            || contentType.includes('javascript')
+            || contentType.includes('ecmascript')
+            || contentDisp.includes('attachment');
           if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && !isUnsafeApiType && reqGen === dataCacheGeneration) {
             const copy = res.clone();
             caches.open(DATA_CACHE)

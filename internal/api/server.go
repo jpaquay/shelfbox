@@ -288,7 +288,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				}
 				return apiKey, summaryModel
 			}
-			if s.Cfg.AuthMode == "firebase" {
+			if isFirebaseAuthMode(s.Cfg.AuthMode) {
 				if !auth.IsEmailVerified(ctx) {
 					return "", summaryModel
 				}
@@ -322,7 +322,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			if !s.ServerTarget.IsConfigured() {
 				return aiclient.Target{}, summaryModel
 			}
-			if s.Cfg.AuthMode == "firebase" {
+			if isFirebaseAuthMode(s.Cfg.AuthMode) {
 				if !auth.IsEmailVerified(ctx) {
 					return aiclient.Target{}, summaryModel
 				}
@@ -370,7 +370,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			return apiKey, source, commit, release, 0, "", ""
 		},
 		ReserveTarget: func(ctx context.Context, r *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
-			if s.Cfg.AuthMode == "firebase" && s.VoiceLimiter != nil {
+			if isFirebaseAuthMode(s.Cfg.AuthMode) && s.VoiceLimiter != nil {
 				uid := db.UserIDFromContext(ctx)
 				if uid == "" {
 					uid = db.DefaultUserID
@@ -401,7 +401,7 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			s.markUserKeyInvalidIfAuthError(ctx, keySource, err)
 		},
 		CheckRevoked: func(ctx context.Context) bool {
-			if s.Cfg.AuthMode != "firebase" {
+			if !isFirebaseAuthMode(s.Cfg.AuthMode) {
 				return false
 			}
 			uid := db.UserIDFromContext(ctx)
@@ -827,6 +827,10 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if strings.HasSuffix(strings.ToLower(path.Base(cleanPath)), ".go") {
+		http.NotFound(w, r)
+		return
+	}
 
 	serveIndex := func() {
 		if ent, ok := s.staticAssets["index.html"]; ok {
@@ -1074,6 +1078,10 @@ func (s *Server) isIDTokenRevoked(ctx context.Context, user *auth.User) bool {
 
 func isFirebaseAuthMode(mode string) bool {
 	return strings.EqualFold(strings.TrimSpace(mode), "firebase")
+}
+
+func isFirestoreBackend(backend string) bool {
+	return strings.EqualFold(strings.TrimSpace(backend), "firestore")
 }
 
 func isHTTPSURL(raw string) bool {
