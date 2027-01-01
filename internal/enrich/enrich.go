@@ -1370,18 +1370,26 @@ func isAlnumRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
+func isVolumeRangeSep(r rune) bool {
+	return r == '-' || r == '/' || r == '–' || r == '—'
+}
+
+func isVolumeQualSep(r rune) bool {
+	return unicode.IsSpace(r) || r == '-' || r == '–' || r == '—'
+}
+
 func hasVolumeLeftBoundary(runes []rune, start int) bool {
 	if start == 0 {
 		return true
 	}
 	prev := runes[start-1]
 	if !isAlnumRune(prev) {
-		// Reject second half of a range like "1-2", "1/2", "1 - 2", or "1 / 2" when matching "2".
+		// Reject second half of a range like "1-2", "1/2", "1–2", or "1 — 2" when matching "2".
 		p := start - 1
 		for p >= 0 && unicode.IsSpace(runes[p]) {
 			p--
 		}
-		if p >= 1 && (runes[p] == '-' || runes[p] == '/') {
+		if p >= 1 && isVolumeRangeSep(runes[p]) {
 			q := p - 1
 			for q >= 0 && unicode.IsSpace(runes[q]) {
 				q--
@@ -1421,7 +1429,7 @@ func hasVolumeRightBoundary(runes []rune, end int, rejectRangeOrQualifier bool) 
 		for p < len(runes) && unicode.IsSpace(runes[p]) {
 			p++
 		}
-		if p < len(runes) && (runes[p] == '-' || runes[p] == '/') {
+		if p < len(runes) && isVolumeRangeSep(runes[p]) {
 			q := p + 1
 			for q < len(runes) && unicode.IsSpace(runes[q]) {
 				q++
@@ -1430,10 +1438,10 @@ func hasVolumeRightBoundary(runes []rune, end int, rejectRangeOrQualifier bool) 
 				return false
 			}
 		}
-		// Reject "1 bis", "1-bis", "1 bis:", "1 ter)" etc. when searching specifically for plain "1".
+		// Reject "1 bis", "1-bis", "1–bis", "1 bis:", "1 ter)" etc. when searching specifically for plain "1".
 		restRunes := runes[end:]
 		ri := 0
-		for ri < len(restRunes) && (unicode.IsSpace(restRunes[ri]) || restRunes[ri] == '-') {
+		for ri < len(restRunes) && isVolumeQualSep(restRunes[ri]) {
 			ri++
 		}
 		rest := string(restRunes[ri:])

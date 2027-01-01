@@ -464,10 +464,15 @@ func isRetryableTileError(parentCtx context.Context, err error) bool {
 		strings.Contains(lower, "http 408") ||
 		strings.Contains(lower, "request timeout") ||
 		strings.Contains(lower, "status 429") ||
+		strings.Contains(lower, "http 429") ||
 		strings.Contains(lower, "status 503") ||
+		strings.Contains(lower, "http 503") ||
 		strings.Contains(lower, "status 502") ||
+		strings.Contains(lower, "http 502") ||
 		strings.Contains(lower, "status 504") ||
+		strings.Contains(lower, "http 504") ||
 		strings.Contains(lower, "status 500") ||
+		strings.Contains(lower, "http 500") ||
 		strings.Contains(lower, "too many requests") ||
 		strings.Contains(lower, "resource_exhausted") ||
 		strings.Contains(lower, "service unavailable") ||

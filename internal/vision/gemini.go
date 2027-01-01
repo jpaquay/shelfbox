@@ -728,23 +728,30 @@ func isSimpleFenceLang(s string) bool {
 // recoverTruncatedItems salvages complete JSON item objects from a truncated {"items": [...]} payload.
 func recoverTruncatedItems(raw string) ([]DetectedBook, bool) {
 	start := -1
-	if arrIdx := strings.Index(raw, `"items"`); arrIdx >= 0 {
-		pos := arrIdx + len(`"items"`)
+	const itemsKey = `"items"`
+	for searchFrom := 0; searchFrom < len(raw); {
+		rel := strings.Index(raw[searchFrom:], itemsKey)
+		if rel < 0 {
+			break
+		}
+		arrIdx := searchFrom + rel
+		pos := arrIdx + len(itemsKey)
 		for pos < len(raw) && isJSONSpace(raw[pos]) {
 			pos++
 		}
-		if pos >= len(raw) || raw[pos] != ':' {
-			return nil, false
-		}
-		pos++
-		for pos < len(raw) && isJSONSpace(raw[pos]) {
+		if pos < len(raw) && raw[pos] == ':' {
 			pos++
+			for pos < len(raw) && isJSONSpace(raw[pos]) {
+				pos++
+			}
+			if pos < len(raw) && raw[pos] == '[' {
+				start = pos + 1
+				break
+			}
 		}
-		if pos >= len(raw) || raw[pos] != '[' {
-			return nil, false
-		}
-		start = pos + 1
-	} else {
+		searchFrom = arrIdx + len(itemsKey)
+	}
+	if start < 0 {
 		trimmed := strings.TrimSpace(raw)
 		if !strings.HasPrefix(trimmed, "[") {
 			return nil, false
