@@ -81,16 +81,21 @@ type boundedReadCloser struct {
 	c         io.Closer
 	remaining int64
 	errMsg    string
+	exceeded  bool
 }
 
 func (b *boundedReadCloser) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if b.exceeded {
+		return 0, errors.New(b.errMsg)
+	}
 	if b.remaining <= 0 {
 		var probe [1]byte
 		n, err := b.r.Read(probe[:])
 		if n > 0 {
+			b.exceeded = true
 			return 0, errors.New(b.errMsg)
 		}
 		if err != nil {
@@ -307,12 +312,15 @@ func (l *LocalStore) Get(ctx context.Context, kind, filename string) ([]byte, st
 	}
 	defer root.Close()
 
-	f, _, err := openRegularFile(root, rel)
+	f, info, err := openRegularFile(root, rel)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
 
+	if info.Size() > maxBlobReadBytes {
+		return nil, "", fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBlobReadBytes+1))
 	if err != nil {
 		return nil, "", err
@@ -429,7 +437,7 @@ func (l *LocalStore) Exists(ctx context.Context, kind, filename string) bool {
 	if err := checkNoSymlinkComponents(root, rel); err != nil {
 		return false
 	}
-	info, err := root.Stat(rel)
+	info, err := root.Lstat(rel)
 	return err == nil && info.Mode().IsRegular() && info.Size() >= 60
 }
 

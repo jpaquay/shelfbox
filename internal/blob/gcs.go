@@ -205,6 +205,9 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 	if attrs == nil {
 		return BlobMeta{}, os.ErrNotExist
 	}
+	if attrs.Size > maxBlobReadBytes {
+		return BlobMeta{}, fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
+	}
 	etag := ""
 	if len(attrs.MD5) > 0 {
 		etag = hex.EncodeToString(attrs.MD5)
@@ -214,7 +217,7 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 		etag = strconv.FormatInt(attrs.Generation, 10)
 	}
 	return BlobMeta{
-		ContentType: attrs.ContentType,
+		ContentType: strings.TrimSpace(attrs.ContentType),
 		Size:        attrs.Size,
 		ETag:        etag,
 	}, nil
