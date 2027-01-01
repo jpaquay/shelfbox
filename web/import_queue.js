@@ -622,8 +622,13 @@ export function createOfflineQueue({
       clearedErr.code = 'QUEUE_CLEARED';
       throw clearedErr;
     }
-    const items = readLS().filter((it) => it.id !== entry.id);
-    items.push(entry);
+    const items = readLS();
+    const idx = items.findIndex((it) => it.id === entry.id);
+    if (idx >= 0) {
+      items[idx] = entry;
+    } else {
+      items.push(entry);
+    }
     writeLS(items);
     syncPendingFlag(items.length);
     return entry;
