@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/jpaquay/shelfbox/internal/db"
 )
@@ -179,7 +180,7 @@ func validateUID(uid string) bool {
 		return false
 	}
 	for _, r := range uid {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -454,12 +455,16 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 
 	now := v.now()
 	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
+	exactKids := make(map[string]bool, len(rawMap))
 	for rawKid, pemStr := range rawMap {
 		if len(rawKid) > maxJWTKidLen || hasControlChar(rawKid) {
 			continue
 		}
 		kid := strings.TrimSpace(rawKid)
 		if kid == "" {
+			continue
+		}
+		if rawKid != kid && exactKids[kid] {
 			continue
 		}
 		block, _ := pem.Decode([]byte(pemStr))
@@ -475,6 +480,9 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 		}
 		if pub, ok := cert.PublicKey.(*rsa.PublicKey); ok && pub.N != nil && pub.N.BitLen() >= 2048 {
 			parsed[kid] = pub
+			if rawKid == kid {
+				exactKids[kid] = true
+			}
 		}
 	}
 	if len(parsed) == 0 {
@@ -783,8 +791,21 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 	if r == nil || m == nil || m.configErr != nil || (isFirebaseMode(m.AuthMode) && len(m.secret) < MinSessionSecretBytes) {
 		return nil, 0, false, false
 	}
-	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" && len(c.Value) <= maxSessionTokenLen {
-		if u, iatNano, vErr := m.VerifyTokenWithIssuedAt(c.Value); vErr == nil {
+	var sessionCookieVal string
+	sessionCookieConflict := false
+	for _, c := range r.Cookies() {
+		if c.Name != SessionCookieName {
+			continue
+		}
+		if sessionCookieVal == "" {
+			sessionCookieVal = c.Value
+		} else if c.Value != "" && c.Value != sessionCookieVal {
+			sessionCookieConflict = true
+			break
+		}
+	}
+	if !sessionCookieConflict && sessionCookieVal != "" && len(sessionCookieVal) <= maxSessionTokenLen {
+		if u, iatNano, vErr := m.VerifyTokenWithIssuedAt(sessionCookieVal); vErr == nil {
 			if m.IsSessionRevoked != nil && m.IsSessionRevoked(r.Context(), u.UID, iatNano) {
 				// Revoked cookie; fall through in case a fresh Bearer token was supplied.
 			} else {
@@ -792,7 +813,7 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 			}
 		}
 	}
-	if authValues := r.Header.Values("Authorization"); len(authValues) == 1 {
+	if authValues := r.Header.Values("Authorization"); len(authValues) == 1 && !hasControlChar(authValues[0]) {
 		authHdr := strings.TrimSpace(authValues[0])
 		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "bearer ") {
 			raw := strings.TrimSpace(authHdr[7:])

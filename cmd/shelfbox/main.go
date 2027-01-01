@@ -113,7 +113,7 @@ func validateStartupConfig(cfg config.Config) error {
 
 func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler) *http.Server {
 	host := strings.TrimSpace(cfg.Host)
-	if host == "" || hasControlChar(cfg.Host) {
+	if host == "" || hasControlChar(cfg.Host) || strings.IndexFunc(host, unicode.IsSpace) >= 0 {
 		host = config.DefaultHost
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		if addr, err := netip.ParseAddr(host[1 : len(host)-1]); err == nil && addr.Is6() && !addr.Is4In6() {

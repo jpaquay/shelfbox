@@ -313,7 +313,7 @@ func Load() Config {
 			if hasControlChar(part) {
 				continue
 			}
-			if p := strings.TrimSpace(part); p != "" {
+			if p := strings.TrimSpace(part); p != "" && strings.IndexFunc(p, unicode.IsSpace) < 0 {
 				allowedOrigins = append(allowedOrigins, p)
 			}
 		}
@@ -434,7 +434,7 @@ func getEnvInt(key string, fallback, minVal, maxVal int) int {
 		return fallback
 	}
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || (minVal >= 0 && (strings.HasPrefix(s, "-") || strings.HasPrefix(s, "+"))) {
 		return fallback
 	}
 	v, err := strconv.Atoi(s)
@@ -556,8 +556,13 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		if !isValidEmailAddr(email) {
 			continue
 		}
-		scans, errS := strconv.Atoi(strings.TrimSpace(parts[1]))
-		voice, errV := strconv.Atoi(strings.TrimSpace(parts[2]))
+		rawScans := strings.TrimSpace(parts[1])
+		rawVoice := strings.TrimSpace(parts[2])
+		if strings.HasPrefix(rawScans, "-") || strings.HasPrefix(rawScans, "+") || strings.HasPrefix(rawVoice, "-") || strings.HasPrefix(rawVoice, "+") {
+			continue
+		}
+		scans, errS := strconv.Atoi(rawScans)
+		voice, errV := strconv.Atoi(rawVoice)
 		if errS != nil || errV != nil || scans < 0 || voice < 0 {
 			continue
 		}
@@ -569,7 +574,11 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		}
 		quick := min(max(defaultQuickScans, scans*5), 5000)
 		if len(parts) == 4 {
-			q, errQ := strconv.Atoi(strings.TrimSpace(parts[3]))
+			rawQuick := strings.TrimSpace(parts[3])
+			if strings.HasPrefix(rawQuick, "-") || strings.HasPrefix(rawQuick, "+") {
+				continue
+			}
+			q, errQ := strconv.Atoi(rawQuick)
 			if errQ != nil || q < 0 {
 				continue
 			}
