@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -179,8 +180,11 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 				return nil, errors.New("HTTP BaseURL must not contain control characters")
 			}
 			if trimmed := strings.TrimSpace(opt.BaseURL); trimmed != "" {
+				if strings.ContainsAny(trimmed, "?#") {
+					return nil, errors.New("HTTP BaseURL must be a valid http or https URL without userinfo, query, or fragment")
+				}
 				u, err := url.Parse(trimmed)
-				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(u.Host, "\\ \t") {
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || !isCleanURLHost(u.Host, u.Port()) {
 					return nil, errors.New("HTTP BaseURL must be a valid http or https URL without userinfo, query, or fragment")
 				}
 				opt.BaseURL = trimmed
@@ -405,6 +409,24 @@ func hasControlChar(s string) bool {
 		}
 	}
 	return false
+}
+
+func isCleanURLHost(host, port string) bool {
+	if strings.ContainsAny(host, `\%`) {
+		return false
+	}
+	for _, r := range host {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 func isCleanPathSegment(s string) bool {

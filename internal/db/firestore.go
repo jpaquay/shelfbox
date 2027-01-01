@@ -2595,18 +2595,11 @@ func (s *FirestoreStore) ConfirmScanCandidate(ctx context.Context, sessionID, ca
 // ConfirmScanCandidatesBatch updates all confirmed candidate documents via BulkWriter
 // and refreshes the parent scan session counts once at the end, avoiding O(N^2) reads.
 func (s *FirestoreStore) ConfirmScanCandidatesBatch(ctx context.Context, sessionID string, confirms []ScanCandidateConfirm) error {
+	if err := validateTenantAndDocKey(ctx, sessionID, "scan session ID"); err != nil {
+		return err
+	}
 	if len(confirms) == 0 {
 		return nil
-	}
-	uid := UserIDFromContext(ctx)
-	if uid == "" {
-		return ErrUnauthorized
-	}
-	if !isValidTenantUID(uid) {
-		return ErrInvalid
-	}
-	if !isValidFirestoreDocKey(sessionID) {
-		return fmt.Errorf("%w: invalid scan session ID", ErrInvalid)
 	}
 	for _, cf := range confirms {
 		if !isValidFirestoreDocKey(cf.CandidateID) {
@@ -2915,6 +2908,8 @@ func sanitizeCatalogCacheEntry(entry CatalogCacheEntry) (CatalogCacheEntry, stri
 		entry.CoverPath = ""
 		entry.CoverSourceURL = ""
 	}
+	entry.PublishedYear = cloneIntPtr(entry.PublishedYear)
+	entry.PageCount = cloneIntPtr(entry.PageCount)
 	entry.UpdatedAt = nowRFC3339()
 	return entry, key
 }
@@ -3011,6 +3006,13 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 	}
 	if !isValidFirestoreDocKey(key) {
 		return 0, false, fmt.Errorf("%w: invalid quota key", ErrInvalid)
+	}
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return 0, false, ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return 0, false, ErrInvalid
 	}
 	if s.client == nil {
 		return 0, false, errors.New("firestore client is nil")
