@@ -321,6 +321,27 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "enrichment disabled")
 		return
 	}
+	_, keySource, _, _, _, keyUnreadable := s.resolveGeminiConfigStatus(r.Context())
+	if keyUnreadable {
+		writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_UNREADABLE", "Your saved Gemini API key could not be decrypted. Please re-enter or remove it in Settings.")
+		return
+	}
+	if keySource == "settings" && s.Store != nil {
+		st, stErr := s.Store.GetSetting(r.Context(), settingGeminiKeyStatus)
+		if stErr != nil {
+			log.Printf("user key status read failed on enrich missing: %s", crypto.RedactSecrets(stErr.Error()))
+			writeCodeError(w, http.StatusServiceUnavailable, "QUOTA_UNAVAILABLE", "Quota service temporarily unavailable. Please try again shortly.")
+			return
+		}
+		if st == "invalid" {
+			writeCodeError(w, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings.")
+			return
+		}
+	}
+	if isFirebaseAuthMode(s.Cfg.AuthMode) && keySource != "settings" && !auth.IsEmailVerified(r.Context()) {
+		writeCodeError(w, http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Please verify your Google account email or connect your own AI Studio API key.")
+		return
+	}
 	if s.EnrichLimiter != nil {
 		keyID := db.UserIDFromContext(r.Context())
 		if keyID == "" || keyID == db.DefaultUserID {
@@ -346,11 +367,6 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	ids, err := s.Store.ListItemsNeedingEnrichment(r.Context(), limit)
 	if err != nil {
 		writeStoreError(w, err)
-		return
-	}
-	_, keySource, _, _, _ := s.resolveGeminiConfig(r.Context())
-	if isFirebaseAuthMode(s.Cfg.AuthMode) && keySource != "settings" && !auth.IsEmailVerified(r.Context()) {
-		writeCodeError(w, http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Please verify your Google account email or connect your own AI Studio API key.")
 		return
 	}
 	capped := len(ids) >= limit
