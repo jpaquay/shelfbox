@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -181,7 +180,7 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 			opt.Timeout = &t
 		}
 		if opt.ExtraBody != nil {
-			opt.ExtraBody = maps.Clone(opt.ExtraBody)
+			opt.ExtraBody = cloneExtraBodyMap(opt.ExtraBody, 0)
 		}
 		if opt.RetryOptions != nil {
 			// Copy before clamping so callers sharing RetryOptions across goroutines never race.
@@ -362,6 +361,43 @@ func isCleanPathSegment(s string) bool {
 		}
 	}
 	return true
+}
+
+const maxExtraBodyCloneDepth = 32
+
+func cloneExtraBodyMap(src map[string]any, depth int) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	if depth >= maxExtraBodyCloneDepth {
+		for k, v := range src {
+			dst[k] = v
+		}
+		return dst
+	}
+	for k, v := range src {
+		dst[k] = cloneExtraBodyValue(v, depth+1)
+	}
+	return dst
+}
+
+func cloneExtraBodyValue(v any, depth int) any {
+	if depth >= maxExtraBodyCloneDepth {
+		return v
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneExtraBodyMap(x, depth)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = cloneExtraBodyValue(item, depth+1)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func cleanModelID(model string) string {
