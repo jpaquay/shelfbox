@@ -310,9 +310,15 @@ func (s *SQLiteStore) ListScanSessions(ctx context.Context, limit int) ([]ScanSe
 
 // GetScanSession fetches a scan session and all its ordered candidates.
 func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSession, error) {
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var ss ScanSession
 	var triageRaw, progressRaw string
-	err := s.readDB.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT
 			id, image_path, image_mime, image_width, image_height,
 			COALESCE(default_location_id, ''), status, error_message, model_used,
@@ -339,7 +345,7 @@ func (s *SQLiteStore) GetScanSession(ctx context.Context, id string) (*ScanSessi
 	}
 	ss.ImageURL = "/api/scans/" + ss.ID + "/image"
 
-	rows, err := s.readDB.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT
 			id, session_id, position, box_ymin, box_xmin, box_ymax, box_xmax,
 			raw_spine_text, title, subtitle, series_name, volume_number,

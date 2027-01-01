@@ -53,10 +53,10 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	sqlDB.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA foreign_keys = ON;",
-		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA temp_store = MEMORY;",
 		"PRAGMA cache_size = -8000;",
 	}
@@ -613,7 +613,13 @@ func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	err := s.readDB.QueryRowContext(ctx, `
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return st, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	err = tx.QueryRowContext(ctx, `
 		SELECT
 			COUNT(*) AS total_items,
 			COALESCE(SUM(CASE WHEN item_type = 'book' AND reading_status != 'wishlist' THEN 1 ELSE 0 END), 0),
@@ -636,13 +642,13 @@ func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 
-	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&st.SeriesCount); err != nil {
 		return st, err
 	}
-	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM locations`).Scan(&st.LocationsCount); err != nil {
 		return st, err
 	}
-	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_sessions WHERE status = 'reviewing'`).Scan(&st.PendingScans); err != nil {
 		return st, err
 	}
 

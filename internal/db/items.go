@@ -616,6 +616,10 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	return s.queryItemsTx(ctx, tx, whereSQL, args, orderSQL, limit, offset)
+}
+
+func (s *SQLiteStore) queryItemsTx(ctx context.Context, tx *sql.Tx, whereSQL string, args []any, orderSQL string, limit, offset int) ([]Item, int, error) {
 
 	var total int
 	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM items i %s`, whereSQL)
@@ -835,9 +839,15 @@ func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
 
 // GetSeries returns a single series with its sorted items and missing-volume calculations.
 func (s *SQLiteStore) GetSeries(ctx context.Context, id string) (*Series, error) {
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var sr Series
 	var exp sql.NullInt64
-	err := s.readDB.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT id, name, item_type, publisher, expected_total, notes, created_at, updated_at
 		FROM series WHERE id = ?
 	`, id).Scan(&sr.ID, &sr.Name, &sr.ItemType, &sr.Publisher, &exp, &sr.Notes, &sr.CreatedAt, &sr.UpdatedAt)
@@ -855,9 +865,12 @@ func (s *SQLiteStore) GetSeries(ctx context.Context, id string) (*Series, error)
 	sr.WishlistVolumes = []int{}
 	sr.MissingVolumes = []int{}
 
-	if err := s.populateSeriesMetrics(ctx, &sr, true); err != nil {
+	orderSQL := "ORDER BY CASE WHEN i.series_name = '' THEN 1 ELSE 0 END, i.series_name COLLATE NOCASE ASC, COALESCE(i.volume_num_sort, 999999) ASC, i.title COLLATE NOCASE ASC, i.id ASC"
+	items, _, err := s.queryItemsTx(ctx, tx, "WHERE i.series_id = ?", []any{sr.ID}, orderSQL, MaxListItemsLimit, 0)
+	if err != nil {
 		return nil, err
 	}
+	computeSeriesMetrics(&sr, items, true)
 	return &sr, nil
 }
 
@@ -886,17 +899,4 @@ func (s *SQLiteStore) UpdateSeries(ctx context.Context, id, itemType, publisher 
 		return nil, ErrNotFound
 	}
 	return s.GetSeries(ctx, id)
-}
-
-func (s *SQLiteStore) populateSeriesMetrics(ctx context.Context, sr *Series, includeItems bool) error {
-	items, _, err := s.ListItems(ctx, ItemFilter{
-		SeriesID: sr.ID,
-		Sort:     "series_asc",
-		Limit:    MaxListItemsLimit,
-	})
-	if err != nil {
-		return err
-	}
-	computeSeriesMetrics(sr, items, includeItems)
-	return nil
 }

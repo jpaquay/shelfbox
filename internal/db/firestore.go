@@ -338,6 +338,16 @@ func fsDocToCandidate(d fsScanCandidateDoc) ScanCandidate {
 }
 
 func (s *FirestoreStore) GetSetting(ctx context.Context, key string) (string, error) {
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return "", ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return "", ErrInvalid
+	}
+	if !isValidFirestoreDocKey(key) {
+		return "", fmt.Errorf("%w: invalid setting key", ErrInvalid)
+	}
 	c, err := s.col(ctx, "settings")
 	if err != nil {
 		return "", err
@@ -359,6 +369,16 @@ func (s *FirestoreStore) GetSetting(ctx context.Context, key string) (string, er
 }
 
 func (s *FirestoreStore) SetSetting(ctx context.Context, key, value string) error {
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return ErrInvalid
+	}
+	if !isValidFirestoreDocKey(key) {
+		return fmt.Errorf("%w: invalid setting key", ErrInvalid)
+	}
 	c, err := s.col(ctx, "settings")
 	if err != nil {
 		return err
@@ -2457,6 +2477,21 @@ func (s *FirestoreStore) ConfirmScanCandidatesBatch(ctx context.Context, session
 	if len(confirms) == 0 {
 		return nil
 	}
+	uid := UserIDFromContext(ctx)
+	if uid == "" {
+		return ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return ErrInvalid
+	}
+	if !isValidFirestoreDocKey(sessionID) {
+		return fmt.Errorf("%w: invalid scan session ID", ErrInvalid)
+	}
+	for _, cf := range confirms {
+		if !isValidFirestoreDocKey(cf.CandidateID) {
+			return fmt.Errorf("%w: invalid scan candidate ID", ErrInvalid)
+		}
+	}
 	c, err := s.col(ctx, "scan_sessions")
 	if err != nil {
 		return err
@@ -2522,7 +2557,9 @@ func (s *FirestoreStore) ConfirmScanCandidatesBatch(ctx context.Context, session
 		}
 		return firstErr
 	}
-	return s.refreshScanSessionStatus(ctx, sessionID)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	return s.refreshScanSessionStatus(refreshCtx, sessionID)
 }
 
 func mapBatchConfirmJobError(jErr error) error {
