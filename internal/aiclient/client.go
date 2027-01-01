@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
+	"unicode"
 
 	"google.golang.org/genai"
 )
@@ -271,6 +273,9 @@ func (t Target) LiveEndpoint() string {
 // ("projects/{project}/locations/{location}/publishers/google/models/{model}" for Vertex AI,
 // "models/{model}" for AI Studio).
 func (t Target) ModelResource(model string) string {
+	if hasControlChar(model) {
+		return ""
+	}
 	if t.IsVertex() {
 		return VertexModelResource(t.Project, t.EffectiveLocation(), model)
 	}
@@ -318,6 +323,9 @@ func isValidVertexLocation(loc string) bool {
 // VertexModelResource returns the full Vertex AI publisher model resource name:
 // "projects/{project}/locations/{location}/publishers/google/models/{model}".
 func VertexModelResource(project, location, model string) string {
+	if hasControlChar(project) || hasControlChar(location) || hasControlChar(model) {
+		return ""
+	}
 	proj := strings.TrimSpace(project)
 	loc := strings.TrimSpace(location)
 	if loc == "" {
@@ -351,12 +359,21 @@ func VertexModelResource(project, location, model string) string {
 	return fmt.Sprintf("projects/%s/locations/%s/publishers/google/models/%s", proj, loc, m)
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func isCleanPathSegment(s string) bool {
-	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\?#") {
+	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\?#`) {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -389,12 +406,20 @@ func cloneExtraBodyValue(v any, depth int) any {
 	switch x := v.(type) {
 	case map[string]any:
 		return cloneExtraBodyMap(x, depth)
+	case map[string]string:
+		return maps.Clone(x)
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
 			out[i] = cloneExtraBodyValue(item, depth+1)
 		}
 		return out
+	case []string:
+		return slices.Clone(x)
+	case []int:
+		return slices.Clone(x)
+	case []float64:
+		return slices.Clone(x)
 	default:
 		return v
 	}

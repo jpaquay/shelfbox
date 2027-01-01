@@ -33,6 +33,9 @@ func Open(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
@@ -299,6 +302,27 @@ func validateSQLiteFilePath(p string) (string, error) {
 	return cleaned, nil
 }
 
+func isActiveSQLitePath(dbPath, cleanDest string) bool {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+		return false
+	}
+	absDB, err1 := filepath.Abs(dbPath)
+	absDest, err2 := filepath.Abs(cleanDest)
+	if err1 == nil && err2 == nil {
+		for _, p := range []string{absDB, absDB + "-wal", absDB + "-shm", absDB + "-journal"} {
+			if absDest == p {
+				return true
+			}
+			if dbInfo, e1 := os.Stat(p); e1 == nil {
+				if destInfo, e2 := os.Lstat(absDest); e2 == nil && os.SameFile(dbInfo, destInfo) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // BackupTo writes a consistent snapshot of the SQLite database using VACUUM INTO
 // via a unique temporary file in the destination directory and atomic rename.
 func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
@@ -308,9 +332,15 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, destPath string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cleanDest, err := validateSQLiteFilePath(destPath)
 	if err != nil {
 		return fmt.Errorf("%w: invalid backup destination path", ErrInvalid)
+	}
+	if isActiveSQLitePath(s.dbPath, cleanDest) {
+		return fmt.Errorf("%w: backup destination must not overwrite the active database", ErrInvalid)
 	}
 	if info, err := os.Lstat(cleanDest); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
@@ -353,6 +383,9 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cleanPath, err := validateSQLiteFilePath(dbPath)
 	if err != nil {
 		return fmt.Errorf("%w: invalid sqlite file path", ErrInvalid)
@@ -379,10 +412,18 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 	if _, err := tmpDB.ExecContext(ctx, `PRAGMA secure_delete = ON;`); err != nil {
 		return err
 	}
+	tx, err := tmpDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, k := range keys {
-		if _, err := tmpDB.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, k); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, k); err != nil {
 			return err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	if _, err := tmpDB.ExecContext(ctx, `VACUUM;`); err != nil {
 		return err
