@@ -110,6 +110,27 @@ func validateStartupConfig(cfg config.Config) error {
 	if gcsBucket := strings.TrimSpace(cfg.GCSBucket); gcsBucket != "" && strings.IndexFunc(gcsBucket, unicode.IsSpace) >= 0 {
 		return errors.New("GCS_BUCKET contains invalid whitespace")
 	}
+	if hasControlChar(cfg.FirestoreProjectID) {
+		return errors.New("FIRESTORE_PROJECT_ID contains invalid control characters")
+	}
+	if projID := strings.TrimSpace(cfg.FirestoreProjectID); projID != "" && strings.IndexFunc(projID, unicode.IsSpace) >= 0 {
+		return errors.New("FIRESTORE_PROJECT_ID contains invalid whitespace")
+	}
+	if hasControlChar(cfg.FirestoreDatabaseID) {
+		return errors.New("FIRESTORE_DATABASE_ID contains invalid control characters")
+	}
+	if dbID := strings.TrimSpace(cfg.FirestoreDatabaseID); dbID != "" && strings.IndexFunc(dbID, unicode.IsSpace) >= 0 {
+		return errors.New("FIRESTORE_DATABASE_ID contains invalid whitespace")
+	}
+	if hasControlChar(cfg.GeminiAPIKey) {
+		return errors.New("GEMINI_API_KEY contains invalid control characters")
+	}
+	if hasControlChar(cfg.DataDir) {
+		return errors.New("DATA_DIR contains invalid control characters")
+	}
+	if hasControlChar(cfg.DBPath) {
+		return errors.New("DB_PATH contains invalid control characters")
+	}
 	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
 		return vErr
