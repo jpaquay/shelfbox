@@ -469,11 +469,11 @@ func (g *GeminiAnalyzer) IdentifySingleItemDetailed(ctx context.Context, imageBy
 	payloadBytes, payloadMime := downscaleForPass01(img, normBytes, normMime, maxSide)
 	prompt := buildSingleItemPrompt(triage)
 	book, err := g.runSingleItemPass(ctx, prompt, payloadBytes, payloadMime, apiKey, readerModel, res, maxOut)
-	if err != nil && isNonRetryableVisionAuthErr(err) {
-		return &SingleItemResult{Triage: triage}, err
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return &SingleItemResult{Triage: triage}, ctxErr
+	}
+	if err != nil && isNonRetryableVisionAuthErr(err) {
+		return &SingleItemResult{Triage: triage}, err
 	}
 
 	if (err != nil || !usableSingleBook(book)) && readerModel != escalationModel {
