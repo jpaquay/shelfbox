@@ -551,6 +551,9 @@ func DeduplicateRoutedDetections(items []RoutedDetection) []RoutedDetection {
 		for _, k := range keys {
 			keyToIdx[k] = idx
 		}
+		if len(item.Warnings) > 0 {
+			item.Warnings = append([]string(nil), item.Warnings...)
+		}
 		out = append(out, item)
 		outMeta = append(outMeta, im)
 	}
