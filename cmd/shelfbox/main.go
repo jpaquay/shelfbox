@@ -96,11 +96,11 @@ func validateStartupConfig(cfg config.Config) error {
 
 func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler) *http.Server {
 	host := strings.TrimSpace(cfg.Host)
-	if host == "" || hasControlChar(host) {
+	if host == "" || hasControlChar(cfg.Host) {
 		host = config.DefaultHost
 	}
 	port := strings.TrimSpace(cfg.Port)
-	if !isValidPort(port) {
+	if hasControlChar(cfg.Port) || !isValidPort(port) {
 		port = config.DefaultPort
 	}
 	if ctx == nil {

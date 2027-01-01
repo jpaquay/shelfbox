@@ -577,6 +577,10 @@ function clearPing() {
 
 async function ensureSessionReady() {
   await refreshVoiceStatus();
+  const auth = getAuthState();
+  if (auth.auth_mode === 'firebase' && !auth.authenticated) {
+    throw new Error(t('voice.keyMissing'));
+  }
   if (!voiceStatus.enabled) {
     throw new Error(t('voice.keyMissing'));
   }
@@ -862,6 +866,22 @@ export function stopVoiceSession() {
     }
   }
   setLiveState('idle');
+}
+
+export function resetVoiceState() {
+  transcriptLines = [];
+  currentUserText = '';
+  currentModelText = '';
+  renderTranscripts();
+  const row = document.getElementById('voice-action-row');
+  if (row) {
+    row.hidden = true;
+    row.innerHTML = '';
+  }
+  const quotaBar = document.getElementById('voice-quota-bar');
+  if (quotaBar) {
+    quotaBar.innerHTML = '';
+  }
 }
 
 export function initVoice(onUIAction) {

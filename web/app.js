@@ -67,6 +67,7 @@ function loadImportModule() {
 export function url(path) {
   if (!path) return '';
   const raw = String(path).trim();
+  if (/[\x00-\x1f\x7f]/.test(raw)) return '';
   if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
   // Strip ASCII control/whitespace chars before scheme check to block obfuscated schemes (e.g. java\tscript:).
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw.replace(/[\x00-\x20\x7f]/g, ''))) return '';
@@ -90,7 +91,11 @@ export function coverImgUrl(item) {
   // Preserve server-supplied cache-busting version query param (?v=...) if already present.
   if (/[?&]v=/.test(base)) return base;
   const v = item.updated_at ? String(item.updated_at) : '';
-  return v ? `${base}${base.includes('?') ? '&' : '?'}v=${encodeURIComponent(v)}` : base;
+  if (!v) return base;
+  const hashIdx = base.indexOf('#');
+  const main = hashIdx >= 0 ? base.slice(0, hashIdx) : base;
+  const frag = hashIdx >= 0 ? base.slice(hashIdx) : '';
+  return `${main}${main.includes('?') ? '&' : '?'}v=${encodeURIComponent(v)}${frag}`;
 }
 
 export function safeColor(raw, fallback = '#f59e0b') {
@@ -220,12 +225,14 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
       finish(false);
     };
     const onKeyDown = (e) => trapDialogTab(e, modal);
+    const onClose = () => finish(false);
     const finish = (val) => {
       if (settled) return;
       settled = true;
       modal.removeEventListener('click', onBackdropClick);
       modal.removeEventListener('cancel', onCancel);
       modal.removeEventListener('keydown', onKeyDown);
+      modal.removeEventListener('close', onClose);
       try {
         if (modal.open) modal.close();
       } catch {
@@ -252,6 +259,7 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, dange
     modal.addEventListener('click', onBackdropClick);
     modal.addEventListener('cancel', onCancel);
     modal.addEventListener('keydown', onKeyDown);
+    modal.addEventListener('close', onClose);
     body.querySelector('#btn-confirm-close')?.addEventListener('click', () => finish(false), { once: true });
     body.querySelector('#btn-confirm-cancel')?.addEventListener('click', () => finish(false), { once: true });
     body.querySelector('#btn-confirm-ok')?.addEventListener('click', () => finish(true), { once: true });
@@ -755,31 +763,35 @@ function handleVoiceUIAction(action, payload = {}) {
       }
       break;
     }
-    case 'filter_collection':
+    case 'filter_collection': {
+      const asStr = (v) => (typeof v === 'string' ? v : '');
       state.collectionFilter = {
         ...state.collectionFilter,
-        q: data.q || '',
-        location_id: data.location_id || '',
-        label_id: data.label_id || '',
-        item_type: data.item_type || '',
-        reading_status: data.reading_status || '',
-        cover_status: data.cover_status || '',
-        loaned: data.loaned || '',
-        series_id: data.series_id || '',
-        sort: data.sort || state.collectionFilter.sort,
+        q: asStr(data.q),
+        location_id: asStr(data.location_id),
+        label_id: asStr(data.label_id),
+        item_type: asStr(data.item_type),
+        reading_status: asStr(data.reading_status),
+        cover_status: asStr(data.cover_status),
+        loaned: asStr(data.loaned),
+        series_id: asStr(data.series_id),
+        sort: asStr(data.sort) || state.collectionFilter.sort,
         offset: 0,
       };
       navigate('#/collection');
       break;
+    }
     case 'open_item':
-      if (data.item_id) openItemDetail(data.item_id);
+      if (typeof data.item_id === 'string' && data.item_id.trim()) openItemDetail(data.item_id.trim());
       break;
     case 'open_quick_add':
       openQuickAdd(data);
       break;
-    case 'set_theme':
-      setTheme(data.theme || 'toggle');
+    case 'set_theme': {
+      const theme = data.theme === 'light' || data.theme === 'dark' || data.theme === 'system' ? data.theme : 'toggle';
+      setTheme(theme);
       break;
+    }
     case 'refresh':
       route();
       break;
@@ -1071,7 +1083,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       clearLocalAuthState();
       if (voiceModulePromise) {
-        loadVoiceModule().then((m) => m.stopVoiceSession()).catch(() => {});
+        loadVoiceModule().then((m) => {
+          m.stopVoiceSession();
+          m.resetVoiceState?.();
+        }).catch(() => {});
       }
       resetUserState();
       await clearOfflineUserCache();

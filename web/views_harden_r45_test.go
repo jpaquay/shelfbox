@@ -139,7 +139,7 @@ export const isAbortError = (e) => Boolean(e && e.name === 'AbortError');
 export const confirmDialog = async () => true;
 export const withSubmitLock = async (_t, fn) => fn();
 `,
-		"auth.js":        `export const isDemoMode = () => false;`,
+		"auth.js":        `export const clearLocalAuthState = () => {}; export const getAuthState = () => ({ auth_mode: 'none', authenticated: true }); export const isDemoMode = () => false;`,
 		"byok_wizard.js": `export const openByokWizard = () => {}; export const renderQuotaPill = () => '';`,
 		"i18n.js":        `export const t = (k) => k; export const tHtml = (k) => k; export const tItemType = (k) => k; export const tConfidence = (k) => k; export const tScanStatus = (k) => k;`,
 	}

@@ -179,7 +179,10 @@ self.addEventListener('fetch', (event) => {
             clearAllDataCaches().catch(() => {});
             return res;
           }
-          if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && reqGen === dataCacheGeneration) {
+          const contentType = res.headers && typeof res.headers.get === 'function'
+            ? String(res.headers.get('Content-Type') || '').toLowerCase()
+            : '';
+          if (res.ok && res.status === 200 && !res.redirected && res.type === 'basic' && !contentType.includes('text/html') && reqGen === dataCacheGeneration) {
             const copy = res.clone();
             caches.open(DATA_CACHE)
               .then((cache) => {

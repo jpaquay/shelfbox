@@ -654,9 +654,15 @@ export function createOfflineQueue({
       sizeErr.code = 'IMPORT_TOO_LARGE';
       throw sizeErr;
     }
+    const gen = queueGeneration;
     const uid = String(ownerUid || '');
     const signature = stableSignature(payload);
     const allExisting = await list();
+    if (gen !== queueGeneration) {
+      const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+      clearedErr.code = 'QUEUE_CLEARED';
+      throw clearedErr;
+    }
     const existing = uid ? allExisting.filter((it) => String(it.ownerUid || '') === uid) : allExisting;
     const dup = existing.find((it) => it.signature === signature && it.status !== 'failed');
     if (dup) {
