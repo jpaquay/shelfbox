@@ -59,6 +59,9 @@ type authFromBearerContextKey struct{}
 
 // WithAuthFromBearer records whether the request was authenticated via a Bearer ID token.
 func WithAuthFromBearer(ctx context.Context, fromBearer bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, authFromBearerContextKey{}, fromBearer)
 }
 
@@ -73,11 +76,17 @@ func AuthFromBearerFromContext(ctx context.Context) (fromBearer bool, ok bool) {
 
 // WithUser attaches User to ctx.
 func WithUser(ctx context.Context, u *User) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, authUserContextKey{}, u)
 }
 
 // WithSessionIssuedAt attaches the session issuance timestamp (Unix nanoseconds) to ctx.
 func WithSessionIssuedAt(ctx context.Context, issuedAtNano int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, sessionIssuedAtContextKey{}, issuedAtNano)
 }
 

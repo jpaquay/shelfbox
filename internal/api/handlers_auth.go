@@ -125,6 +125,10 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if s == nil {
+		writeError(w, http.StatusServiceUnavailable, "authentication unavailable")
+		return
+	}
 	if s.Cfg.AuthMode == "firebase" && s.Store != nil {
 		user := auth.UserFromContext(r.Context())
 		if user == nil && s.Auth != nil {
@@ -134,6 +138,10 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		}
 		if user != nil && user.UID != "" {
 			uCtx := db.WithUserID(r.Context(), user.UID)
+			// Serialize per-UID read-modify-write so concurrent logouts cannot regress
+			// the revocation watermark. Lock order: revocationLock -> revocationCacheMu.
+			revMu := s.revocationLock(user.UID)
+			revMu.Lock()
 			revokedAfter := time.Now().UnixNano()
 			if prevRaw, gErr := s.Store.GetSetting(uCtx, settingSessionRevokedAfter); gErr == nil {
 				if prev, pErr := strconv.ParseInt(strings.TrimSpace(prevRaw), 10, 64); pErr == nil && prev >= revokedAfter {
@@ -144,12 +152,16 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			if err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10)); err != nil {
+			err := s.Store.SetSetting(uCtx, settingSessionRevokedAfter, strconv.FormatInt(revokedAfter, 10))
+			if err == nil {
+				s.invalidateRevocationCache(user.UID)
+			}
+			revMu.Unlock()
+			if err != nil {
 				log.Printf("auth logout session revocation persist failed: %v", crypto.RedactSecrets(err.Error()))
 				writeError(w, http.StatusServiceUnavailable, "failed to revoke session")
 				return
 			}
-			s.invalidateRevocationCache(user.UID)
 		}
 	}
 	if s.Auth != nil {

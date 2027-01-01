@@ -212,15 +212,19 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 	filename := sess.ID + ext
 	if err := s.Blobs.Put(r.Context(), blob.KindScans, filename, imageBytes, mimeType); err != nil {
 		log.Printf("scan blob put failed for session %s: %v", sess.ID, crypto.RedactSecrets(err.Error()))
-		_, _ = s.Store.DeleteScanSession(r.Context(), sess.ID)
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_, _ = s.Store.DeleteScanSession(cleanupCtx, sess.ID)
+		cancelCleanup()
 		writeError(w, http.StatusInternalServerError, "failed to store scan image")
 		return
 	}
 
 	// Update stored image filename
 	if err := s.Store.SetScanImagePath(r.Context(), sess.ID, filename); err != nil {
-		_ = s.Blobs.Delete(r.Context(), blob.KindScans, filename)
-		_, _ = s.Store.DeleteScanSession(r.Context(), sess.ID)
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_ = s.Blobs.Delete(cleanupCtx, blob.KindScans, filename)
+		_, _ = s.Store.DeleteScanSession(cleanupCtx, sess.ID)
+		cancelCleanup()
 		writeStoreError(w, err)
 		return
 	}
@@ -891,7 +895,9 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if err := s.Store.ConfirmScanCandidate(r.Context(), sid, cand.ID, item.ID, in); err != nil {
-			_ = s.Store.DeleteItem(r.Context(), item.ID)
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_ = s.Store.DeleteItem(cleanupCtx, item.ID)
+			cancelCleanup()
 			continue
 		}
 		if s.Enrich != nil {
@@ -902,9 +908,11 @@ func (s *Server) handleConfirmBatch(w http.ResponseWriter, r *http.Request) {
 	if hasBatchStore && len(batchConfirms) > 0 {
 		bs := s.Store.(db.BatchScanStore)
 		if err := bs.ConfirmScanCandidatesBatch(r.Context(), sid, batchConfirms); err != nil {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			for _, it := range createdItems {
-				_ = s.Store.DeleteItem(r.Context(), it.ID)
+				_ = s.Store.DeleteItem(cleanupCtx, it.ID)
 			}
+			cancelCleanup()
 			writeStoreError(w, err)
 			return
 		}
