@@ -36,7 +36,7 @@ var (
 	geminiKeyRedactRe       = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
 	oauthTokenRedactRe      = regexp.MustCompile(`ya29\.[A-Za-z0-9_.-]{16,}`)
 	refreshTokenRedactRe    = regexp.MustCompile(`1//[A-Za-z0-9_-]{20,}`)
-	bearerRedactRe          = regexp.MustCompile(`(?i)\bBearer(?:\s+|%20)+[A-Za-z0-9._~+/-]{16,}=*`)
+	bearerRedactRe          = regexp.MustCompile(`(?i)\bBearer(?:\s+|%20|\+)+(?:[A-Za-z0-9._~+/-]|%2[bf]){16,}(?:=|%3d)*`)
 	jwtRedactRe             = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 	sessionCookieRedactRe   = regexp.MustCompile(`(?i)\bshelfbox_session(?:=|%3d)[^;\s,"'&]+`)
 	pemKeyRedactRe          = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)

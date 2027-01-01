@@ -101,8 +101,13 @@ func putFileAtomicAt(ctx context.Context, dataDir, rel string, data []byte) erro
 		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
 			return &os.PathError{Op: "rename", Path: rel, Err: syscall.EISDIR}
 		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			return errors.New("blob is not a regular file")
+		}
 	} else if errors.Is(pErr, syscall.ELOOP) {
 		return errors.New("blob path contains symlink")
+	} else if errors.Is(pErr, syscall.ENXIO) {
+		return errors.New("blob is not a regular file")
 	}
 
 	suffix, err := randomTempSuffix()
@@ -179,6 +184,9 @@ func removeRegularFileAt(dataDir, rel string) error {
 		}
 		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
 			return &os.PathError{Op: "unlinkat", Path: rel, Err: syscall.EISDIR}
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			return errors.New("blob is not a regular file")
 		}
 	}
 
