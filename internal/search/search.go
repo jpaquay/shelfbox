@@ -100,15 +100,27 @@ func parseMatchTokens(queryString string) (posTokens, negTokens []string) {
 	if len(rawTokens) == 0 {
 		return nil, nil
 	}
-	if len(rawTokens) > MaxQueryTokens {
-		rawTokens = rawTokens[:MaxQueryTokens]
-	}
 
+	seenPos := make(map[string]struct{}, min(len(rawTokens), MaxQueryTokens))
+	seenNeg := make(map[string]struct{}, min(len(rawTokens), MaxQueryTokens))
 	for _, t := range rawTokens {
+		if len(posTokens)+len(negTokens) >= MaxQueryTokens {
+			break
+		}
 		if strings.HasPrefix(t, "-") && len(t) > 1 {
-			negTokens = append(negTokens, strings.ToLower(strings.TrimPrefix(t, "-")))
+			tok := strings.ToLower(strings.TrimPrefix(t, "-"))
+			if _, ok := seenNeg[tok]; ok {
+				continue
+			}
+			seenNeg[tok] = struct{}{}
+			negTokens = append(negTokens, tok)
 		} else {
-			posTokens = append(posTokens, strings.ToLower(t))
+			tok := strings.ToLower(t)
+			if _, ok := seenPos[tok]; ok {
+				continue
+			}
+			seenPos[tok] = struct{}{}
+			posTokens = append(posTokens, tok)
 		}
 	}
 	return posTokens, negTokens
