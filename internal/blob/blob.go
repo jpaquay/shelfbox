@@ -261,13 +261,16 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	}
 	h := sha256.New()
 	_, _ = h.Write(hdr[:n])
-	restLimit := int64(maxBlobReadBytes - n)
-	copied, err := io.Copy(h, io.LimitReader(f, restLimit+1))
-	if err != nil {
-		return BlobMeta{}, err
-	}
-	if copied > restLimit {
-		return BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
+	var copied int64
+	if err == nil {
+		restLimit := int64(maxBlobReadBytes - n)
+		copied, err = io.Copy(h, io.LimitReader(f, restLimit+1))
+		if err != nil {
+			return BlobMeta{}, err
+		}
+		if copied > restLimit {
+			return BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
+		}
 	}
 	return BlobMeta{
 		ContentType: http.DetectContentType(hdr[:n]),

@@ -40,9 +40,9 @@ type Query struct {
 	Tags    []string
 }
 
-// normalizeQuery skips leading whitespace and invalid UTF-8 byte runs without allocating,
+// normalizeQuery skips leading whitespace, control characters, and invalid UTF-8 byte runs without allocating,
 // bounds the remaining slice to MaxQueryBytes without splitting a UTF-8 rune, and replaces
-// any remaining invalid UTF-8 sequences with spaces.
+// any remaining invalid UTF-8 sequences or control characters with spaces.
 func normalizeQuery(q string) string {
 	i := 0
 	for i < len(q) {
@@ -51,7 +51,7 @@ func normalizeQuery(q string) string {
 			i++
 			continue
 		}
-		if unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			i += size
 			continue
 		}
@@ -63,6 +63,14 @@ func normalizeQuery(q string) string {
 	}
 	q = truncateUTF8Bytes(q, MaxQueryBytes)
 	q = strings.ToValidUTF8(q, " ")
+	if strings.ContainsFunc(q, unicode.IsControl) {
+		q = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' '
+			}
+			return r
+		}, q)
+	}
 	return strings.TrimSpace(q)
 }
 
