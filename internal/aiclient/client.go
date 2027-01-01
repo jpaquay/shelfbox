@@ -178,6 +178,9 @@ func (t Target) ClientConfig(opts ...genai.HTTPOptions) (*genai.ClientConfig, er
 			opt.Headers = opt.Headers.Clone()
 		}
 		if opt.Timeout != nil {
+			if *opt.Timeout < 0 {
+				return nil, errors.New("HTTP timeout must be non-negative")
+			}
 			t := *opt.Timeout
 			opt.Timeout = &t
 		}
@@ -278,6 +281,9 @@ func (t Target) ModelResource(model string) string {
 	}
 	if t.IsVertex() {
 		return VertexModelResource(t.Project, t.EffectiveLocation(), model)
+	}
+	if !t.IsAIStudio() {
+		return ""
 	}
 	m := cleanModelID(model)
 	if !isCleanPathSegment(m) {
@@ -415,10 +421,42 @@ func cloneExtraBodyValue(v any, depth int) any {
 		return maps.Clone(x)
 	case map[string]bool:
 		return maps.Clone(x)
+	case map[string][]string:
+		out := make(map[string][]string, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]any:
+		out := make(map[string][]any, len(x))
+		for k, s := range x {
+			if s == nil {
+				out[k] = nil
+				continue
+			}
+			cp := make([]any, len(s))
+			for i, item := range s {
+				cp[i] = cloneExtraBodyValue(item, depth+1)
+			}
+			out[k] = cp
+		}
+		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
 			out[i] = cloneExtraBodyValue(item, depth+1)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, m := range x {
+			out[i] = cloneExtraBodyMap(m, depth+1)
+		}
+		return out
+	case []map[string]string:
+		out := make([]map[string]string, len(x))
+		for i, m := range x {
+			out[i] = maps.Clone(m)
 		}
 		return out
 	case []string:

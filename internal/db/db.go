@@ -467,6 +467,10 @@ func StripSettingFromSQLiteFile(ctx context.Context, dbPath string, keys ...stri
 	if _, err := tmpDB.ExecContext(ctx, `VACUUM;`); err != nil {
 		return err
 	}
+	// Truncate any WAL sidecar so deleted secret frames cannot linger in -wal.
+	if _, err := tmpDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -574,6 +578,9 @@ func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error
 	if s == nil || s.readDB == nil {
 		return "", fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var val string
 	err := s.readDB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
 	if err == sql.ErrNoRows {
@@ -587,6 +594,9 @@ func (s *SQLiteStore) SetSetting(ctx context.Context, key, value string) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		key, value,
@@ -599,6 +609,9 @@ func (s *SQLiteStore) GetStats(ctx context.Context) (Stats, error) {
 	var st Stats
 	if s == nil || s.readDB == nil {
 		return st, fmt.Errorf("%w: sqlite store not initialized", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT
