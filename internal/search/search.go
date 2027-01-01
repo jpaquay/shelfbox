@@ -81,7 +81,10 @@ func normalizeQuery(q string) string {
 			return r
 		}, q)
 	}
-	return strings.TrimSpace(q)
+	q = strings.TrimSpace(q)
+	return strings.TrimRightFunc(q, func(r rune) bool {
+		return r == ' ' || r == '\u200c' || r == '\u200d'
+	})
 }
 
 // Tokenize normalizes and tokenizes a search query string into bounded valid UTF-8 tokens.
@@ -136,9 +139,9 @@ func parseMatchTokens(queryString string) (posTokens, negTokens []string) {
 		}
 		if strings.HasPrefix(t, "-") && len(t) > 1 {
 			tok := strings.Trim(strings.ToLower(strings.TrimPrefix(t, "-")), "\u200c\u200d")
-			// Ignore pure multi-hyphen separators (e.g. "--", "---") and joiner-only negations
-			// so they do not exclude unrelated items or consume MaxQueryTokens budget.
-			if tok == "" || strings.TrimLeft(tok, "-") == "" {
+			// Ignore pure multi-hyphen/joiner separators (e.g. "--", "---", "-\u200c-\u200d-")
+			// and joiner-only negations so they do not exclude unrelated items or consume MaxQueryTokens budget.
+			if tok == "" || strings.Trim(tok, "-\u200c\u200d") == "" {
 				continue
 			}
 			if _, ok := seenNeg[tok]; ok {

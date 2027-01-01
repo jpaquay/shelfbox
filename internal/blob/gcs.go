@@ -33,7 +33,7 @@ func isValidBucketName(name string) bool {
 	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") {
 		return false
 	}
-	if strings.ContainsAny(name, `/\?#@%&;`) {
+	if strings.ContainsAny(name, `/\?#@%&;:=`) {
 		return false
 	}
 	for _, r := range name {
