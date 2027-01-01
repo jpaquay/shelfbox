@@ -767,14 +767,16 @@ function renderVoiceQuotaBar(quota) {
     const head = dock.querySelector('.voice-dock-head');
     head?.insertAdjacentElement('afterend', bar);
   }
-  const needsBtn = (!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || quota.user_key_status === 'invalid';
+  const keyNeedsFix = quota.user_key_status === 'invalid' || quota.user_key_status === 'unreadable';
+  const keyFixReason = quota.user_key_status === 'unreadable' ? 'USER_KEY_UNREADABLE' : 'USER_KEY_INVALID';
+  const needsBtn = (!quota.has_user_key && !(quota.unlimited && quota.server_key_available)) || keyNeedsFix;
   bar.innerHTML = `
     ${renderQuotaPill(quota)}
-    ${needsBtn ? `<button type="button" class="btn btn-sm btn-secondary voice-byok-btn" id="voice-byok-btn">${esc(quota.user_key_status === 'invalid' ? t('voice.fixKey') : t('voice.connectKey'))}</button>` : ''}
+    ${needsBtn ? `<button type="button" class="btn btn-sm btn-secondary voice-byok-btn" id="voice-byok-btn">${esc(keyNeedsFix ? t('voice.fixKey') : t('voice.connectKey'))}</button>` : ''}
   `;
   bar.querySelector('#voice-byok-btn')?.addEventListener('click', () => {
-    const r = quota.user_key_status === 'invalid'
-      ? 'USER_KEY_INVALID'
+    const r = keyNeedsFix
+      ? keyFixReason
       : (!quota.has_user_key && !quota.unlimited && quota.starter_voice_limit > 0 && quota.starter_voice_used >= quota.starter_voice_limit ? 'STARTER_QUOTA_EXCEEDED' : '');
     openByokWizard({ reason: r, onConnected: () => refreshVoiceStatus() });
   });
@@ -787,7 +789,9 @@ async function diagnoseVoiceBYOK() {
     const q = settings.quota || {};
     state.quota = q;
     renderVoiceQuotaBar(q);
-    if (q.user_key_status === 'invalid') {
+    if (q.user_key_status === 'unreadable') {
+      openByokWizard({ reason: 'USER_KEY_UNREADABLE', onConnected: () => refreshVoiceStatus() });
+    } else if (q.user_key_status === 'invalid') {
       openByokWizard({ reason: 'USER_KEY_INVALID', onConnected: () => refreshVoiceStatus() });
     } else if (!q.has_user_key && !q.unlimited && q.server_key_available && q.starter_voice_limit > 0 && q.starter_voice_used >= q.starter_voice_limit) {
       openByokWizard({ reason: 'STARTER_QUOTA_EXCEEDED', onConnected: () => refreshVoiceStatus() });

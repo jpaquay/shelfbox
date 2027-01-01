@@ -157,7 +157,7 @@ export async function initAuth() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id_token: idToken }),
         });
-        if (!isPlainObject(sessionResp)) {
+        if (!isPlainObject(sessionResp) || sessionResp.authenticated !== true) {
           throw new Error('Malformed /api/auth/session response');
         }
         authState.authenticated = true;
@@ -228,7 +228,7 @@ export async function signInWithGoogle() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id_token: idToken }),
     });
-    if (!isPlainObject(sessionResp)) {
+    if (!isPlainObject(sessionResp) || sessionResp.authenticated !== true) {
       throw new Error(t('auth.signInFailed'));
     }
     authState.authenticated = true;

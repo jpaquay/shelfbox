@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/blob"
 	"github.com/jpaquay/shelfbox/internal/crypto"
@@ -49,7 +50,7 @@ const (
 )
 
 func isValidResourceID(id string) bool {
-	if id == "" || len(id) > maxResourceIDLen || id == "." || id == ".." || strings.Contains(id, "..") {
+	if id == "" || len(id) > maxResourceIDLen || id == "." || id == ".." || strings.Contains(id, "..") || !utf8.ValidString(id) {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
@@ -62,7 +63,7 @@ func isValidResourceID(id string) bool {
 }
 
 func isSafeBlobFilename(name string) bool {
-	if name == "" || name == "." || name == ".." || len(name) > maxResourceIDLen+16 {
+	if name == "" || name == "." || name == ".." || len(name) > maxResourceIDLen+16 || !utf8.ValidString(name) {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -367,12 +368,22 @@ func (s *Server) handleCreateItem(w http.ResponseWriter, r *http.Request) {
 			if s.CoverFetchLimiter != nil && !s.CoverFetchLimiter.Allow("coverfetch:"+rateLimitKeyForRequest(r)) {
 				s.Enrich.Enqueue(r.Context(), item.ID)
 			} else if cp, err := s.Enrich.DownloadAndCacheCover(r.Context(), item.ID, item.CoverSourceURL); err == nil {
-				_ = s.Store.SetItemCover(r.Context(), item.ID, cp, item.CoverSourceURL)
-				if refreshed, err := s.Store.GetItem(r.Context(), item.ID); err == nil {
-					item = refreshed
-				}
-				if item.Summary == "" {
+				if sErr := s.Store.SetItemCover(r.Context(), item.ID, cp, item.CoverSourceURL); sErr != nil {
+					if s.Blobs != nil && cp != "" && !strings.HasPrefix(cp, "shared:") {
+						if base := filepath.Base(cp); isSafeBlobFilename(base) {
+							cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+							_ = s.Blobs.Delete(cleanupCtx, blob.KindCovers, base)
+							cancelCleanup()
+						}
+					}
 					s.Enrich.Enqueue(r.Context(), item.ID)
+				} else {
+					if refreshed, err := s.Store.GetItem(r.Context(), item.ID); err == nil {
+						item = refreshed
+					}
+					if item.Summary == "" {
+						s.Enrich.Enqueue(r.Context(), item.ID)
+					}
 				}
 			} else {
 				s.Enrich.Enqueue(r.Context(), item.ID)

@@ -47,7 +47,7 @@ function getReasonCopy(reason) {
 export function renderQuotaPill(quota) {
   if (!quota || typeof quota !== 'object') return '';
   if (quota.has_user_key) {
-    if (quota.user_key_status === 'invalid') {
+    if (quota.user_key_status === 'invalid' || quota.user_key_status === 'unreadable') {
       return `<span class="quota-pill danger">${esc(t('byok.pillInvalid', { fp: quota.user_key_fingerprint || 'BYOK' }))}</span>`;
     }
     const tierLabel = quota.user_key_tier === 'paid' ? t('byok.tierPaid') : t('byok.tierFree');

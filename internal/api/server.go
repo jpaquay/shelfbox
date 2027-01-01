@@ -293,10 +293,13 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 					return "", summaryModel
 				}
 				uid := db.UserIDFromContext(ctx)
+				if uid == "" {
+					uid = db.DefaultUserID
+				}
 				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
 					return "", summaryModel
 				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
 					return "", summaryModel
 				}
 				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
@@ -304,6 +307,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 					if allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, "global:summary", day, s.DailySummaryLimiter.limit); dErr != nil || !allowed {
 						return "", summaryModel
 					}
+				}
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+					return "", summaryModel
 				}
 			}
 			return apiKey, summaryModel
@@ -327,10 +333,13 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 					return aiclient.Target{}, summaryModel
 				}
 				uid := db.UserIDFromContext(ctx)
+				if uid == "" {
+					uid = db.DefaultUserID
+				}
 				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
 					return aiclient.Target{}, summaryModel
 				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
 					return aiclient.Target{}, summaryModel
 				}
 				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
@@ -338,6 +347,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 					if allowed, dErr := atomicStore.ReserveGlobalDailyCap(ctx, "global:summary", day, s.DailySummaryLimiter.limit); dErr != nil || !allowed {
 						return aiclient.Target{}, summaryModel
 					}
+				}
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+					return aiclient.Target{}, summaryModel
 				}
 			}
 			return s.ServerTarget, summaryModel
@@ -350,11 +362,26 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 		AllowedOriginPatterns: sanitizeOriginPatterns(cfg.PublicBaseURL, cfg.AllowedOrigins),
 		ResolveKey: func(ctx context.Context) (string, bool) {
 			apiKey, source, _, _, _ := s.resolveGeminiConfig(ctx)
+			if source == "settings" {
+				if strings.TrimSpace(apiKey) == "" || s.Store == nil {
+					return "", false
+				}
+				if st, sErr := s.Store.GetSetting(ctx, settingGeminiKeyStatus); sErr != nil || st == "invalid" {
+					return "", false
+				}
+				return apiKey, false
+			}
 			return apiKey, source == "env"
 		},
 		ResolveTarget: func(ctx context.Context) (aiclient.Target, bool) {
 			apiKey, source, _, _, _ := s.resolveGeminiConfig(ctx)
-			if source == "settings" && strings.TrimSpace(apiKey) != "" {
+			if source == "settings" {
+				if strings.TrimSpace(apiKey) == "" || s.Store == nil {
+					return aiclient.Target{}, false
+				}
+				if st, sErr := s.Store.GetSetting(ctx, settingGeminiKeyStatus); sErr != nil || st == "invalid" {
+					return aiclient.Target{}, false
+				}
 				return aiclient.ForAPIKey(apiKey), false
 			}
 			if s.ServerTarget.IsConfigured() {

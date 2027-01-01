@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"hash/fnv"
 	"log"
@@ -445,20 +446,57 @@ func (s *Server) checkAndReserveAICall(ctx context.Context, r *http.Request, kin
 	return apiKey, keySource, commit, release, nil
 }
 
+func isUserKeyAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "api_key_invalid") ||
+		strings.Contains(lower, "api key not valid") ||
+		strings.Contains(lower, "permission_denied") ||
+		strings.Contains(lower, "status 401") ||
+		strings.Contains(lower, "status 403")
+}
+
 func (s *Server) markUserKeyInvalidIfAuthError(ctx context.Context, keySource string, err error) (handled bool) {
 	if err == nil || keySource != "settings" || s.Store == nil {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "api_key_invalid") ||
-		strings.Contains(lower, "api key not valid") ||
-		strings.Contains(lower, "permission_denied") ||
-		strings.Contains(lower, "status 401") ||
-		strings.Contains(lower, "status 403") {
+	if isUserKeyAuthError(err) {
 		_ = s.Store.SetSetting(ctx, settingGeminiKeyStatus, "invalid")
 		return true
 	}
 	return false
+}
+
+// markUserKeyInvalidIfMatching marks the user's saved key invalid only if it still
+// matches usedKey, preventing a late failure from poisoning a newly rotated or deleted key
+// (including keys that share a masked prefix/suffix fingerprint).
+func (s *Server) markUserKeyInvalidIfMatching(ctx context.Context, keySource, usedKey string, err error) (handled bool) {
+	if err == nil || keySource != "settings" || s.Store == nil || !isUserKeyAuthError(err) {
+		return false
+	}
+	uid := db.UserIDFromContext(ctx)
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	usedKey = strings.TrimSpace(usedKey)
+	if usedKey == "" {
+		return true
+	}
+	uidMu := s.userQuotaLock(uid)
+	uidMu.Lock()
+	defer uidMu.Unlock()
+	curKey, kErr := s.Store.GetSetting(ctx, settingGeminiKey)
+	if kErr != nil || strings.TrimSpace(curKey) == "" {
+		return true
+	}
+	plain, dErr := s.decryptUserAPIKey(ctx, curKey)
+	if dErr != nil || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(plain)), []byte(usedKey)) != 1 {
+		return true
+	}
+	_ = s.Store.SetSetting(ctx, settingGeminiKeyStatus, "invalid")
+	return true
 }
 
 func writeCodeError(w http.ResponseWriter, status int, code, msg string) {
