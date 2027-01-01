@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -37,7 +38,7 @@ var (
 	geminiKeyRedactRe       = regexp.MustCompile(`AIza(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
 	oauthTokenRedactRe      = regexp.MustCompile(`ya29(?:\.|%2[eE])(?:[A-Za-z0-9_.-]|%2[dDeE]|%5[fF]){16,}`)
 	refreshTokenRedactRe    = regexp.MustCompile(`(?i)1(?://|%2f%2f)(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
-	redactDelimPrefix       = `(?:^|[^A-Za-z0-9_]|%(?:0[9ad]|2[0267bcf]|3[abd]|5b|7b))`
+	redactDelimPrefix       = `(?:^|[^A-Za-z0-9_]|%(?:0[9ad]|2[02678bcf]|3[abdef]|5b|7b))`
 	bearerRedactRe          = regexp.MustCompile("(?i)(" + redactDelimPrefix + `)Bearer(?:\s+|%20|%09|\+)+(?:[A-Za-z0-9._~+/-]|%2[bBdDeEfF]|%5[fF]|%7[eE]){16,}(?:=|%3[dD])*`)
 	jwtRedactRe             = regexp.MustCompile(`eyJ(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}`)
 	sessionCookieRedactRe   = regexp.MustCompile("(?i)(" + redactDelimPrefix + `)shelfbox_session(?:=|%3d)(?:\\"(?:\\[^"\r\n;]|[^"\\\r\n;])+\\"|\\'(?:\\[^'\r\n;]|[^'\\\r\n;])+\\'|"(?:\\[^\r\n;]|[^"\\\r\n;])+"|'(?:\\[^\r\n;]|[^'\\\r\n;])+'|(?:\\["']|["'])?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>\\]+|\\[^"';\s,&)#\]}>][^;\s,"'&)#\]}>]*)`)
@@ -71,6 +72,12 @@ func NewKeyVault(secret string, required bool) (*KeyVault, error) {
 	}
 	if hasControlChar(secret) {
 		return nil, errors.New("KEY_ENCRYPTION_SECRET contains invalid control characters")
+	}
+	if !utf8.ValidString(secret) {
+		return nil, errors.New("KEY_ENCRYPTION_SECRET contains invalid UTF-8")
+	}
+	if hasEdgeUnicodeSpace(secret) {
+		return nil, errors.New("KEY_ENCRYPTION_SECRET contains invalid whitespace")
 	}
 	if len(secret) < MinVaultSecretBytes {
 		return nil, fmt.Errorf("KEY_ENCRYPTION_SECRET must be at least %d bytes", MinVaultSecretBytes)
@@ -232,11 +239,23 @@ func ValidateGeminiKeyFormat(apiKey string) error {
 // Fingerprint returns a masked non-secret identifier such as "AIza…9xQ2".
 func Fingerprint(apiKey string) string {
 	apiKey = strings.TrimSpace(apiKey)
+	if !utf8.ValidString(apiKey) || hasControlChar(apiKey) {
+		return ""
+	}
 	runes := []rune(apiKey)
 	if len(runes) < 8 {
 		return ""
 	}
 	return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
+}
+
+func hasEdgeUnicodeSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(s)
+	last, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsSpace(first) || unicode.IsSpace(last)
 }
 
 func hasControlChar(s string) bool {

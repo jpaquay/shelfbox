@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/db"
 )
@@ -173,7 +174,7 @@ type firebaseClaims struct {
 }
 
 func validateUID(uid string) bool {
-	if len(uid) == 0 || len(uid) > 128 || uid == "." || uid == ".." || strings.Contains(uid, "..") {
+	if len(uid) == 0 || len(uid) > 128 || !utf8.ValidString(uid) || uid == "." || uid == ".." || strings.Contains(uid, "..") {
 		return false
 	}
 	if strings.ContainsAny(uid, "/\\ \t\r\n?#@%") {
@@ -194,6 +195,15 @@ func hasControlChar(s string) bool {
 		}
 	}
 	return false
+}
+
+func hasEdgeUnicodeSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(s)
+	last, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsSpace(first) || unicode.IsSpace(last)
 }
 
 // Verify checks the RS256 signature and standard Firebase claims of idToken.
@@ -460,11 +470,11 @@ func (v *FirebaseVerifier) refreshKeys(ctx context.Context) error {
 	parsed := make(map[string]*rsa.PublicKey, len(rawMap))
 	exactKids := make(map[string]bool, len(rawMap))
 	for rawKid, pemStr := range rawMap {
-		if len(rawKid) > maxJWTKidLen || hasControlChar(rawKid) {
+		if len(rawKid) > maxJWTKidLen || hasControlChar(rawKid) || !utf8.ValidString(rawKid) {
 			continue
 		}
 		kid := strings.Trim(rawKid, " ")
-		if kid == "" {
+		if kid == "" || hasEdgeUnicodeSpace(kid) {
 			continue
 		}
 		if rawKid != kid && exactKids[kid] {
@@ -546,11 +556,11 @@ func isFirebaseMode(authMode string) bool {
 // ValidateSessionSecret checks whether secret satisfies the minimum length requirement for authMode.
 func ValidateSessionSecret(authMode, secret string) error {
 	if isFirebaseMode(authMode) {
-		if hasControlChar(secret) {
+		if hasControlChar(secret) || !utf8.ValidString(secret) {
 			return ErrInvalidSessionSecret
 		}
-		trimmed := strings.TrimSpace(secret)
-		if len(trimmed) < MinSessionSecretBytes {
+		trimmed := strings.Trim(secret, " ")
+		if hasEdgeUnicodeSpace(trimmed) || len(trimmed) < MinSessionSecretBytes {
 			return ErrInvalidSessionSecret
 		}
 	}
@@ -574,8 +584,9 @@ func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *Ses
 	mode := strings.ToLower(strings.TrimSpace(authMode))
 	key := []byte(strings.TrimSpace(secret))
 	if isFirebaseMode(mode) {
-		if hasControlChar(secret) || len(key) < MinSessionSecretBytes {
-			log.Println("ERROR: SESSION_SECRET is empty, shorter than 32 bytes, or contains control characters in firebase mode; failing closed")
+		trimmed := strings.Trim(secret, " ")
+		if hasControlChar(secret) || !utf8.ValidString(secret) || hasEdgeUnicodeSpace(trimmed) || len(trimmed) < MinSessionSecretBytes {
+			log.Println("ERROR: SESSION_SECRET is empty, shorter than 32 bytes, or contains invalid characters in firebase mode; failing closed")
 			return &SessionManager{
 				AuthMode:  mode,
 				Verifier:  verifier,
@@ -583,6 +594,7 @@ func NewSessionManager(authMode, secret string, verifier *FirebaseVerifier) *Ses
 				configErr: ErrInvalidSessionSecret,
 			}
 		}
+		key = []byte(trimmed)
 	} else if len(key) < MinSessionSecretBytes {
 		buf := make([]byte, MinSessionSecretBytes)
 		if _, err := io.ReadFull(rand.Reader, buf); err != nil {
@@ -673,7 +685,7 @@ func (m *SessionManager) VerifyTokenWithIssuedAt(tok string) (*User, int64, erro
 	if len(trimmed) > maxSessionTokenLen {
 		return nil, 0, errors.New("session token exceeds maximum length")
 	}
-	if hasControlChar(trimmed) {
+	if hasControlChar(trimmed) || !utf8.ValidString(trimmed) {
 		return nil, 0, errors.New("malformed session token")
 	}
 	parts := strings.Split(trimmed, ".")
@@ -721,7 +733,7 @@ func IsRequestHTTPS(r *http.Request) bool {
 	if idx := strings.IndexByte(proto, ','); idx >= 0 {
 		proto = strings.Trim(proto[:idx], " ")
 	}
-	return strings.EqualFold(proto, "https")
+	return len(proto) == len("https") && strings.EqualFold(proto, "https")
 }
 
 func isHTTPS(r *http.Request) bool {
@@ -819,7 +831,7 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 			}
 		}
 	}
-	if authValues := r.Header.Values("Authorization"); len(authValues) == 1 && !hasControlChar(authValues[0]) {
+	if authValues := r.Header.Values("Authorization"); len(authValues) == 1 && !hasControlChar(authValues[0]) && utf8.ValidString(authValues[0]) {
 		authHdr := strings.Trim(authValues[0], " ")
 		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "bearer ") {
 			raw := strings.Trim(authHdr[7:], " ")
@@ -894,7 +906,7 @@ func (m *SessionManager) Middleware(next http.Handler) http.Handler {
 }
 
 func isPublicRoute(rawPath string) bool {
-	if hasControlChar(rawPath) {
+	if hasControlChar(rawPath) || !utf8.ValidString(rawPath) {
 		return false
 	}
 	normalized := strings.ReplaceAll(rawPath, `\`, `/`)
