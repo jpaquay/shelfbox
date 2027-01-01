@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -112,18 +113,25 @@ func NewSearchEngine() *SearchEngine {
 	}
 }
 
-// Upsert adds or updates a document with fields.
+// Upsert adds or updates a document with a defensive copy of fields.
 func (e *SearchEngine) Upsert(id string, fields []string) {
-	if id == "" {
+	if e == nil || id == "" {
 		return
 	}
+	cloned := slices.Clone(fields)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.docs[id] = fields
+	if e.docs == nil {
+		e.docs = make(map[string][]string)
+	}
+	e.docs[id] = cloned
 }
 
 // Delete removes a document.
 func (e *SearchEngine) Delete(id string) {
+	if e == nil || id == "" {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.docs, id)
@@ -131,6 +139,9 @@ func (e *SearchEngine) Delete(id string) {
 
 // Search queries documents matching queryString.
 func (e *SearchEngine) Search(queryString string) []string {
+	if e == nil {
+		return nil
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
