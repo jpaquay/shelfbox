@@ -562,6 +562,28 @@ func (s *Server) markUserKeyInvalidIfAuthError(ctx context.Context, keySource st
 	return false
 }
 
+// markUserKeyInvalidIfPresent marks the user's saved key invalid under the per-UID lock
+// only when a saved key is still present, preventing late voice errors from polluting
+// gemini_key_status after key deletion.
+func (s *Server) markUserKeyInvalidIfPresent(ctx context.Context, keySource string, err error) (handled bool) {
+	if err == nil || keySource != "settings" || s.Store == nil || !isUserKeyAuthError(err) {
+		return false
+	}
+	uid := db.UserIDFromContext(ctx)
+	if uid == "" {
+		uid = db.DefaultUserID
+	}
+	uidMu := s.userQuotaLock(uid)
+	uidMu.Lock()
+	defer uidMu.Unlock()
+	curKey, kErr := s.Store.GetSetting(ctx, settingGeminiKey)
+	if kErr != nil || strings.TrimSpace(curKey) == "" {
+		return true
+	}
+	_ = s.Store.SetSetting(ctx, settingGeminiKeyStatus, "invalid")
+	return true
+}
+
 // markUserKeyInvalidIfMatching marks the user's saved key invalid only if it still
 // matches usedKey, preventing a late failure from poisoning a newly rotated or deleted key
 // (including keys that share a masked prefix/suffix fingerprint).

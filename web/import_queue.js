@@ -534,6 +534,7 @@ export function createOfflineQueue({
 
   let dbPromise = null;
   let flushing = null;
+  let enqueueChain = Promise.resolve();
   let queueGeneration = 0;
 
   function syncPendingFlag(count) {
@@ -681,61 +682,83 @@ export function createOfflineQueue({
     syncPendingFlag(0);
   }
 
-  async function enqueue(payload, previewCount = 0, ownerUid = '') {
+  function enqueue(payload, previewCount = 0, ownerUid = '') {
     const csv = String(payload?.csv || '');
     if (utf8ByteLength(csv) > MAX_IMPORT_BYTES) {
       const sizeErr = new Error(`Batch exceeds the ${MAX_IMPORT_BYTES / 1024} KB limit.`);
       sizeErr.code = 'IMPORT_TOO_LARGE';
-      throw sizeErr;
+      return Promise.reject(sizeErr);
     }
     const gen = queueGeneration;
     const uid = String(ownerUid || '');
     const signature = stableSignature(payload);
-    const allExisting = await list();
-    if (gen !== queueGeneration) {
-      const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
-      clearedErr.code = 'QUEUE_CLEARED';
-      throw clearedErr;
-    }
-    const existing = uid ? allExisting.filter((it) => String(it.ownerUid || '') === uid) : allExisting;
-    const dup = existing.find((it) => it.signature === signature && it.status !== 'failed');
-    if (dup) {
-      return { entry: dup, duplicate: true };
-    }
-    if (existing.length >= MAX_QUEUED_BATCHES) {
-      const capErr = new Error(`Offline queue is full (max ${MAX_QUEUED_BATCHES} batches). Remove or sync existing batches first.`);
-      capErr.code = 'QUEUE_FULL';
-      throw capErr;
-    }
-    const entry = {
-      id: makeBatchId(),
-      signature,
-      ownerUid: uid,
-      createdAt: new Date().toISOString(),
-      payload,
-      previewCount: Number(previewCount) || 0,
-      attempts: 0,
-      lastError: '',
-      status: 'queued',
-    };
-    await put(entry, gen);
-    if (gen !== queueGeneration) {
-      const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
-      clearedErr.code = 'QUEUE_CLEARED';
-      throw clearedErr;
-    }
-    return { entry, duplicate: false };
+    const task = enqueueChain.then(async () => {
+      if (gen !== queueGeneration) {
+        const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+        clearedErr.code = 'QUEUE_CLEARED';
+        throw clearedErr;
+      }
+      const allExisting = await list();
+      if (gen !== queueGeneration) {
+        const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+        clearedErr.code = 'QUEUE_CLEARED';
+        throw clearedErr;
+      }
+      const existing = uid ? allExisting.filter((it) => String(it.ownerUid || '') === uid) : allExisting;
+      const dup = existing.find((it) => it.signature === signature && it.status !== 'failed');
+      if (dup) {
+        return { entry: dup, duplicate: true };
+      }
+      if (existing.length >= MAX_QUEUED_BATCHES) {
+        const capErr = new Error(`Offline queue is full (max ${MAX_QUEUED_BATCHES} batches). Remove or sync existing batches first.`);
+        capErr.code = 'QUEUE_FULL';
+        throw capErr;
+      }
+      const entry = {
+        id: makeBatchId(),
+        signature,
+        ownerUid: uid,
+        createdAt: new Date().toISOString(),
+        payload,
+        previewCount: Number(previewCount) || 0,
+        attempts: 0,
+        lastError: '',
+        status: 'queued',
+      };
+      await put(entry, gen);
+      if (gen !== queueGeneration) {
+        const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
+        clearedErr.code = 'QUEUE_CLEARED';
+        throw clearedErr;
+      }
+      return { entry, duplicate: false };
+    });
+    enqueueChain = task.catch(() => {});
+    return task;
   }
 
-  async function flush({ apiFn, isOnline, onBatchResult, expectedOwnerUid = '' } = {}) {
-    if (flushing) return flushing;
-    flushing = (async () => {
-      const gen = queueGeneration;
+  async function flush(opts = {}) {
+    const { apiFn, isOnline, onBatchResult, expectedOwnerUid = '' } = opts;
+    const targetUid = String(expectedOwnerUid || '');
+    const callGen = queueGeneration;
+    if (flushing) {
+      if (flushing.gen === callGen && flushing.uid === targetUid) {
+        return flushing.promise;
+      }
+      await flushing.promise.catch(() => {});
+      if (callGen !== queueGeneration) {
+        return { flushed: 0, remaining: 0, failed: 0, results: [] };
+      }
+      if (flushing) {
+        return flush(opts);
+      }
+    }
+    const gen = queueGeneration;
+    const promise = (async () => {
       const online = typeof isOnline === 'function'
         ? isOnline()
         : (typeof navigator === 'undefined' || navigator.onLine !== false);
       const snapshot = await list();
-      const targetUid = String(expectedOwnerUid || '');
       const scoped = [];
       for (const entry of snapshot) {
         if (targetUid && String(entry.ownerUid || '') !== targetUid) {
@@ -813,9 +836,12 @@ export function createOfflineQueue({
         results,
       };
     })().finally(() => {
-      flushing = null;
+      if (flushing && flushing.promise === promise) {
+        flushing = null;
+      }
     });
-    return flushing;
+    flushing = { promise, gen, uid: targetUid };
+    return promise;
   }
 
   return { list, enqueue, remove, clear, flush, put };
