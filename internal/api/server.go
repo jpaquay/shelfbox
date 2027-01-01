@@ -296,10 +296,10 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				if uid == "" {
 					uid = db.DefaultUserID
 				}
-				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
 					return "", summaryModel
 				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
+				if s.SummaryLimiter != nil && !s.SummaryLimiter.CanAllow("summary:"+uid) {
 					return "", summaryModel
 				}
 				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
@@ -309,6 +309,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 					}
 				}
 				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+					return "", summaryModel
+				}
+				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
 					return "", summaryModel
 				}
 			}
@@ -336,10 +339,10 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 				if uid == "" {
 					uid = db.DefaultUserID
 				}
-				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
+				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
 					return aiclient.Target{}, summaryModel
 				}
-				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.CanAllow("global:summary") {
+				if s.SummaryLimiter != nil && !s.SummaryLimiter.CanAllow("summary:"+uid) {
 					return aiclient.Target{}, summaryModel
 				}
 				if atomicStore, ok := s.Store.(db.AtomicQuotaStore); ok && s.DailySummaryLimiter != nil && s.DailySummaryLimiter.limit > 0 {
@@ -349,6 +352,9 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 					}
 				}
 				if s.DailySummaryLimiter != nil && !s.DailySummaryLimiter.Allow("global:summary") {
+					return aiclient.Target{}, summaryModel
+				}
+				if s.SummaryLimiter != nil && !s.SummaryLimiter.Allow("summary:"+uid) {
 					return aiclient.Target{}, summaryModel
 				}
 			}

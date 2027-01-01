@@ -790,7 +790,7 @@ export function createOfflineQueue({
           } catch {
             // Preserve loop progress even if queue was cleared or localStorage metadata update hits quota.
           }
-          if (status === 403 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
+          if (status === 403 || status === 429 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
             break;
           }
         }

@@ -360,6 +360,13 @@ func (s *Server) handleCreateScan(w http.ResponseWriter, r *http.Request) {
 
 	// Commit starter/daily quota once pre-flight validation, blob persistence, and concurrency
 	// checks pass and upstream Gemini AI calls are dispatched so mid-stream aborts still count.
+	if scanCtx.Err() != nil {
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_, _ = s.Store.SaveScanResults(persistCtx, sess.ID, "failed", "request canceled before analysis", nil)
+		cancelPersist()
+		respondScanErr(http.StatusServiceUnavailable, "REQUEST_CANCELED", "scan canceled before analysis")
+		return
+	}
 	commitUsage()
 
 	var detected []vision.DetectedBook
