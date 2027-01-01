@@ -607,7 +607,7 @@ func hasControlChar(s string) bool {
 }
 
 func isValidEmailAddr(email string) bool {
-	if email == "" || hasControlChar(email) {
+	if email == "" || hasControlChar(email) || strings.IndexFunc(email, unicode.IsSpace) >= 0 {
 		return false
 	}
 	at := strings.IndexByte(email, '@')

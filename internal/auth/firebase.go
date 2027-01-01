@@ -634,7 +634,11 @@ func (m *SessionManager) SignToken(user User) (string, error) {
 	}
 	enc := base64.RawURLEncoding.EncodeToString(payload)
 	sig := m.signString(enc)
-	return enc + "." + sig, nil
+	tok := enc + "." + sig
+	if len(tok) > maxSessionTokenLen {
+		return "", errors.New("session token exceeds maximum length")
+	}
+	return tok, nil
 }
 
 // VerifyToken validates a signed session cookie value and returns the User.
@@ -695,7 +699,11 @@ func IsRequestHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	values := r.Header.Values("X-Forwarded-Proto")
+	if len(values) != 1 || hasControlChar(values[0]) {
+		return false
+	}
+	proto := strings.TrimSpace(values[0])
 	if idx := strings.IndexByte(proto, ','); idx >= 0 {
 		proto = strings.TrimSpace(proto[:idx])
 	}

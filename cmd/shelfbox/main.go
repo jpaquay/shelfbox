@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/jpaquay/shelfbox/internal/aiclient"
 	"github.com/jpaquay/shelfbox/internal/api"
@@ -81,6 +82,9 @@ func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.Host) {
 		return errors.New("HOST contains invalid control characters")
 	}
+	if strings.IndexFunc(strings.TrimSpace(cfg.Host), unicode.IsSpace) >= 0 {
+		return errors.New("HOST contains invalid whitespace")
+	}
 	if hasControlChar(cfg.Port) {
 		return fmt.Errorf("invalid PORT %q (contains control characters)", crypto.RedactSecrets(cfg.Port))
 	}
@@ -143,6 +147,9 @@ func newHTTPServer(ctx context.Context, cfg config.Config, handler http.Handler)
 
 func serveWithShutdown(ctx context.Context, srv *http.Server, ln net.Listener, shutdownTimeout time.Duration) error {
 	if srv == nil || ln == nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
 		return errors.New("http server and listener are required")
 	}
 	if ctx == nil {
@@ -192,6 +199,9 @@ func resumePendingEnrichment(ctx context.Context, wg *sync.WaitGroup, store db.S
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if wg != nil {
 		wg.Add(1)
