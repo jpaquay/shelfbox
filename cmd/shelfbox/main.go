@@ -158,6 +158,30 @@ func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.AIBackend) {
 		return fmt.Errorf("invalid AI_BACKEND %q (contains control characters)", crypto.RedactSecrets(cfg.AIBackend))
 	}
+	if hasControlChar(cfg.FirebaseAPIKey) {
+		return errors.New("FIREBASE_API_KEY contains invalid control characters")
+	}
+	if hasControlChar(cfg.FirebaseAuthDomain) {
+		return errors.New("FIREBASE_AUTH_DOMAIN contains invalid control characters")
+	}
+	if authDomain := strings.TrimSpace(cfg.FirebaseAuthDomain); authDomain != "" && strings.IndexFunc(authDomain, unicode.IsSpace) >= 0 {
+		return errors.New("FIREBASE_AUTH_DOMAIN contains invalid whitespace")
+	}
+	if hasControlChar(cfg.FirebaseAppID) {
+		return errors.New("FIREBASE_APP_ID contains invalid control characters")
+	}
+	if appID := strings.TrimSpace(cfg.FirebaseAppID); appID != "" && strings.IndexFunc(appID, unicode.IsSpace) >= 0 {
+		return errors.New("FIREBASE_APP_ID contains invalid whitespace")
+	}
+	if hasControlChar(cfg.PublicBaseURL) {
+		return errors.New("PUBLIC_BASE_URL contains invalid control characters")
+	}
+	if pubURL := strings.TrimSpace(cfg.PublicBaseURL); pubURL != "" && strings.IndexFunc(pubURL, unicode.IsSpace) >= 0 {
+		return errors.New("PUBLIC_BASE_URL contains invalid whitespace")
+	}
+	if hasControlChar(cfg.LiveVoice) {
+		return errors.New("GEMINI_LIVE_VOICE contains invalid control characters")
+	}
 	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
 		return vErr
