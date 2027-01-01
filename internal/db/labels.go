@@ -52,15 +52,24 @@ func (s *SQLiteStore) GetLabel(ctx context.Context, id string) (*Label, error) {
 	return &lb, nil
 }
 
-// CreateLabel creates a new label or returns ErrConflict if a label with that name exists.
-func (s *SQLiteStore) CreateLabel(ctx context.Context, name, color string) (*Label, error) {
+// ValidateLabelName checks if a label name conforms to length and non-empty rules.
+func ValidateLabelName(name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
+		return fmt.Errorf("%w: label name is required", ErrInvalid)
 	}
 	if utf8.RuneCountInString(name) > maxLabelNameRunes {
-		return nil, fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
+		return fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
 	}
+	return nil
+}
+
+// CreateLabel creates a new label or returns ErrConflict if a label with that name exists.
+func (s *SQLiteStore) CreateLabel(ctx context.Context, name, color string) (*Label, error) {
+	if err := ValidateLabelName(name); err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
 	color = normalizeHexColor(color)
 	id := newID()
 	now := nowRFC3339()
@@ -79,13 +88,10 @@ func (s *SQLiteStore) CreateLabel(ctx context.Context, name, color string) (*Lab
 
 // UpdateLabel modifies an existing label.
 func (s *SQLiteStore) UpdateLabel(ctx context.Context, id, name, color string) (*Label, error) {
+	if err := ValidateLabelName(name); err != nil {
+		return nil, err
+	}
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("%w: label name is required", ErrInvalid)
-	}
-	if utf8.RuneCountInString(name) > maxLabelNameRunes {
-		return nil, fmt.Errorf("%w: label name exceeds maximum length", ErrInvalid)
-	}
 	color = normalizeHexColor(color)
 
 	res, err := s.db.ExecContext(ctx, `
