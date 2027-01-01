@@ -133,15 +133,19 @@ function clearAllDataCaches() {
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'CLEAR_USER_CACHE') {
-    const p = clearAllDataCaches().then(() => {
+    const reply = (payload) => {
       if (event.ports && event.ports[0]) {
         try {
-          event.ports[0].postMessage({ ok: true });
+          event.ports[0].postMessage(payload);
         } catch {
           // ignore closed port
         }
       }
-    });
+    };
+    const p = clearAllDataCaches().then(
+      () => reply({ ok: true }),
+      () => reply({ ok: false }),
+    );
     event.waitUntil(p);
   }
 });

@@ -622,8 +622,13 @@ export function createOfflineQueue({
       clearedErr.code = 'QUEUE_CLEARED';
       throw clearedErr;
     }
-    const items = readLS().filter((it) => it.id !== entry.id);
-    items.push(entry);
+    const items = readLS();
+    const idx = items.findIndex((it) => it.id === entry.id);
+    if (idx >= 0) {
+      items[idx] = entry;
+    } else {
+      items.push(entry);
+    }
     writeLS(items);
     syncPendingFlag(items.length);
     return entry;
@@ -790,7 +795,7 @@ export function createOfflineQueue({
           } catch {
             // Preserve loop progress even if queue was cleared or localStorage metadata update hits quota.
           }
-          if (status === 403 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
+          if (status === 403 || status === 429 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
             break;
           }
         }

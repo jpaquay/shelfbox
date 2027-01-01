@@ -22,7 +22,10 @@ async function loadFirebaseAuthSDK() {
     firebaseModulesPromise = Promise.all([
       import('https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js'),
       import('https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js'),
-    ]);
+    ]).catch((err) => {
+      firebaseModulesPromise = null;
+      throw err;
+    });
   }
   return firebaseModulesPromise;
 }

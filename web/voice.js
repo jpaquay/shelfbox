@@ -579,7 +579,11 @@ function clearPing() {
 }
 
 async function ensureSessionReady() {
+  const gen = voiceStateGen;
   await refreshVoiceStatus();
+  if (gen !== voiceStateGen) {
+    throw new Error(t('voice.wsClosed'));
+  }
   const auth = getAuthState();
   if (auth.auth_mode === 'firebase' && !auth.authenticated) {
     throw new Error(t('voice.keyMissing'));
