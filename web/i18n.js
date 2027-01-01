@@ -1,11 +1,12 @@
 export const STORAGE_LOCALE = 'shelfbox-locale';
 export const SUPPORTED_LOCALES = ['en', 'fr'];
 
-const DICTIONARIES = {};
+const DICTIONARIES = Object.create(null);
 const LOADING_LOCALES = new Map();
 
 let currentLocale = detectInitialLocale();
 let storageListenerBound = false;
+let localeRequestSeq = 0;
 
 function normalizeLocale(raw) {
   if (!raw || typeof raw !== 'string') return '';
@@ -37,19 +38,31 @@ export function detectInitialLocale() {
 
 async function ensureLocaleLoaded(loc) {
   const code = normalizeLocale(loc) || 'en';
-  if (DICTIONARIES[code]) return DICTIONARIES[code];
-  if (LOADING_LOCALES.has(code)) return LOADING_LOCALES.get(code);
+  const enFallback = code !== 'en' && !DICTIONARIES.en
+    ? ensureLocaleLoaded('en').catch(() => null)
+    : null;
+  if (DICTIONARIES[code]) {
+    if (enFallback) await enFallback;
+    return DICTIONARIES[code];
+  }
+  if (LOADING_LOCALES.has(code)) {
+    const dict = await LOADING_LOCALES.get(code);
+    if (enFallback) await enFallback;
+    return dict;
+  }
 
   const p = (code === 'fr' ? import('./locales/fr.js') : import('./locales/en.js'))
     .then((mod) => {
-      DICTIONARIES[code] = mod.default || {};
+      DICTIONARIES[code] = mod && mod.default && typeof mod.default === 'object' ? mod.default : Object.create(null);
       return DICTIONARIES[code];
     })
     .finally(() => {
       LOADING_LOCALES.delete(code);
     });
   LOADING_LOCALES.set(code, p);
-  return p;
+  const dict = await p;
+  if (enFallback) await enFallback;
+  return dict;
 }
 
 export function getLocale() {
@@ -64,8 +77,12 @@ export function t(key, vars = {}, { escapeHtmlVars = false } = {}) {
     ? dict[key]
     : (Object.prototype.hasOwnProperty.call(fallbackDict, key) ? fallbackDict[key] : key);
 
+  if (typeof str !== 'string') return key;
+
   if (vars && typeof vars === 'object') {
-    for (const [k, v] of Object.entries(vars)) {
+    str = str.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) => {
+      if (!Object.prototype.hasOwnProperty.call(vars, k)) return match;
+      const v = vars[k];
       let val = v === null || v === undefined ? '' : String(v);
       if (escapeHtmlVars) {
         val = val
@@ -75,8 +92,8 @@ export function t(key, vars = {}, { escapeHtmlVars = false } = {}) {
           .replaceAll('"', '&quot;')
           .replaceAll("'", '&#39;');
       }
-      str = str.replaceAll(`{${k}}`, val);
-    }
+      return val;
+    });
   }
   return str;
 }
@@ -95,7 +112,10 @@ export function applyStaticTranslations(root = document) {
   root.querySelectorAll('[data-i18n-html]').forEach((el) => {
     const key = el.dataset.i18nHtml;
     if (key && key.endsWith('Html')) {
-      el.innerHTML = t(key);
+      const val = t(key);
+      if (val !== key) {
+        el.innerHTML = val;
+      }
     }
   });
 
@@ -133,7 +153,11 @@ export async function setLocale(localeOrToggle, { persist = true, notify = true 
     ? (currentLocale === 'fr' ? 'en' : 'fr')
     : (normalizeLocale(localeOrToggle) || 'en');
 
+  const reqSeq = ++localeRequestSeq;
   await ensureLocaleLoaded(next);
+  if (reqSeq !== localeRequestSeq) {
+    return currentLocale;
+  }
 
   const changed = next !== currentLocale;
   currentLocale = next;
@@ -165,21 +189,23 @@ export async function initLocale() {
     document.documentElement.lang = currentLocale;
     document.title = t('app.pageTitle');
     applyStaticTranslations(document);
-  }
 
-  const toggleBtn = document.getElementById('btn-locale-toggle');
-  if (toggleBtn && !toggleBtn.dataset.localeBound) {
-    toggleBtn.dataset.localeBound = '1';
-    toggleBtn.addEventListener('click', () => setLocale('toggle'));
+    const toggleBtn = document.getElementById('btn-locale-toggle');
+    if (toggleBtn && !toggleBtn.dataset.localeBound) {
+      toggleBtn.dataset.localeBound = '1';
+      toggleBtn.addEventListener('click', () => {
+        setLocale('toggle').catch(() => {});
+      });
+    }
   }
 
   if (!storageListenerBound && typeof window !== 'undefined') {
     storageListenerBound = true;
     window.addEventListener('storage', (e) => {
-      if (e.key === STORAGE_LOCALE) {
+      if (e.key === STORAGE_LOCALE || e.key === null) {
         const next = detectInitialLocale();
         if (next !== currentLocale) {
-          setLocale(next, { persist: false, notify: true });
+          setLocale(next, { persist: false, notify: true }).catch(() => {});
         }
       }
     });
