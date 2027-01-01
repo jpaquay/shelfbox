@@ -65,6 +65,7 @@ let micSilentGain = null;
 let micDownsampler = null;
 let micActive = false;
 let micCaptureGen = 0;
+let voiceStateGen = 0;
 
 function validSampleRate(raw, fallback) {
   const n = Number(raw);
@@ -783,8 +784,10 @@ function renderVoiceQuotaBar(quota) {
 }
 
 async function diagnoseVoiceBYOK() {
+  const gen = voiceStateGen;
   try {
     const settings = await api('/api/settings');
+    if (gen !== voiceStateGen) return;
     if (!settings || typeof settings !== 'object') return;
     const q = settings.quota || {};
     state.quota = q;
@@ -808,11 +811,13 @@ export async function refreshVoiceStatus() {
   if (auth.auth_mode === 'firebase' && !auth.authenticated) {
     return voiceStatus;
   }
+  const gen = voiceStateGen;
   try {
     const [data, settings] = await Promise.all([
       api('/api/voice/status'),
       api('/api/settings').catch(() => null),
     ]);
+    if (gen !== voiceStateGen) return voiceStatus;
     if (data && typeof data === 'object') {
       voiceStatus = { ...voiceStatus, ...data };
     }
@@ -901,6 +906,7 @@ export function stopVoiceSession() {
 }
 
 export function resetVoiceState() {
+  voiceStateGen += 1;
   transcriptLines = [];
   currentUserText = '';
   currentModelText = '';

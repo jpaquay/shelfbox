@@ -397,6 +397,30 @@ func NewServerWithError(cfg config.Config, store db.Store, analyzer vision.Analy
 			return apiKey, source, commit, release, 0, "", ""
 		},
 		ReserveTarget: func(ctx context.Context, r *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
+			// Check key state and email verification BEFORE consuming VoiceLimiter tokens
+			// so broken keys, missing keys, or unverified emails do not lock out the user.
+			preKey, preSource, _, _, _, preUnreadable := s.resolveGeminiConfigStatus(ctx)
+			if preUnreadable {
+				return aiclient.Target{}, "", nil, nil, http.StatusPreconditionRequired, "USER_KEY_UNREADABLE", "Your saved Gemini API key could not be decrypted. Please re-enter or remove it in Settings."
+			}
+			if strings.TrimSpace(preKey) == "" && preSource != "vertex" {
+				return aiclient.Target{}, "", nil, nil, http.StatusPreconditionRequired, "GEMINI_KEY_REQUIRED", "Connect your free Google AI Studio API key in Settings to use ShelfBox AI."
+			}
+			if preSource == "settings" {
+				if s.Store == nil {
+					return aiclient.Target{}, "", nil, nil, http.StatusServiceUnavailable, "QUOTA_UNAVAILABLE", "Quota service temporarily unavailable. Please try again shortly."
+				}
+				st, stErr := s.Store.GetSetting(ctx, settingGeminiKeyStatus)
+				if stErr != nil {
+					log.Printf("user key status read failed on voice reserve: %s", crypto.RedactSecrets(stErr.Error()))
+					return aiclient.Target{}, "", nil, nil, http.StatusServiceUnavailable, "QUOTA_UNAVAILABLE", "Quota service temporarily unavailable. Please try again shortly."
+				}
+				if st == "invalid" {
+					return aiclient.Target{}, "", nil, nil, http.StatusPreconditionRequired, "USER_KEY_INVALID", "Your saved Gemini API key was rejected by Google. Update or remove it in Settings."
+				}
+			} else if isFirebaseAuthMode(s.Cfg.AuthMode) && !auth.IsEmailVerified(ctx) {
+				return aiclient.Target{}, "", nil, nil, http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Please verify your Google account email or connect your own AI Studio API key."
+			}
 			if isFirebaseAuthMode(s.Cfg.AuthMode) && s.VoiceLimiter != nil {
 				uid := db.UserIDFromContext(ctx)
 				if uid == "" {

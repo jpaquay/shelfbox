@@ -630,17 +630,29 @@ export function createOfflineQueue({
   }
 
   async function remove(id) {
+    const gen = queueGeneration;
     const db = await getDb();
     if (db) {
       try {
         await idbTx(db, 'readwrite', (store) => store.delete(id));
+        if (gen !== queueGeneration) return;
+        const lsItems = readLS();
+        if (lsItems.some((it) => it.id === id)) {
+          try {
+            writeLS(lsItems.filter((it) => it.id !== id));
+          } catch {
+            // ignore fallback prune error
+          }
+        }
         const rem = await list();
+        if (gen !== queueGeneration) return;
         syncPendingFlag(rem.length);
         return;
       } catch {
         // fall through to localStorage
       }
     }
+    if (gen !== queueGeneration) return;
     const next = readLS().filter((it) => it.id !== id);
     writeLS(next);
     syncPendingFlag(next.length);

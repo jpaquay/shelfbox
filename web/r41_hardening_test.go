@@ -57,7 +57,7 @@ func TestR41HardeningStaticInvariants(t *testing.T) {
 		`inFlightController`,
 		`isAbortError(err)`,
 		`notifyConnectedOnce`,
-		`Number(quota.starter_scans_limit) || 5`,
+		`nonNegLimit(quota.starter_scans_limit, 5)`,
 	} {
 		if !strings.Contains(byokJS, want) {
 			t.Errorf("byok_wizard.js missing R41 invariant %q", want)

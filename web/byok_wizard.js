@@ -44,6 +44,12 @@ function getReasonCopy(reason) {
   }
 }
 
+function nonNegLimit(raw, fallback) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+}
+
 export function renderQuotaPill(quota) {
   if (!quota || typeof quota !== 'object') return '';
   if (quota.has_user_key) {
@@ -57,8 +63,8 @@ export function renderQuotaPill(quota) {
     return `<span class="quota-pill ok">${esc(t('byok.pillUnlimited'))}</span>`;
   }
   if (quota.server_key_available) {
-    const scanLimit = Number(quota.starter_scans_limit) || 5;
-    const voiceLimit = Number(quota.starter_voice_limit) || 5;
+    const scanLimit = nonNegLimit(quota.starter_scans_limit, 5);
+    const voiceLimit = nonNegLimit(quota.starter_voice_limit, 5);
     const scanUsed = Number(quota.starter_scans_used) || 0;
     const voiceUsed = Number(quota.starter_voice_used) || 0;
     const scansLeft = Math.max(0, scanLimit - scanUsed);

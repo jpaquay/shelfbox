@@ -657,6 +657,21 @@ func (s *Server) handleBulkImportItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(batch.rows) == 0 {
+		merged := append([]db.ImportRowResult(nil), batch.invalid...)
+		sort.SliceStable(merged, func(i, j int) bool {
+			return merged[i].Line < merged[j].Line
+		})
+		writeJSON(w, http.StatusOK, db.BulkImportResult{
+			Summary: db.BulkImportSummary{
+				Total:   len(merged),
+				Invalid: len(merged),
+			},
+			Results: merged,
+		})
+		return
+	}
+
 	if err := r.Context().Err(); err != nil {
 		writeCodeError(w, http.StatusServiceUnavailable, "REQUEST_CANCELED", "Import request canceled before processing.")
 		return

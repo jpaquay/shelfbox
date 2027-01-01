@@ -28,6 +28,12 @@ function renderModelSelect(name, current) {
   `;
 }
 
+function nonNegLimit(raw, fallback) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+}
+
 export async function renderSettings(container, signal) {
   let settings;
   try {
@@ -94,12 +100,12 @@ export async function renderSettings(container, signal) {
               ? (quota.unlimited
                 ? t('settings.byokUnlimitedInfo')
                 : t('settings.byokStarterInfo', {
-                    scans: Math.max(0, (quota.starter_scans_limit || 5) - (quota.starter_scans_used || 0)),
-                    scanLimit: quota.starter_scans_limit || 5,
-                    quick: Math.max(0, (quota.starter_quick_scans_limit || 25) - (quota.starter_quick_scans_used || 0)),
-                    quickLimit: quota.starter_quick_scans_limit || 25,
-                    voice: Math.max(0, (quota.starter_voice_limit || 5) - (quota.starter_voice_used || 0)),
-                    voiceLimit: quota.starter_voice_limit || 5,
+                    scans: Math.max(0, nonNegLimit(quota.starter_scans_limit, 5) - (Number(quota.starter_scans_used) || 0)),
+                    scanLimit: nonNegLimit(quota.starter_scans_limit, 5),
+                    quick: Math.max(0, nonNegLimit(quota.starter_quick_scans_limit, 25) - (Number(quota.starter_quick_scans_used) || 0)),
+                    quickLimit: nonNegLimit(quota.starter_quick_scans_limit, 25),
+                    voice: Math.max(0, nonNegLimit(quota.starter_voice_limit, 5) - (Number(quota.starter_voice_used) || 0)),
+                    voiceLimit: nonNegLimit(quota.starter_voice_limit, 5),
                   }))
               : t('settings.byokNoKeyInfo'))}
           </div>

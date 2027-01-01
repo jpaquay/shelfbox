@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -73,6 +74,19 @@ func isSafeBlobFilename(name string) bool {
 		}
 	}
 	return true
+}
+
+func safeServeImageContentType(ct string) string {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return "application/octet-stream"
+	}
+	switch strings.ToLower(mediaType) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/avif":
+		return strings.ToLower(mediaType)
+	default:
+		return "application/octet-stream"
+	}
 }
 
 func validateCoverSourceURL(raw string) error {
@@ -498,7 +512,7 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer rc.Close()
-			w.Header().Set("Content-Type", meta.ContentType)
+			w.Header().Set("Content-Type", safeServeImageContentType(meta.ContentType))
 			w.Header().Set("ETag", etag)
 			w.Header().Set("Cache-Control", cacheControl)
 			w.WriteHeader(http.StatusOK)
@@ -510,7 +524,7 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "cover file missing")
 			return
 		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeServeImageContentType(ct))
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControl)
 		w.WriteHeader(http.StatusOK)
@@ -549,7 +563,7 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 		if ct == "" {
 			ct = meta.ContentType
 		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeServeImageContentType(ct))
 		if etag != "" {
 			w.Header().Set("ETag", etag)
 		}
@@ -572,7 +586,7 @@ func (s *Server) handleGetItemCover(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", safeServeImageContentType(ct))
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(http.StatusOK)
