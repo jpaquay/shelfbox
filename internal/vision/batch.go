@@ -225,8 +225,26 @@ func RunBatchExtraction(
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					summary.Results[idx] = BatchItemResult{
+						ID:    items[idx].ID,
+						Err:   ctxErr,
+						Error: ctxErr.Error(),
+					}
+					return
+				}
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					ctxErr := ctx.Err()
+					summary.Results[idx] = BatchItemResult{
+						ID:    items[idx].ID,
+						Err:   ctxErr,
+						Error: ctxErr.Error(),
+					}
+					return
+				}
 				summary.Results[idx] = processOne(idx)
 			}(i)
 		}

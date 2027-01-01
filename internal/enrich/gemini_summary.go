@@ -203,13 +203,15 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	reqModel := g.buildSummaryRequest(q, mdl)
 	body := operations.NewCreateInteractionRequestBody(reqModel)
 
+	parentCtx := ctx
+	callCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultGeminiSummaryTimeout)
+		callCtx, cancel = context.WithTimeout(parentCtx, defaultGeminiSummaryTimeout)
 		defer cancel()
 	}
 
-	resp, err := client.Interactions.Create(ctx, operations.CreateInteractionRequest{Body: body})
+	resp, err := client.Interactions.Create(callCtx, operations.CreateInteractionRequest{Body: body})
 	if err != nil {
 		return "", err
 	}
@@ -220,7 +222,7 @@ func (g *GeminiSummaryFallback) FetchSummaryForTarget(ctx context.Context, q Sea
 	if queries := CountSearchQueries(resp.Interaction); queries > 0 {
 		g.searchQueriesTotal.Add(int64(queries))
 		if g.OnSearchQueries != nil {
-			g.OnSearchQueries(ctx, queries)
+			g.OnSearchQueries(parentCtx, queries)
 		}
 	}
 	if resp.Interaction.OutputText == nil {

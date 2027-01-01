@@ -65,6 +65,7 @@ func (c *OpenLibraryClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 		coverBase = "https://covers.openlibrary.org"
 	}
 
+	var isbnErr error
 	if isbn := cleanISBN(q.ISBN); isbn != "" {
 		cand, err := c.fetchByISBN(ctx, base, coverBase, isbn)
 		if err == nil && cand != nil {
@@ -84,9 +85,14 @@ func (c *OpenLibraryClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		isbnErr = err
 	}
 
-	return c.searchDocs(ctx, base, coverBase, q)
+	cands, err := c.searchDocs(ctx, base, coverBase, q)
+	if len(cands) == 0 && err == nil && isbnErr != nil && isRetryableEnrichError(ctx, isbnErr) {
+		return nil, isbnErr
+	}
+	return cands, err
 }
 
 func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase string, q SearchQuery) ([]MetadataCandidate, error) {

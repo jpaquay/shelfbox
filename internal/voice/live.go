@@ -695,6 +695,11 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 				voice = NormalizeVoice(cmd.Voice)
 			}
 			if err := bridge.Start(wsCtx, voice, cmd.Route); err != nil {
+				if releaseFn != nil {
+					releaseFn()
+					releaseFn = nil
+					commitFn = nil
+				}
 				if s.cfg.OnUpstreamError != nil {
 					s.cfg.OnUpstreamError(wsCtx, keySource, err)
 				}
@@ -871,6 +876,7 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	oldCancel := b.sessionCancel
 	b.conn = nil
 	b.reconnecting = false
+	b.goAwayReconnects = 0
 	b.epoch++
 	if b.activeVoice != voice {
 		b.resumeHandle = ""
@@ -895,7 +901,11 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 	}
 
 	b.sendStatus("connecting", "")
-	newConn, err := b.dialAndSetup(sessionCtx, target, voice, route, resumeHandle)
+	dialCtx, dialCancel := context.WithCancel(sessionCtx)
+	stopCancelLink := context.AfterFunc(ctx, dialCancel)
+	newConn, err := b.dialAndSetup(dialCtx, target, voice, route, resumeHandle)
+	stopCancelLink()
+	dialCancel()
 	if err != nil {
 		sessionCancel()
 		b.mu.Lock()
@@ -907,6 +917,9 @@ func (b *liveBridge) Start(ctx context.Context, voice, route string) error {
 		b.mu.Unlock()
 		if isCurrent {
 			b.sendStatus("idle", "")
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		return err
 	}
@@ -940,6 +953,7 @@ func (b *liveBridge) Stop() {
 	b.conn = nil
 	b.sessionCancel = nil
 	b.reconnecting = false
+	b.goAwayReconnects = 0
 	b.epoch++
 	b.resumeHandle = ""
 	b.mu.Unlock()
