@@ -38,7 +38,7 @@ var (
 	refreshTokenRedactRe    = regexp.MustCompile(`(?i)1(?://|%2f%2f)(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
 	bearerRedactRe          = regexp.MustCompile(`(?i)\bBearer(?:\s+|%20|\+)+(?:[A-Za-z0-9._~+/-]|%2[bBdDeEfF]|%5[fF]|%7[eE]){16,}(?:=|%3[dD])*`)
 	jwtRedactRe             = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-	sessionCookieRedactRe   = regexp.MustCompile(`(?i)\bshelfbox_session(?:=|%3d)(?:"[^";\r\n]+"|'[^';\r\n]+'|["']?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>]+)`)
+	sessionCookieRedactRe   = regexp.MustCompile(`(?i)\bshelfbox_session(?:=|%3d)(?:\\"(?:\\[^"\r\n;]|[^"\\\r\n;])+\\"|"(?:\\[^\r\n;]|[^"\\\r\n;])+"|'(?:\\[^\r\n;]|[^'\\\r\n;])+'|(?:\\"|["'])?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>\\]+|\\[^"';\s,&)#\]}>][^;\s,"'&)#\]}>]*)`)
 	pemKeyRedactRe          = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	pemKeyTruncatedRedactRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)
 )

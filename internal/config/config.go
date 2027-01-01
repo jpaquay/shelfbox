@@ -433,7 +433,7 @@ func getEnvInt(key string, fallback, minVal, maxVal int) int {
 	if hasControlChar(raw) {
 		return fallback
 	}
-	s := strings.TrimSpace(raw)
+	s := strings.Trim(raw, " \t")
 	if s == "" || (minVal >= 0 && (strings.HasPrefix(s, "-") || strings.HasPrefix(s, "+"))) {
 		return fallback
 	}
@@ -556,8 +556,8 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		if !isValidEmailAddr(email) {
 			continue
 		}
-		rawScans := strings.TrimSpace(parts[1])
-		rawVoice := strings.TrimSpace(parts[2])
+		rawScans := strings.Trim(parts[1], " \t")
+		rawVoice := strings.Trim(parts[2], " \t")
 		if strings.HasPrefix(rawScans, "-") || strings.HasPrefix(rawScans, "+") || strings.HasPrefix(rawVoice, "-") || strings.HasPrefix(rawVoice, "+") {
 			continue
 		}
@@ -574,7 +574,7 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		}
 		quick := min(max(defaultQuickScans, scans*5), 5000)
 		if len(parts) == 4 {
-			rawQuick := strings.TrimSpace(parts[3])
+			rawQuick := strings.Trim(parts[3], " \t")
 			if strings.HasPrefix(rawQuick, "-") || strings.HasPrefix(rawQuick, "+") {
 				continue
 			}
@@ -640,7 +640,7 @@ func normalizePort(raw string) string {
 	if hasControlChar(raw) {
 		return DefaultPort
 	}
-	s := strings.TrimSpace(raw)
+	s := strings.Trim(raw, " \t")
 	if !isValidPort(s) {
 		return DefaultPort
 	}
@@ -652,7 +652,7 @@ func normalizePublicBaseURL(raw string) string {
 	if hasControlChar(raw) {
 		return ""
 	}
-	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	s := strings.TrimRight(strings.Trim(raw, " \t"), "/")
 	if s == "" || strings.ContainsRune(s, '\\') || strings.IndexFunc(s, unicode.IsSpace) >= 0 {
 		return ""
 	}

@@ -104,6 +104,12 @@ func validateStartupConfig(cfg config.Config) error {
 	if hasControlChar(cfg.KeyEncryptionSecret) {
 		return errors.New("KEY_ENCRYPTION_SECRET contains invalid control characters")
 	}
+	if hasControlChar(cfg.GCSBucket) {
+		return errors.New("GCS_BUCKET contains invalid control characters")
+	}
+	if gcsBucket := strings.TrimSpace(cfg.GCSBucket); gcsBucket != "" && strings.IndexFunc(gcsBucket, unicode.IsSpace) >= 0 {
+		return errors.New("GCS_BUCKET contains invalid whitespace")
+	}
 	vaultRequired := authMode == "firebase" || storageBackend == "firestore"
 	if _, vErr := crypto.NewKeyVault(cfg.KeyEncryptionSecret, vaultRequired); vErr != nil {
 		return vErr
@@ -284,13 +290,13 @@ func run(ctx context.Context, cfg config.Config) error {
 	defer store.Close()
 
 	var blobs blob.Store
-	if cfg.GCSBucket != "" {
-		gcsBlobs, gErr := blob.NewGCSStore(runCtx, cfg.GCSBucket)
+	if gcsBucket := strings.TrimSpace(cfg.GCSBucket); gcsBucket != "" {
+		gcsBlobs, gErr := blob.NewGCSStore(runCtx, gcsBucket)
 		if gErr != nil {
 			return redactStartupErr("open gcs blob store", gErr)
 		}
 		blobs = gcsBlobs
-		log.Printf("Using GCS media bucket (gs://%s)", cfg.GCSBucket)
+		log.Printf("Using GCS media bucket (gs://%s)", gcsBucket)
 	} else {
 		blobs = blob.NewLocalStore(cfg.DataDir)
 	}
