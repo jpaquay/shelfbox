@@ -180,7 +180,7 @@ func validateUID(uid string) bool {
 		return false
 	}
 	for _, r := range uid {
-		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -208,7 +208,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if projectID == "" {
 		return nil, errors.New("firebase project ID not configured")
 	}
-	trimmedToken := strings.TrimSpace(idToken)
+	trimmedToken := strings.Trim(idToken, " ")
 	if len(trimmedToken) > maxIDTokenLen {
 		return nil, errors.New("JWT exceeds maximum length")
 	}
@@ -264,7 +264,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 
 	now := v.now().Unix()
 	const clockSkew = 60
-	if claims.Exp <= now-clockSkew {
+	if claims.Exp <= 0 || claims.Exp <= now-clockSkew {
 		return nil, errors.New("token expired")
 	}
 	if claims.Iat < 0 || claims.Iat > now+clockSkew {
@@ -292,8 +292,8 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 	if hasControlChar(claims.Sub) || hasControlChar(claims.UserID) {
 		return nil, errors.New("invalid or missing subject uid")
 	}
-	sub := strings.TrimSpace(claims.Sub)
-	userID := strings.TrimSpace(claims.UserID)
+	sub := strings.Trim(claims.Sub, " ")
+	userID := strings.Trim(claims.UserID, " ")
 	if sub != "" && userID != "" && sub != userID {
 		return nil, errors.New("conflicting subject and user_id claims")
 	}
@@ -817,9 +817,9 @@ func (m *SessionManager) userFromRequestDetailed(r *http.Request) (user *User, i
 		}
 	}
 	if authValues := r.Header.Values("Authorization"); len(authValues) == 1 && !hasControlChar(authValues[0]) {
-		authHdr := strings.TrimSpace(authValues[0])
+		authHdr := strings.Trim(authValues[0], " ")
 		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "bearer ") {
-			raw := strings.TrimSpace(authHdr[7:])
+			raw := strings.Trim(authHdr[7:], " ")
 			if raw != "" && len(raw) <= maxIDTokenLen && m.Verifier != nil {
 				if u, vErr := m.Verifier.Verify(r.Context(), raw); vErr == nil {
 					const maxSafeIatSec = (math.MaxInt64 - 999_999_999) / 1_000_000_000

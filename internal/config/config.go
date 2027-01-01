@@ -313,7 +313,7 @@ func Load() Config {
 			if hasControlChar(part) {
 				continue
 			}
-			if p := strings.TrimSpace(part); p != "" && strings.IndexFunc(p, unicode.IsSpace) < 0 {
+			if p := strings.Trim(part, " \t"); p != "" && strings.IndexFunc(p, unicode.IsSpace) < 0 {
 				allowedOrigins = append(allowedOrigins, p)
 			}
 		}
@@ -328,7 +328,7 @@ func Load() Config {
 			if hasControlChar(part) {
 				continue
 			}
-			if e := strings.ToLower(strings.TrimSpace(part)); isValidEmailAddr(e) {
+			if e := strings.ToLower(strings.Trim(part, " \t")); isValidEmailAddr(e) {
 				unlimitedEmails = append(unlimitedEmails, e)
 			}
 		}
@@ -552,7 +552,7 @@ func parseUserQuotaOverrides(raw string, defaultQuickScans int) map[string]UserQ
 		if len(parts) < 3 || len(parts) > 4 {
 			continue
 		}
-		email := strings.ToLower(strings.TrimSpace(parts[0]))
+		email := strings.ToLower(strings.Trim(parts[0], " \t"))
 		if !isValidEmailAddr(email) {
 			continue
 		}
