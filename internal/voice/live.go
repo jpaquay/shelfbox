@@ -1342,6 +1342,15 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	)
 
 	handle := initialHandle
+	if target == origTarget {
+		// Re-sync with the latest handle so a SessionResumptionUpdate(resumable=false)
+		// received while resolveTarget ran clears the handle before attempt 0.
+		b.mu.Lock()
+		if b.epoch == expectedEpoch {
+			handle = b.resumeHandle
+		}
+		b.mu.Unlock()
+	}
 	attempts := 2
 	if handle != "" {
 		// Attempt 1: resumeHandle; Attempt 2: latest resumeHandle after backoff;
@@ -1371,7 +1380,7 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 			}
 			if attempt == 1 {
 				b.mu.Lock()
-				if target == origTarget && b.epoch == expectedEpoch && b.resumeHandle != "" {
+				if target == origTarget && b.epoch == expectedEpoch {
 					handle = b.resumeHandle
 				}
 				b.mu.Unlock()
