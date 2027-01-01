@@ -534,8 +534,14 @@ export function createOfflineQueue({
 
   let dbPromise = null;
   let flushing = null;
-  let enqueueChain = Promise.resolve();
+  let mutationChain = Promise.resolve();
   let queueGeneration = 0;
+
+  function withMutation(fn) {
+    const task = mutationChain.then(fn, fn);
+    mutationChain = task.catch(() => {});
+    return task;
+  }
 
   function syncPendingFlag(count) {
     try {
@@ -595,7 +601,7 @@ export function createOfflineQueue({
     return items.slice().sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   }
 
-  async function put(entry, expectedGen) {
+  async function putRaw(entry, expectedGen) {
     const db = await getDb();
     if (expectedGen !== undefined && expectedGen !== queueGeneration) {
       const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
@@ -635,38 +641,48 @@ export function createOfflineQueue({
     return entry;
   }
 
-  async function remove(id) {
+  function put(entry, expectedGen) {
+    return withMutation(() => putRaw(entry, expectedGen));
+  }
+
+  function remove(id) {
     const gen = queueGeneration;
-    const db = await getDb();
-    if (db) {
-      try {
-        await idbTx(db, 'readwrite', (store) => store.delete(id));
-        if (gen !== queueGeneration) return;
-        const lsItems = readLS();
-        if (lsItems.some((it) => it.id === id)) {
-          try {
-            writeLS(lsItems.filter((it) => it.id !== id));
-          } catch {
-            // ignore fallback prune error
+    return withMutation(async () => {
+      if (gen !== queueGeneration) return;
+      const db = await getDb();
+      if (gen !== queueGeneration) return;
+      if (db) {
+        try {
+          await idbTx(db, 'readwrite', (store) => store.delete(id));
+          if (gen !== queueGeneration) return;
+          const lsItems = readLS();
+          if (lsItems.some((it) => it.id === id)) {
+            try {
+              writeLS(lsItems.filter((it) => it.id !== id));
+            } catch {
+              // ignore fallback prune error
+            }
           }
+          const rem = await list();
+          if (gen !== queueGeneration) return;
+          syncPendingFlag(rem.length);
+          return;
+        } catch {
+          // fall through to localStorage
         }
-        const rem = await list();
-        if (gen !== queueGeneration) return;
-        syncPendingFlag(rem.length);
-        return;
-      } catch {
-        // fall through to localStorage
       }
-    }
-    if (gen !== queueGeneration) return;
-    const next = readLS().filter((it) => it.id !== id);
-    writeLS(next);
-    syncPendingFlag(next.length);
+      if (gen !== queueGeneration) return;
+      const next = readLS().filter((it) => it.id !== id);
+      writeLS(next);
+      syncPendingFlag(next.length);
+    });
   }
 
   async function clear() {
     queueGeneration += 1;
+    const myGen = queueGeneration;
     const db = await getDb();
+    if (myGen !== queueGeneration) return;
     if (db) {
       try {
         await idbTx(db, 'readwrite', (store) => store.clear());
@@ -674,6 +690,7 @@ export function createOfflineQueue({
         // ignore
       }
     }
+    if (myGen !== queueGeneration) return;
     try {
       fallbackStorage.removeItem(LS_FALLBACK_KEY);
     } catch {
@@ -692,7 +709,7 @@ export function createOfflineQueue({
     const gen = queueGeneration;
     const uid = String(ownerUid || '');
     const signature = stableSignature(payload);
-    const task = enqueueChain.then(async () => {
+    return withMutation(async () => {
       if (gen !== queueGeneration) {
         const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
         clearedErr.code = 'QUEUE_CLEARED';
@@ -725,7 +742,7 @@ export function createOfflineQueue({
         lastError: '',
         status: 'queued',
       };
-      await put(entry, gen);
+      await putRaw(entry, gen);
       if (gen !== queueGeneration) {
         const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
         clearedErr.code = 'QUEUE_CLEARED';
@@ -733,8 +750,6 @@ export function createOfflineQueue({
       }
       return { entry, duplicate: false };
     });
-    enqueueChain = task.catch(() => {});
-    return task;
   }
 
   async function flush(opts = {}) {
@@ -802,22 +817,27 @@ export function createOfflineQueue({
           if (status === 401 || gen !== queueGeneration) {
             break;
           }
-          const stillPresent = (await list()).some((it) => it.id === entry.id);
-          if (!stillPresent || gen !== queueGeneration) {
-            if (status === 403) break;
-            continue;
-          }
-          const nextEntry = {
-            ...entry,
-            attempts: (entry.attempts || 0) + 1,
-            lastError: msg,
-            status: (status === 400 || status === 413) ? 'failed' : 'queued',
-          };
-          try {
-            await put(nextEntry, gen);
-          } catch {
-            // Preserve loop progress even if queue was cleared or localStorage metadata update hits quota.
-          }
+          const nextAction = await withMutation(async () => {
+            if (gen !== queueGeneration) return 'break';
+            const stillPresent = (await list()).some((it) => it.id === entry.id);
+            if (!stillPresent || gen !== queueGeneration) {
+              return status === 403 ? 'break' : 'continue';
+            }
+            const nextEntry = {
+              ...entry,
+              attempts: (entry.attempts || 0) + 1,
+              lastError: msg,
+              status: (status === 400 || status === 413) ? 'failed' : 'queued',
+            };
+            try {
+              await putRaw(nextEntry, gen);
+            } catch {
+              // Preserve loop progress even if queue was cleared or localStorage metadata update hits quota.
+            }
+            return '';
+          });
+          if (nextAction === 'break') break;
+          if (nextAction === 'continue') continue;
           if (status === 403 || status === 429 || code === 'OFFLINE' || status === 0 || status === 503 || status >= 500) {
             break;
           }

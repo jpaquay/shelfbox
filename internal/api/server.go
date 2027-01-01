@@ -101,8 +101,9 @@ type Server struct {
 	importSem            chan struct{}
 	importSemWaitTimeout time.Duration
 
-	revocationStripes [64]sync.Mutex
-	revocationCacheMu sync.RWMutex
+	revocationStripes  [64]sync.Mutex
+	scanConfirmStripes [64]sync.Mutex
+	revocationCacheMu  sync.RWMutex
 	revocationEpoch   uint64
 	revocationCache   map[string]revocationCacheEntry
 
