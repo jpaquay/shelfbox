@@ -191,7 +191,7 @@ func (v *KeyVault) Decrypt(uid, purpose, stored string) (string, error) {
 	if [32]byte(key) == zeroKey {
 		return "", errors.New("encryption vault key not initialized")
 	}
-	raw, err := base64.RawStdEncoding.DecodeString(encoded)
+	raw, err := base64.RawStdEncoding.Strict().DecodeString(encoded)
 	if err != nil {
 		return "", errors.New("corrupt encrypted secret")
 	}

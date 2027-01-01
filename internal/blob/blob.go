@@ -59,11 +59,56 @@ func NewLocalStore(dataDir string) *LocalStore {
 	return &LocalStore{dataDir: dataDir}
 }
 
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func checkContext(ctx context.Context) error {
 	if ctx != nil {
 		return ctx.Err()
 	}
 	return nil
+}
+
+// boundedReadCloser wraps an io.ReadCloser so callers cannot consume more than remaining bytes,
+// even when upstream metadata is missing, negative, spoofed, or the file grows concurrently.
+type boundedReadCloser struct {
+	r         io.Reader
+	c         io.Closer
+	remaining int64
+	errMsg    string
+}
+
+func (b *boundedReadCloser) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, errors.New(b.errMsg)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	if n > 0 {
+		b.remaining -= int64(n)
+	}
+	return n, err
+}
+
+func (b *boundedReadCloser) Close() error {
+	return b.c.Close()
 }
 
 func validateKindAndBase(kind, filename string) (string, string, error) {
@@ -286,6 +331,9 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	if !info.Mode().IsRegular() {
 		return BlobMeta{}, errors.New("blob is not a regular file")
 	}
+	if info.Size() > maxBlobReadBytes {
+		return BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
+	}
 	var hdr [512]byte
 	n, err := io.ReadFull(f, hdr[:])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -293,8 +341,13 @@ func (l *LocalStore) Stat(ctx context.Context, kind, filename string) (BlobMeta,
 	}
 	h := sha256.New()
 	_, _ = h.Write(hdr[:n])
-	if _, err := io.Copy(h, f); err != nil {
+	restLimit := int64(maxBlobReadBytes - n)
+	copied, err := io.Copy(h, io.LimitReader(f, restLimit+1))
+	if err != nil {
 		return BlobMeta{}, err
+	}
+	if copied > restLimit {
+		return BlobMeta{}, fmt.Errorf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes)
 	}
 	return BlobMeta{
 		ContentType: http.DetectContentType(hdr[:n]),
@@ -348,12 +401,11 @@ func (l *LocalStore) OpenReader(ctx context.Context, kind, filename string) (io.
 		ContentType: http.DetectContentType(hdr[:n]),
 		Size:        info.Size(),
 	}
-	rc := struct {
-		io.Reader
-		io.Closer
-	}{
-		Reader: io.MultiReader(bytes.NewReader(hdr[:n]), f),
-		Closer: f,
+	rc := &boundedReadCloser{
+		r:         io.MultiReader(bytes.NewReader(hdr[:n]), f),
+		c:         f,
+		remaining: maxBlobReadBytes,
+		errMsg:    fmt.Sprintf("blob %s exceeds %d byte limit", filepath.Base(rel), maxBlobReadBytes),
 	}
 	return rc, meta, nil
 }
