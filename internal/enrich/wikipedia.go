@@ -60,7 +60,9 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 		base := fmt.Sprintf(tmpl, lang)
 		titles, err := c.openSearch(ctx, base, searchText)
 		if err != nil {
-			lastErr = err
+			if lastErr == nil || isRetryableEnrichError(ctx, err) || !isRetryableEnrichError(ctx, lastErr) {
+				lastErr = err
+			}
 			continue
 		}
 		if len(titles) == 0 {
@@ -78,7 +80,9 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 			}
 			sum, err := c.fetchSummary(ctx, base, t)
 			if err != nil {
-				lastErr = err
+				if lastErr == nil || isRetryableEnrichError(ctx, err) || !isRetryableEnrichError(ctx, lastErr) {
+					lastErr = err
+				}
 				continue
 			}
 			if sum == nil || strings.TrimSpace(sum.Extract) == "" {

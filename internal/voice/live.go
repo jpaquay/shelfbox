@@ -599,6 +599,7 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 	if pingTimeout <= 0 {
 		pingTimeout = defaultWSPingTimeout
 	}
+	pingCtx, pingCancel := context.WithCancel(wsCtx)
 	pingStop := make(chan struct{})
 	pingDone := make(chan struct{})
 	go func() {
@@ -617,15 +618,18 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 					_ = clientConn.Close(websocket.StatusNormalClosure, "idle timeout")
 					return
 				}
-				if s.cfg.CheckRevoked != nil && s.cfg.CheckRevoked(wsCtx) {
+				if s.cfg.CheckRevoked != nil && s.cfg.CheckRevoked(pingCtx) {
 					bridge.sendErrorCode("SESSION_REVOKED", "Session has been revoked.")
 					_ = clientConn.Close(websocket.StatusPolicyViolation, "session revoked")
 					return
 				}
-				pCtx, cancel := context.WithTimeout(wsCtx, pingTimeout)
+				pCtx, cancel := context.WithTimeout(pingCtx, pingTimeout)
 				err := clientConn.Ping(pCtx)
 				cancel()
 				if err != nil {
+					if pingCtx.Err() != nil && wsCtx.Err() == nil {
+						return
+					}
 					_ = clientConn.CloseNow()
 					return
 				}
@@ -634,6 +638,7 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	defer func() {
+		pingCancel()
 		close(pingStop)
 		<-pingDone
 		bridge.Close()
@@ -1212,6 +1217,41 @@ func (b *liveBridge) dialAndSetup(ctx context.Context, target aiclient.Target, v
 	return conn, nil
 }
 
+func (b *liveBridge) detachIfEpoch(expectedEpoch uint64) (*websocket.Conn, context.CancelFunc, bool) {
+	b.mu.Lock()
+	if b.closed || b.epoch != expectedEpoch {
+		b.mu.Unlock()
+		return nil, nil, false
+	}
+	conn := b.conn
+	cancel := b.sessionCancel
+	b.conn = nil
+	b.sessionCtx = nil
+	b.sessionCancel = nil
+	b.reconnecting = false
+	b.goAwayReconnects = 0
+	b.epoch++
+	b.resumeHandle = ""
+	b.mu.Unlock()
+	return conn, cancel, true
+}
+
+func (b *liveBridge) stopIfEpochWithError(expectedEpoch uint64, code, msg string) bool {
+	conn, cancel, ok := b.detachIfEpoch(expectedEpoch)
+	if !ok {
+		return false
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "stopped")
+	}
+	b.sendErrorCode(code, msg)
+	b.sendStatus("idle", "")
+	return true
+}
+
 func (b *liveBridge) triggerGoAwayReconnect(epoch uint64, timeLeft string) {
 	b.mu.Lock()
 	if b.closed || b.epoch != epoch || b.reconnecting {
@@ -1220,8 +1260,7 @@ func (b *liveBridge) triggerGoAwayReconnect(epoch uint64, timeLeft string) {
 	}
 	if b.goAwayReconnects >= maxGoAwayReconnects {
 		b.mu.Unlock()
-		b.sendErrorCode("SESSION_LIMIT_REACHED", "Voice session reconnect limit reached. Start a new session to continue.")
-		b.Stop()
+		b.stopIfEpochWithError(epoch, "SESSION_LIMIT_REACHED", "Voice session reconnect limit reached. Start a new session to continue.")
 		return
 	}
 	b.goAwayReconnects++
@@ -1260,47 +1299,17 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	}
 
 	if b.cfg.CheckRevoked != nil && b.cfg.CheckRevoked(ctx) {
-		b.mu.Lock()
-		stillCurrent := !b.closed && b.epoch == expectedEpoch
-		if stillCurrent {
-			b.reconnecting = false
-		}
-		b.mu.Unlock()
-		if !stillCurrent {
-			return
-		}
-		b.sendErrorCode("SESSION_REVOKED", "Session has been revoked.")
-		b.Stop()
+		b.stopIfEpochWithError(expectedEpoch, "SESSION_REVOKED", "Session has been revoked.")
 		return
 	}
 	if b.resolveTarget != nil {
 		freshTarget, fromServer := b.resolveTarget(ctx)
 		if !freshTarget.IsConfigured() {
-			b.mu.Lock()
-			stillCurrent := !b.closed && b.epoch == expectedEpoch
-			if stillCurrent {
-				b.reconnecting = false
-			}
-			b.mu.Unlock()
-			if !stillCurrent {
-				return
-			}
-			b.sendErrorCode("GEMINI_KEY_REQUIRED", "Gemini API key unavailable or invalid.")
-			b.Stop()
+			b.stopIfEpochWithError(expectedEpoch, "GEMINI_KEY_REQUIRED", "Gemini API key unavailable or invalid.")
 			return
 		}
 		if keySource == "settings" && fromServer {
-			b.mu.Lock()
-			stillCurrent := !b.closed && b.epoch == expectedEpoch
-			if stillCurrent {
-				b.reconnecting = false
-			}
-			b.mu.Unlock()
-			if !stillCurrent {
-				return
-			}
-			b.sendErrorCode("USER_KEY_INVALID", "Your saved Gemini API key was removed or invalidated.")
-			b.Stop()
+			b.stopIfEpochWithError(expectedEpoch, "USER_KEY_INVALID", "Your saved Gemini API key was removed or invalidated.")
 			return
 		}
 		target = freshTarget
@@ -1362,15 +1371,24 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	if newConn == nil {
 		b.mu.Lock()
 		stillCurrent := !b.closed && b.epoch == expectedEpoch
-		var oldConn *websocket.Conn
+		var (
+			oldConn   *websocket.Conn
+			oldCancel context.CancelFunc
+		)
 		if stillCurrent {
 			oldConn = b.conn
+			oldCancel = b.sessionCancel
 			b.conn = nil
+			b.sessionCtx = nil
+			b.sessionCancel = nil
 			b.reconnecting = false
 			b.epoch++
 		}
 		b.mu.Unlock()
 
+		if oldCancel != nil {
+			oldCancel()
+		}
 		if oldConn != nil {
 			_ = oldConn.Close(websocket.StatusGoingAway, "reconnect failed")
 		}
