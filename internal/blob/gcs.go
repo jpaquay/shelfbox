@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -36,7 +37,7 @@ func isValidBucketName(name string) bool {
 		return false
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if isUnsafeControlOrFormat(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -54,7 +55,7 @@ func NewGCSStore(ctx context.Context, bucketName string) (*GCSStore, error) {
 	if bucketName == "" {
 		return nil, errors.New("GCS_BUCKET is required")
 	}
-	if !isValidBucketName(bucketName) || strings.ContainsFunc(rawBucketName, unicode.IsControl) {
+	if !isValidBucketName(bucketName) || strings.ContainsFunc(rawBucketName, isUnsafeControlOrFormat) {
 		return nil, errors.New("invalid GCS_BUCKET name")
 	}
 	client, err := storage.NewClient(ctx)
@@ -75,7 +76,7 @@ func isValidTenantUID(uid string) bool {
 		return false
 	}
 	for _, r := range uid {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if isUnsafeControlOrFormat(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -206,14 +207,17 @@ func (g *GCSStore) Stat(ctx context.Context, kind, filename string) (BlobMeta, e
 	if attrs == nil {
 		return BlobMeta{}, os.ErrNotExist
 	}
+	if attrs.Size < 0 {
+		return BlobMeta{}, fmt.Errorf("invalid gcs object %s size %d", key, attrs.Size)
+	}
 	if attrs.Size > maxBlobReadBytes {
 		return BlobMeta{}, fmt.Errorf("gcs object %s exceeds %d byte limit", key, maxBlobReadBytes)
 	}
 	etag := ""
 	if len(attrs.MD5) > 0 {
 		etag = hex.EncodeToString(attrs.MD5)
-	} else if attrs.Etag != "" {
-		etag = strings.Trim(attrs.Etag, `"`)
+	} else if sanitized := sanitizeGCSETag(attrs.Etag); sanitized != "" {
+		etag = sanitized
 	} else if attrs.Generation != 0 {
 		etag = strconv.FormatInt(attrs.Generation, 10)
 	}
@@ -322,11 +326,37 @@ func isValidGCSContentType(ct string) bool {
 		return false
 	}
 	for _, r := range ct {
-		if unicode.IsControl(r) {
+		if isUnsafeControlOrFormat(r) || (unicode.IsSpace(r) && r != ' ') {
 			return false
 		}
 	}
-	return true
+	trimmed := strings.TrimSpace(ct)
+	if trimmed == "" {
+		return true
+	}
+	// Preserve R3's 256-char token boundary while rejecting malformed media types,
+	// embedded separators, parameters without a type, or extra slashes/commas.
+	_, _, err := mime.ParseMediaType(trimmed)
+	return err == nil
+}
+
+func sanitizeGCSETag(raw string) string {
+	if raw == "" || len(raw) > 256 || !utf8.ValidString(raw) {
+		return ""
+	}
+	for _, r := range raw {
+		if isUnsafeControlOrFormat(r) || (unicode.IsSpace(r) && r != ' ') {
+			return ""
+		}
+	}
+	etag := strings.TrimSpace(raw)
+	if strings.HasPrefix(etag, `"`) && strings.HasSuffix(etag, `"`) && len(etag) >= 2 {
+		etag = etag[1 : len(etag)-1]
+	}
+	if etag == "" || strings.ContainsAny(etag, `"\ `) {
+		return ""
+	}
+	return etag
 }
 
 func sanitizeGCSContentType(ct string) string {

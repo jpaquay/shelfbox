@@ -127,6 +127,10 @@ func (b *boundedReadCloser) Close() error {
 	return b.c.Close()
 }
 
+func isUnsafeControlOrFormat(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+}
+
 func validateKindAndBase(kind, filename string) (string, string, error) {
 	switch kind {
 	case KindCovers, KindSharedCovers, KindScans:
@@ -136,10 +140,10 @@ func validateKindAndBase(kind, filename string) (string, string, error) {
 	if !utf8.ValidString(filename) {
 		return "", "", errors.New("invalid blob filename")
 	}
-	// Reject control characters (including C1 controls such as U+0085 NEL) on the raw input
-	// before TrimSpace can strip \t, \r, \n, \v, \f, or U+0085.
+	// Reject control, format/bidi-override, and Unicode line/paragraph separator characters
+	// on the raw input before TrimSpace can strip \t, \r, \n, \v, \f, or U+0085.
 	for _, r := range filename {
-		if unicode.IsControl(r) {
+		if isUnsafeControlOrFormat(r) {
 			return "", "", errors.New("invalid blob filename")
 		}
 	}

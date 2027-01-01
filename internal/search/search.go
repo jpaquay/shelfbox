@@ -40,9 +40,15 @@ type Query struct {
 	Tags    []string
 }
 
-// normalizeQuery skips leading whitespace, control characters, and invalid UTF-8 byte runs without allocating,
+func isQuerySeparator(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsControl(r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+		r == '\ufeff' || r == '\u200b'
+}
+
+// normalizeQuery skips leading whitespace, control/separator characters, and invalid UTF-8 byte runs without allocating,
 // bounds the remaining slice to MaxQueryBytes without splitting a UTF-8 rune, and replaces
-// any remaining invalid UTF-8 sequences or control characters with spaces.
+// any remaining invalid UTF-8 sequences or non-space separator/control characters with spaces.
 func normalizeQuery(q string) string {
 	i := 0
 	for i < len(q) {
@@ -51,7 +57,7 @@ func normalizeQuery(q string) string {
 			i++
 			continue
 		}
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if isQuerySeparator(r) {
 			i += size
 			continue
 		}
@@ -63,9 +69,9 @@ func normalizeQuery(q string) string {
 	}
 	q = truncateUTF8Bytes(q, MaxQueryBytes)
 	q = strings.ToValidUTF8(q, " ")
-	if strings.ContainsFunc(q, unicode.IsControl) {
+	if strings.ContainsFunc(q, func(r rune) bool { return r != ' ' && isQuerySeparator(r) }) {
 		q = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
+			if r != ' ' && isQuerySeparator(r) {
 				return ' '
 			}
 			return r
@@ -89,8 +95,11 @@ func Tokenize(q string) []string {
 		if len(out) >= MaxQueryTokens {
 			break
 		}
-		f = strings.TrimFunc(f, func(r rune) bool {
+		f = strings.TrimLeftFunc(f, func(r rune) bool {
 			return !(unicode.IsLetter(r) || unicode.IsDigit(r))
+		})
+		f = strings.TrimRightFunc(f, func(r rune) bool {
+			return !(unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r))
 		})
 		f = strings.ToLower(f)
 		if f == "" || seen[f] {
