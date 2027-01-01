@@ -736,6 +736,12 @@ func (s *FirestoreStore) GetStats(ctx context.Context) (Stats, error) {
 	return st, nil
 }
 
+func seriesSingleflightKey(uid, lowerName, publisher string) string {
+	// Length-prefix tenant UID and series name so Auth0-style '|' UIDs or embedded ':'/'\x00'
+	// can never collide across tenants in seriesSf.
+	return fmt.Sprintf("%d:%s\x00%d:%s\x00%s", len(uid), uid, len(lowerName), lowerName, publisher)
+}
+
 func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType, publisher string) (string, error) {
 	if s == nil || s.client == nil {
 		return "", errors.New("firestore client is nil")
@@ -759,7 +765,7 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 		return "", err
 	}
 	lower := strings.ToLower(seriesName)
-	sfKey := uid + "|" + lower + "\x00" + publisher
+	sfKey := seriesSingleflightKey(uid, lower, publisher)
 
 	ch := s.seriesSf.DoChan(sfKey, func() (any, error) {
 		txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -2671,9 +2677,26 @@ func isSafeCacheLang(s string) bool {
 	return true
 }
 
+const maxCatalogCacheISBNLen = 32
+
+func isValidFirestoreDocKey(key string) bool {
+	if len(key) == 0 || len(key) > 256 || !utf8.ValidString(key) || key == "." || key == ".." {
+		return false
+	}
+	if strings.ContainsAny(key, `/\`) {
+		return false
+	}
+	for _, r := range key {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func catalogCacheDocID(isbn13, lang string) string {
 	isbn := cleanISBN(isbn13)
-	if isbn == "" {
+	if isbn == "" || len(isbn) > maxCatalogCacheISBNLen {
 		return ""
 	}
 	l := strings.ToLower(strings.TrimSpace(lang))
@@ -2687,6 +2710,9 @@ func catalogCacheDocID(isbn13, lang string) string {
 func (s *FirestoreStore) GetCatalogCache(ctx context.Context, isbn13, lang string) (*CatalogCacheEntry, error) {
 	if s == nil || s.client == nil {
 		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	key := catalogCacheDocID(isbn13, lang)
 	if key == "" {
@@ -2731,6 +2757,9 @@ func sanitizeCatalogCacheEntry(entry CatalogCacheEntry) (CatalogCacheEntry, stri
 func (s *FirestoreStore) PutCatalogCache(ctx context.Context, entry CatalogCacheEntry) error {
 	if s == nil || s.client == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	entry, key := sanitizeCatalogCacheEntry(entry)
 	if key == "" {
@@ -2807,7 +2836,16 @@ func parseDailyCapValue(key, expectedDay, storedDay string, count int) (int, err
 // IncrementQuotaIfUnderLimit atomically increments a per-user quota setting in Firestore
 // if current count < limit. A limit <= 0 or a corrupt/negative stored value fails closed.
 func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key string, limit int) (int, bool, error) {
-	if s == nil || s.client == nil {
+	if s == nil {
+		return 0, false, errors.New("firestore client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !isValidFirestoreDocKey(key) {
+		return 0, false, fmt.Errorf("%w: invalid quota key", ErrInvalid)
+	}
+	if s.client == nil {
 		return 0, false, errors.New("firestore client is nil")
 	}
 	if limit <= 0 {
@@ -2873,7 +2911,16 @@ func (s *FirestoreStore) IncrementQuotaIfUnderLimit(ctx context.Context, key str
 // ReserveGlobalDailyCap atomically increments a global daily cap document in Firestore
 // if count for day < capLimit. A capLimit <= 0 or a corrupt/negative stored counter fails closed.
 func (s *FirestoreStore) ReserveGlobalDailyCap(ctx context.Context, key, day string, capLimit int) (bool, error) {
-	if s == nil || s.client == nil {
+	if s == nil {
+		return false, errors.New("firestore client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !isValidFirestoreDocKey(key) {
+		return false, fmt.Errorf("%w: invalid daily counter key", ErrInvalid)
+	}
+	if s.client == nil {
 		return false, errors.New("firestore client is nil")
 	}
 	if capLimit <= 0 {

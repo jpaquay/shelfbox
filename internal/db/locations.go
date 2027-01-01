@@ -172,7 +172,11 @@ func (s *SQLiteStore) DeleteLocation(ctx context.Context, id string) error {
 
 // locationPathsMap resolves location IDs to breadcrumb paths without joining the items table.
 func (s *SQLiteStore) locationPathsMap(ctx context.Context) (map[string]string, error) {
-	rows, err := s.readDB.QueryContext(ctx, `SELECT id, name, COALESCE(parent_id, '') FROM locations`)
+	return locationPathsMapTx(ctx, s.readDB)
+}
+
+func locationPathsMapTx(ctx context.Context, q queryRower) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, name, COALESCE(parent_id, '') FROM locations`)
 	if err != nil {
 		return nil, err
 	}

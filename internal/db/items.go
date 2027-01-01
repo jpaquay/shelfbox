@@ -611,9 +611,15 @@ func (s *SQLiteStore) ListItemsNeedingEnrichment(ctx context.Context, limit int)
 }
 
 func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []any, orderSQL string, limit, offset int) ([]Item, int, error) {
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var total int
 	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM items i %s`, whereSQL)
-	if err := s.readDB.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -635,7 +641,7 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 		LIMIT ? OFFSET ?
 	`, whereSQL, orderSQL)
 
-	rows, err := s.readDB.QueryContext(ctx, query, queryArgs...)
+	rows, err := tx.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -681,17 +687,18 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	_ = rows.Close()
 
 	if len(items) == 0 {
 		return []Item{}, total, nil
 	}
 
-	locPaths, err := s.locationPathsMap(ctx)
+	locPaths, err := locationPathsMapTx(ctx, tx)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	labelsByItem, err := s.fetchLabelsForItems(ctx, itemIDs)
+	labelsByItem, err := fetchLabelsForItemsTx(ctx, tx, itemIDs)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -709,6 +716,10 @@ func (s *SQLiteStore) queryItems(ctx context.Context, whereSQL string, args []an
 }
 
 func (s *SQLiteStore) fetchLabelsForItems(ctx context.Context, itemIDs []string) (map[string][]Label, error) {
+	return fetchLabelsForItemsTx(ctx, s.readDB, itemIDs)
+}
+
+func fetchLabelsForItemsTx(ctx context.Context, q queryRower, itemIDs []string) (map[string][]Label, error) {
 	result := make(map[string][]Label)
 	if len(itemIDs) == 0 {
 		return result, nil
@@ -726,7 +737,7 @@ func (s *SQLiteStore) fetchLabelsForItems(ctx context.Context, itemIDs []string)
 		WHERE il.item_id IN (%s)
 		ORDER BY lb.name COLLATE NOCASE ASC
 	`, strings.Join(placeholders, ","))
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +755,13 @@ func (s *SQLiteStore) fetchLabelsForItems(ctx context.Context, itemIDs []string)
 
 // ListSeries returns all series with owned, wishlist, and missing volume gap analysis.
 func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, name, item_type, publisher, expected_total, notes, created_at, updated_at
 		FROM series
 		ORDER BY name COLLATE NOCASE ASC
@@ -773,12 +790,13 @@ func (s *SQLiteStore) ListSeries(ctx context.Context) ([]Series, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	_ = rows.Close()
 
 	if len(list) == 0 {
 		return []Series{}, nil
 	}
 
-	itemRows, err := s.readDB.QueryContext(ctx, `
+	itemRows, err := tx.QueryContext(ctx, `
 		SELECT id, series_id, series_name, title, volume_num_sort, reading_status, cover_path
 		FROM items
 		WHERE series_id IS NOT NULL AND series_id != ''
