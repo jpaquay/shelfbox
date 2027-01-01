@@ -67,6 +67,9 @@ func NewKeyVault(secret string, required bool) (*KeyVault, error) {
 		}
 		return &KeyVault{Required: false}, nil
 	}
+	if hasControlChar(secret) {
+		return nil, errors.New("KEY_ENCRYPTION_SECRET contains invalid control characters")
+	}
 	if len(secret) < MinVaultSecretBytes {
 		return nil, fmt.Errorf("KEY_ENCRYPTION_SECRET must be at least %d bytes", MinVaultSecretBytes)
 	}
@@ -232,6 +235,15 @@ func Fingerprint(apiKey string) string {
 		return ""
 	}
 	return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // RedactSecrets strips Google API keys, OAuth/JWT tokens, session cookies, and PEM private keys from error messages and logs.
