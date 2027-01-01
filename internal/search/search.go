@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -11,6 +12,22 @@ const (
 	MaxQueryBytes  = 256
 	MaxQueryTokens = 16
 )
+
+// truncateUTF8Bytes caps s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	b := s[:maxBytes]
+	for len(b) > 0 {
+		r, size := utf8.DecodeLastRuneInString(b)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		b = b[:len(b)-1]
+	}
+	return b
+}
 
 // Query represents a search query against items or documents.
 type Query struct {
@@ -26,16 +43,7 @@ type Query struct {
 // Tokenize normalizes and tokenizes a search query string into bounded valid UTF-8 tokens.
 func Tokenize(q string) []string {
 	q = strings.ToValidUTF8(strings.TrimSpace(q), " ")
-	if len(q) > MaxQueryBytes {
-		b := q[:MaxQueryBytes]
-		for len(b) > 0 && !utf8.FullRuneInString(b[max(0, len(b)-utf8.UTFMax):]) {
-			b = b[:len(b)-1]
-		}
-		for len(b) > 0 && !utf8.ValidString(b) {
-			b = b[:len(b)-1]
-		}
-		q = b
-	}
+	q = truncateUTF8Bytes(q, MaxQueryBytes)
 
 	fields := strings.Fields(q)
 	seen := make(map[string]bool, min(len(fields), MaxQueryTokens))
@@ -46,7 +54,7 @@ func Tokenize(q string) []string {
 			break
 		}
 		f = strings.TrimFunc(f, func(r rune) bool {
-			return !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r > 127)
+			return !(unicode.IsLetter(r) || unicode.IsDigit(r))
 		})
 		f = strings.ToLower(f)
 		if f == "" || seen[f] {
@@ -60,10 +68,14 @@ func Tokenize(q string) []string {
 
 // MatchItem checks whether target text fields match all positive tokens and none of the negative (prefixed with '-') tokens.
 func MatchItem(textFields []string, queryString string) bool {
-	queryString = strings.ToValidUTF8(queryString, "")
+	queryString = strings.ToValidUTF8(strings.TrimSpace(queryString), " ")
+	queryString = truncateUTF8Bytes(queryString, MaxQueryBytes)
 	rawTokens := strings.Fields(queryString)
 	if len(rawTokens) == 0 {
 		return true
+	}
+	if len(rawTokens) > MaxQueryTokens {
+		rawTokens = rawTokens[:MaxQueryTokens]
 	}
 
 	var posTokens []string
@@ -151,5 +163,6 @@ func (e *SearchEngine) Search(queryString string) []string {
 			matches = append(matches, id)
 		}
 	}
+	slices.Sort(matches)
 	return matches
 }

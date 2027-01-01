@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -25,9 +24,6 @@ func (s *SQLiteStore) ListLocations(ctx context.Context) ([]Location, error) {
 	defer rows.Close()
 
 	var locs []Location
-	byID := make(map[string]*Location)
-	children := make(map[string][]string)
-
 	for rows.Next() {
 		var loc Location
 		if err := rows.Scan(
@@ -42,58 +38,7 @@ func (s *SQLiteStore) ListLocations(ctx context.Context) ([]Location, error) {
 		return nil, err
 	}
 
-	for i := range locs {
-		byID[locs[i].ID] = &locs[i]
-		if locs[i].ParentID != "" {
-			children[locs[i].ParentID] = append(children[locs[i].ParentID], locs[i].ID)
-		}
-	}
-
-	var calcTotal func(id string, seen map[string]bool) int
-	calcTotal = func(id string, seen map[string]bool) int {
-		if seen[id] {
-			return 0
-		}
-		seen[id] = true
-		loc := byID[id]
-		if loc == nil {
-			return 0
-		}
-		total := loc.DirectCount
-		for _, cid := range children[id] {
-			total += calcTotal(cid, seen)
-		}
-		return total
-	}
-
-	buildPath := func(id string) string {
-		var parts []string
-		cur := id
-		seen := make(map[string]bool)
-		for cur != "" && !seen[cur] {
-			seen[cur] = true
-			loc := byID[cur]
-			if loc == nil {
-				break
-			}
-			parts = append(parts, loc.Name)
-			cur = loc.ParentID
-		}
-		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
-			parts[i], parts[j] = parts[j], parts[i]
-		}
-		return strings.Join(parts, " › ")
-	}
-
-	for i := range locs {
-		locs[i].Path = buildPath(locs[i].ID)
-		locs[i].TotalCount = calcTotal(locs[i].ID, make(map[string]bool))
-	}
-
-	sort.Slice(locs, func(i, j int) bool {
-		return strings.ToLower(locs[i].Path) < strings.ToLower(locs[j].Path)
-	})
-	return locs, nil
+	return buildLocationTree(locs), nil
 }
 
 // GetLocation retrieves a single location by ID with its breadcrumb path.

@@ -872,7 +872,7 @@ func (s *SQLiteStore) populateSeriesMetrics(ctx context.Context, sr *Series, inc
 	items, _, err := s.ListItems(ctx, ItemFilter{
 		SeriesID: sr.ID,
 		Sort:     "series_asc",
-		Limit:    500,
+		Limit:    MaxListItemsLimit,
 	})
 	if err != nil {
 		return err

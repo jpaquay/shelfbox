@@ -662,7 +662,10 @@ func (s *FirestoreStore) getUserSnapshot(ctx context.Context) (*fsUserSnapshot, 
 		if err != nil {
 			return nil, err
 		}
-		if snap != nil && snap.fetchedAt.IsZero() {
+		if snap == nil {
+			return nil, errors.New("empty user snapshot")
+		}
+		if snap.fetchedAt.IsZero() {
 			snap.fetchedAt = time.Now()
 		}
 		s.setCachedSnapshotIfGen(uid, snap, startGen)
@@ -728,6 +731,9 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 	uid := UserIDFromContext(ctx)
 	if uid == "" {
 		return "", ErrUnauthorized
+	}
+	if !isValidTenantUID(uid) {
+		return "", ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -2173,6 +2179,12 @@ func (s *FirestoreStore) AddScanCandidate(ctx context.Context, sessionID string,
 		return nil, err
 	}
 	sessRef := c.Doc(sessionID)
+	if _, err := sessRef.Get(ctx); err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
 	candCol := sessRef.Collection("candidates")
 	existing, err := candCol.Documents(ctx).GetAll()
 	if err != nil {
