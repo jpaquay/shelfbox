@@ -715,6 +715,12 @@ func (s *FirestoreStore) GetStats(ctx context.Context) (Stats, error) {
 }
 
 func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType, publisher string) (string, error) {
+	if s == nil || s.client == nil {
+		return "", errors.New("firestore client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	seriesName = strings.TrimSpace(seriesName)
 	if seriesName == "" {
 		return "", nil
@@ -723,17 +729,23 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 	if uid == "" {
 		return "", ErrUnauthorized
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	lower := strings.ToLower(seriesName)
 	sfKey := uid + "|" + lower
 
-	v, err, _ := s.seriesSf.Do(sfKey, func() (any, error) {
-		c, err := s.col(ctx, "series")
+	ch := s.seriesSf.DoChan(sfKey, func() (any, error) {
+		txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		c, err := s.col(txCtx, "series")
 		if err != nil {
 			return "", err
 		}
 		var seriesID string
 		var invalidated bool
-		err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		err = s.client.RunTransaction(txCtx, func(_ context.Context, tx *firestore.Transaction) error {
 			docs, qErr := tx.Documents(c.Where("name_lower", "==", lower).Limit(1)).GetAll()
 			if qErr != nil {
 				return qErr
@@ -776,14 +788,20 @@ func (s *FirestoreStore) ensureSeries(ctx context.Context, seriesName, itemType,
 			return "", err
 		}
 		if invalidated {
-			s.invalidateUser(ctx)
+			s.invalidateUser(txCtx)
 		}
 		return seriesID, nil
 	})
-	if err != nil {
-		return "", err
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
 	}
-	return v.(string), nil
 }
 
 func dedupCleanLabelIDs(ids []string) []string {

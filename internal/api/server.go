@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"io/fs"
 	"log"
@@ -98,7 +99,9 @@ type Server struct {
 	importSem            chan struct{}
 	importSemWaitTimeout time.Duration
 
+	revocationStripes [64]sync.Mutex
 	revocationCacheMu sync.RWMutex
+	revocationEpoch   uint64
 	revocationCache   map[string]revocationCacheEntry
 
 	recentScanMu sync.Mutex
@@ -914,17 +917,24 @@ func (s *Server) resolveGeminiConfig(ctx context.Context) (apiKey, source, visio
 
 const revocationCacheTTL = 5 * time.Second
 
+func (s *Server) revocationLock(uid string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(uid))
+	return &s.revocationStripes[h.Sum32()%uint32(len(s.revocationStripes))]
+}
+
 func (s *Server) invalidateRevocationCache(uid string) {
-	if uid == "" {
+	if s == nil || uid == "" {
 		return
 	}
 	s.revocationCacheMu.Lock()
+	s.revocationEpoch++
 	delete(s.revocationCache, uid)
 	s.revocationCacheMu.Unlock()
 }
 
 func (s *Server) getSessionRevokedAfter(ctx context.Context, uid string) (int64, error) {
-	if s.Store == nil || uid == "" {
+	if s == nil || s.Store == nil || uid == "" {
 		return 0, nil
 	}
 	now := time.Now()
@@ -933,6 +943,7 @@ func (s *Server) getSessionRevokedAfter(ctx context.Context, uid string) (int64,
 		s.revocationCacheMu.RUnlock()
 		return ent.revokedAfter, nil
 	}
+	startEpoch := s.revocationEpoch
 	s.revocationCacheMu.RUnlock()
 
 	raw, err := s.Store.GetSetting(db.WithUserID(ctx, uid), settingSessionRevokedAfter)
@@ -954,22 +965,26 @@ func (s *Server) getSessionRevokedAfter(ctx context.Context, uid string) (int64,
 	}
 
 	s.revocationCacheMu.Lock()
-	if s.revocationCache == nil {
-		s.revocationCache = make(map[string]revocationCacheEntry)
-	}
-	if len(s.revocationCache) >= 1024 {
-		for k, v := range s.revocationCache {
-			if now.After(v.expiresAt) {
-				delete(s.revocationCache, k)
-			}
-		}
-		if len(s.revocationCache) >= 1024 {
+	// Skip caching if an invalidation ran while GetSetting was in flight so a stale
+	// pre-logout read can never overwrite or re-populate the cache after logout.
+	if s.revocationEpoch == startEpoch {
+		if s.revocationCache == nil {
 			s.revocationCache = make(map[string]revocationCacheEntry)
 		}
-	}
-	s.revocationCache[uid] = revocationCacheEntry{
-		revokedAfter: revokedAfter,
-		expiresAt:    now.Add(revocationCacheTTL),
+		if len(s.revocationCache) >= 1024 {
+			for k, v := range s.revocationCache {
+				if now.After(v.expiresAt) {
+					delete(s.revocationCache, k)
+				}
+			}
+			if len(s.revocationCache) >= 1024 {
+				s.revocationCache = make(map[string]revocationCacheEntry)
+			}
+		}
+		s.revocationCache[uid] = revocationCacheEntry{
+			revokedAfter: revokedAfter,
+			expiresAt:    now.Add(revocationCacheTTL),
+		}
 	}
 	s.revocationCacheMu.Unlock()
 	return revokedAfter, nil

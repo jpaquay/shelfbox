@@ -12,6 +12,9 @@ type userIDContextKey struct{}
 
 // WithUserID binds a tenant/user UID to ctx for multi-user storage scoping.
 func WithUserID(ctx context.Context, uid string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, userIDContextKey{}, strings.TrimSpace(uid))
 }
 
