@@ -1279,13 +1279,16 @@ func hydrateFromSnapshot(snap *fsUserSnapshot, docs []fsItemDoc) []Item {
 	for _, l := range locs {
 		locPaths[l.ID] = l.Path
 	}
-	labelMap := make(map[string]Label, len(snap.labels))
-	for _, lb := range snap.labels {
-		labelMap[lb.ID] = Label{
-			ID:        lb.ID,
-			Name:      lb.Name,
-			Color:     lb.Color,
-			CreatedAt: lb.CreatedAt,
+	var labelMap map[string]Label
+	if snap != nil {
+		labelMap = make(map[string]Label, len(snap.labels))
+		for _, lb := range snap.labels {
+			labelMap[lb.ID] = Label{
+				ID:        lb.ID,
+				Name:      lb.Name,
+				Color:     lb.Color,
+				CreatedAt: lb.CreatedAt,
+			}
 		}
 	}
 
@@ -1692,6 +1695,9 @@ func (s *FirestoreStore) UpdateSeries(ctx context.Context, id, itemType, publish
 }
 
 func locationsFromSnapshot(snap *fsUserSnapshot) []Location {
+	if snap == nil {
+		return []Location{}
+	}
 	directCounts := make(map[string]int)
 	for _, it := range snap.items {
 		if it.LocationID != "" {
