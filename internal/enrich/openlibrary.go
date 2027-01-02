@@ -101,8 +101,9 @@ func (c *OpenLibraryClient) Search(ctx context.Context, q SearchQuery) ([]Metada
 func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase string, q SearchQuery) ([]MetadataCandidate, error) {
 	cleanedTitle := cleanSearchTitle(q.Title)
 	queryTitle := cleanedTitle
-	if q.SeriesName != "" && !strings.Contains(strings.ToLower(queryTitle), strings.ToLower(q.SeriesName)) {
-		queryTitle = strings.TrimSpace(q.SeriesName + " " + queryTitle)
+	seriesName := strings.TrimSpace(q.SeriesName)
+	if seriesName != "" && !strings.Contains(strings.ToLower(queryTitle), strings.ToLower(seriesName)) {
+		queryTitle = strings.TrimSpace(seriesName + " " + queryTitle)
 	}
 	if queryTitle == "" {
 		return nil, nil
@@ -116,8 +117,8 @@ func (c *OpenLibraryClient) searchDocs(ctx context.Context, base, coverBase stri
 		queries = append(queries, queryTitle+" "+author)
 	}
 	queries = append(queries, queryTitle)
-	if q.SeriesName != "" && strings.TrimSpace(q.VolumeNumber) != "" {
-		queries = append(queries, strings.TrimSpace(q.SeriesName+" tome "+q.VolumeNumber))
+	if seriesName != "" && strings.TrimSpace(q.VolumeNumber) != "" {
+		queries = append(queries, strings.TrimSpace(seriesName+" tome "+strings.TrimSpace(q.VolumeNumber)))
 	}
 
 	for _, term := range queries {

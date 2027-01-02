@@ -36,8 +36,8 @@ func (c *WikipediaClient) Search(ctx context.Context, q SearchQuery) ([]Metadata
 	}
 	langs := orderedWikiLangs(q.Language)
 	searchText := strings.TrimSpace(q.Title)
-	if q.SeriesName != "" && !strings.Contains(strings.ToLower(searchText), strings.ToLower(q.SeriesName)) {
-		searchText = strings.TrimSpace(q.SeriesName + " " + searchText)
+	if seriesName := strings.TrimSpace(q.SeriesName); seriesName != "" && !strings.Contains(strings.ToLower(searchText), strings.ToLower(seriesName)) {
+		searchText = strings.TrimSpace(seriesName + " " + searchText)
 	}
 	if searchText == "" {
 		return nil, nil
