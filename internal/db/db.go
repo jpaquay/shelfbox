@@ -437,8 +437,10 @@ func resolveSQLiteFilePathFromDSN(dbPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if strings.EqualFold(u.Query().Get("mode"), "memory") {
-		return "", false
+	for _, m := range u.Query()["mode"] {
+		if strings.EqualFold(m, "memory") {
+			return "", false
+		}
 	}
 	p := u.Path
 	if p == "" {
