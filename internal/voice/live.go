@@ -1491,6 +1491,9 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 
 func (b *liveBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64, sessionCtx context.Context) {
 	defer b.wg.Done()
+	if b == nil || conn == nil {
+		return
+	}
 	ctx := sessionCtx
 	if ctx == nil {
 		ctx = b.userCtx
