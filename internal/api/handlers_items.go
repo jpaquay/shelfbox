@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jpaquay/shelfbox/internal/blob"
@@ -89,16 +90,39 @@ func safeServeImageContentType(ct string) string {
 	}
 }
 
+func isCleanCoverHost(host, port string) bool {
+	if strings.ContainsAny(host, `\%`) || strings.HasSuffix(host, ":") {
+		return false
+	}
+	for _, r := range host {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
+			return false
+		}
+	}
+	return true
+}
+
 func validateCoverSourceURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
-	if len(raw) > maxItemURLLen {
-		return fmt.Errorf("cover_source_url exceeds max length")
+	if len(raw) > maxItemURLLen || !utf8.ValidString(raw) {
+		return fmt.Errorf("invalid cover_source_url")
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("invalid cover_source_url")
+		}
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || !isCleanCoverHost(u.Host, u.Port()) {
 		return fmt.Errorf("invalid cover_source_url")
 	}
 	return nil

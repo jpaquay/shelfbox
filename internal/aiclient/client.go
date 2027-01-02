@@ -450,7 +450,7 @@ func isCleanURLHost(host, port string) bool {
 	}
 	if port != "" {
 		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
 			return false
 		}
 	}
@@ -757,7 +757,10 @@ func cloneExtraBodyValue(v any, depth int) any {
 
 func cleanModelID(model string) string {
 	m := strings.TrimSpace(model)
-	m = strings.TrimPrefix(m, "publishers/google/models/")
-	m = strings.TrimPrefix(m, "models/")
+	if after, ok := strings.CutPrefix(m, "publishers/google/models/"); ok {
+		m = after
+	} else {
+		m = strings.TrimPrefix(m, "models/")
+	}
 	return strings.TrimSpace(m)
 }
