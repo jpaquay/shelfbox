@@ -50,6 +50,21 @@ func isQuerySeparator(r rune) bool {
 	return unicode.Is(unicode.Cf, r) && r != '\u200c' && r != '\u200d'
 }
 
+func startsWithJoinerOnlyTail(tail string) bool {
+	sawJoiner := false
+	for _, r := range tail {
+		if r == '\u200c' || r == '\u200d' {
+			sawJoiner = true
+			continue
+		}
+		if isQuerySeparator(r) {
+			return sawJoiner
+		}
+		return false
+	}
+	return sawJoiner
+}
+
 // normalizeQuery skips leading whitespace, control/separator characters, and invalid UTF-8 byte runs without allocating,
 // bounds the remaining slice to MaxQueryBytes without splitting a UTF-8 rune, and replaces
 // any remaining invalid UTF-8 sequences or non-space separator/control characters with spaces.
@@ -71,7 +86,12 @@ func normalizeQuery(q string) string {
 	if len(q) == 0 {
 		return ""
 	}
-	q = truncateUTF8Bytes(q, MaxQueryBytes)
+	truncated := truncateUTF8Bytes(q, MaxQueryBytes)
+	rawTail := q[len(truncated):]
+	truncatedJoinerNeg := len(rawTail) > 0 &&
+		strings.HasSuffix(truncated, "-") &&
+		startsWithJoinerOnlyTail(rawTail)
+	q = truncated
 	q = strings.ToValidUTF8(q, " ")
 	if strings.ContainsFunc(q, func(r rune) bool { return r != ' ' && isQuerySeparator(r) }) {
 		q = strings.Map(func(r rune) rune {
@@ -82,6 +102,12 @@ func normalizeQuery(q string) string {
 		}, q)
 	}
 	q = strings.TrimSpace(q)
+	// Also drop a trailing standalone "-" when MaxQueryBytes split it from a
+	// following joiner-only suffix (e.g. "-\u200c" or "-\u200d").
+	if truncatedJoinerNeg && strings.HasSuffix(q, "-") &&
+		(len(q) == 1 || q[len(q)-2] == ' ') {
+		q = strings.TrimRight(q[:len(q)-1], " ")
+	}
 	for {
 		trimmed := strings.TrimRightFunc(q, func(r rune) bool {
 			return r == ' ' || r == '\u200c' || r == '\u200d'
