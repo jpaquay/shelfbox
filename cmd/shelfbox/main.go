@@ -187,6 +187,9 @@ func validateStartupConfig(cfg config.Config) error {
 	if !utf8.ValidString(cfg.AIBackend) {
 		return errors.New("AI_BACKEND contains invalid UTF-8")
 	}
+	if trimmedAI := strings.Trim(cfg.AIBackend, " "); trimmedAI != "" && (hasEdgeUnicodeSpace(trimmedAI) || strings.IndexFunc(trimmedAI, unicode.IsSpace) >= 0) {
+		return errors.New("AI_BACKEND contains invalid whitespace")
+	}
 	for _, origin := range cfg.AllowedOrigins {
 		if err := validateTokenField("ALLOWED_ORIGINS", origin); err != nil {
 			return err
