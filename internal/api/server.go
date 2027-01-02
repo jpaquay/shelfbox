@@ -1159,7 +1159,7 @@ func sanitizeOriginPatterns(publicBaseURL string, raw []string) []string {
 			}
 			clean = strings.ToLower(u.Host)
 		}
-		if strings.ContainsAny(clean, " /\\?#@;,'\"`%<>{}|^()") || strings.IndexFunc(clean, func(r rune) bool { return r <= 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
+		if strings.HasSuffix(clean, ":") || strings.ContainsAny(clean, " /\\?#@;,'\"`%<>{}|^()") || strings.IndexFunc(clean, func(r rune) bool { return r <= 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
 			return
 		}
 		u, err := url.Parse("https://" + clean)
@@ -1205,6 +1205,7 @@ func (s *Server) isTrustedOrigin(r *http.Request) bool {
 	}
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" ||
+		strings.HasSuffix(u.Host, ":") ||
 		u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}

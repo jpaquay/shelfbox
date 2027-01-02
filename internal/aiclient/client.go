@@ -569,6 +569,33 @@ func cloneExtraBodyValue(v any, depth int) any {
 			out[k] = slices.Clone(s)
 		}
 		return out
+	case map[string][]uint:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]uint, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]uint32:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]uint32, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
+	case map[string][]uint64:
+		if x == nil {
+			return x
+		}
+		out := make(map[string][]uint64, len(x))
+		for k, s := range x {
+			out[k] = slices.Clone(s)
+		}
+		return out
 	case map[string][]float32:
 		if x == nil {
 			return x
