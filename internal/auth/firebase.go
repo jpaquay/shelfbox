@@ -521,7 +521,21 @@ func parseMaxAge(cc string) time.Duration {
 	for _, part := range strings.Split(cc, ",") {
 		part = strings.TrimSpace(strings.ToLower(part))
 		if strings.HasPrefix(part, "max-age=") {
-			if sec, err := strconv.Atoi(strings.TrimPrefix(part, "max-age=")); err == nil && sec > 0 {
+			val := strings.TrimPrefix(part, "max-age=")
+			if val == "" {
+				continue
+			}
+			digitsOnly := true
+			for i := 0; i < len(val); i++ {
+				if val[i] < '0' || val[i] > '9' {
+					digitsOnly = false
+					break
+				}
+			}
+			if !digitsOnly {
+				continue
+			}
+			if sec, err := strconv.Atoi(val); err == nil && sec > 0 {
 				if sec > int(maxCertCacheAge/time.Second) {
 					return maxCertCacheAge
 				}
