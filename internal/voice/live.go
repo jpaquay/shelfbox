@@ -1420,6 +1420,7 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 	}
 
 	if newConn == nil {
+		ctxCanceled := ctx.Err() != nil
 		b.mu.Lock()
 		stillCurrent := !b.closed && b.epoch == expectedEpoch
 		var (
@@ -1445,7 +1446,7 @@ func (b *liveBridge) reconnectAfterGoAway(ctx context.Context, expectedEpoch uin
 		if oldConn != nil {
 			_ = oldConn.Close(websocket.StatusGoingAway, "reconnect failed")
 		}
-		if stillCurrent && lastErr != nil && ctx.Err() == nil {
+		if stillCurrent && lastErr != nil && !ctxCanceled {
 			if b.cfg.OnUpstreamError != nil {
 				cbCtx := b.userCtx
 				if cbCtx == nil {
