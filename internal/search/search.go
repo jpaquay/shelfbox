@@ -52,12 +52,14 @@ func isQuerySeparator(r rune) bool {
 
 func startsWithJoinerOnlyTail(tail string) bool {
 	sawJoiner := false
-	for _, r := range tail {
+	for i := 0; i < len(tail); {
+		r, size := utf8.DecodeRuneInString(tail[i:])
+		i += size
 		if r == '\u200c' || r == '\u200d' {
 			sawJoiner = true
 			continue
 		}
-		if isQuerySeparator(r) {
+		if (r == utf8.RuneError && size == 1) || isQuerySeparator(r) {
 			return sawJoiner
 		}
 		return false
