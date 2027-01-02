@@ -505,6 +505,10 @@ func cloneExtraBodyValue(v any, depth int) any {
 		return maps.Clone(x)
 	case map[string]uint:
 		return maps.Clone(x)
+	case map[string]uint32:
+		return maps.Clone(x)
+	case map[string]uint64:
+		return maps.Clone(x)
 	case map[string]float32:
 		return maps.Clone(x)
 	case map[string]float64:
@@ -711,6 +715,15 @@ func cloneExtraBodyValue(v any, depth int) any {
 			return x
 		}
 		out := make([]map[string]float64, len(x))
+		for i, m := range x {
+			out[i] = maps.Clone(m)
+		}
+		return out
+	case []map[string]bool:
+		if x == nil {
+			return x
+		}
+		out := make([]map[string]bool, len(x))
 		for i, m := range x {
 			out[i] = maps.Clone(m)
 		}
