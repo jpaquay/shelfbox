@@ -387,7 +387,8 @@ func (s *Service) Stop() {
 
 // Enqueue schedules an item ID for asynchronous cover/summary enrichment, preserving tenant and auth context.
 func (s *Service) Enqueue(ctx context.Context, itemID string) {
-	if s == nil || s.queue == nil || strings.TrimSpace(itemID) == "" {
+	itemID = strings.TrimSpace(itemID)
+	if s == nil || s.queue == nil || itemID == "" {
 		return
 	}
 	if ctx == nil {
