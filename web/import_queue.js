@@ -535,6 +535,7 @@ export function createOfflineQueue({
   let dbPromise = null;
   let flushing = null;
   let mutationChain = Promise.resolve();
+  let clearChain = Promise.resolve();
   let queueGeneration = 0;
 
   function withMutation(fn) {
@@ -642,12 +643,18 @@ export function createOfflineQueue({
   }
 
   function put(entry, expectedGen) {
-    return withMutation(() => putRaw(entry, expectedGen));
+    const waitClear = clearChain;
+    return withMutation(async () => {
+      await waitClear;
+      return putRaw(entry, expectedGen);
+    });
   }
 
   function remove(id) {
     const gen = queueGeneration;
+    const waitClear = clearChain;
     return withMutation(async () => {
+      await waitClear;
       if (gen !== queueGeneration) return;
       const db = await getDb();
       if (gen !== queueGeneration) return;
@@ -678,25 +685,30 @@ export function createOfflineQueue({
     });
   }
 
-  async function clear() {
+  function clear() {
     queueGeneration += 1;
     const myGen = queueGeneration;
-    const db = await getDb();
-    if (myGen !== queueGeneration) return;
-    if (db) {
+    const task = clearChain.then(async () => {
+      if (myGen !== queueGeneration) return;
+      const db = await getDb();
+      if (myGen !== queueGeneration) return;
+      if (db) {
+        try {
+          await idbTx(db, 'readwrite', (store) => store.clear());
+        } catch {
+          // ignore
+        }
+      }
+      if (myGen !== queueGeneration) return;
       try {
-        await idbTx(db, 'readwrite', (store) => store.clear());
+        fallbackStorage.removeItem(LS_FALLBACK_KEY);
       } catch {
         // ignore
       }
-    }
-    if (myGen !== queueGeneration) return;
-    try {
-      fallbackStorage.removeItem(LS_FALLBACK_KEY);
-    } catch {
-      // ignore
-    }
-    syncPendingFlag(0);
+      syncPendingFlag(0);
+    });
+    clearChain = task.catch(() => {});
+    return task;
   }
 
   function enqueue(payload, previewCount = 0, ownerUid = '') {
@@ -707,9 +719,11 @@ export function createOfflineQueue({
       return Promise.reject(sizeErr);
     }
     const gen = queueGeneration;
+    const waitClear = clearChain;
     const uid = String(ownerUid || '');
     const signature = stableSignature(payload);
     return withMutation(async () => {
+      await waitClear;
       if (gen !== queueGeneration) {
         const clearedErr = new Error('Offline queue was cleared before batch could be saved.');
         clearedErr.code = 'QUEUE_CLEARED';
