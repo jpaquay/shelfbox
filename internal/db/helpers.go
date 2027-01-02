@@ -27,10 +27,23 @@ func CoverURLForItem(itemID, coverPath string) string {
 		hash := strings.TrimSuffix(name, filepath.Ext(name))
 		if len(hash) >= 12 {
 			end := 12
-			if !utf8.ValidString(hash[:12]) {
-				for end > 0 && !utf8.RuneStart(hash[end]) {
-					end--
+			if !utf8.ValidString(hash[:end]) {
+				if end < len(hash) {
+					for end > 0 && !utf8.RuneStart(hash[end]) {
+						end--
+					}
+				} else {
+					for end > 0 {
+						r, size := utf8.DecodeLastRuneInString(hash[:end])
+						if r != utf8.RuneError || size != 1 {
+							break
+						}
+						end--
+					}
 				}
+			}
+			if end == 0 {
+				return base
 			}
 			return base + "?v=" + url.QueryEscape(hash[:end])
 		}
