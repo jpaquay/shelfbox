@@ -42,7 +42,20 @@ func TestVoiceStartCanceledAndSupersededAfterDialR149(t *testing.T) {
 		}
 		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{}}`))
 		setupSent <- struct{}{}
-		<-holdClose
+		readCtx, readCancel := context.WithCancel(r.Context())
+		defer readCancel()
+		go func() {
+			select {
+			case <-holdClose:
+				readCancel()
+			case <-readCtx.Done():
+			}
+		}()
+		for {
+			if _, _, err := conn.Read(readCtx); err != nil {
+				return
+			}
+		}
 	}))
 	t.Cleanup(func() {
 		close(holdClose)

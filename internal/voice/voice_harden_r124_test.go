@@ -157,15 +157,15 @@ func TestVoiceEndToEndLoopbackWSAndToolCallR124(t *testing.T) {
 	if !gotReady || !gotPong || !gotUIAction || !gotBinaryAudio {
 		t.Fatalf("missing expected WS events: ready=%v pong=%v ui=%v audio=%v", gotReady, gotPong, gotUIAction, gotBinaryAudio)
 	}
-	if commitCount.Load() != 1 {
-		t.Fatalf("expected commitCount=1, got %d", commitCount.Load())
-	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if sawAudio.Load() && sawText.Load() && sawContext.Load() && sawAudioEnd.Load() && sawToolResp.Load() {
+		if commitCount.Load() >= 1 && sawAudio.Load() && sawText.Load() && sawContext.Load() && sawAudioEnd.Load() && sawToolResp.Load() {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if commitCount.Load() != 1 {
+		t.Fatalf("expected commitCount=1, got %d", commitCount.Load())
 	}
 	if !sawAudio.Load() || !sawText.Load() || !sawContext.Load() || !sawAudioEnd.Load() || !sawToolResp.Load() {
 		t.Fatalf("upstream missing frames: audio=%v text=%v ctx=%v end=%v tool=%v",
