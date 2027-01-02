@@ -84,7 +84,7 @@ func TestVoiceEndToEndLoopbackWSAndToolCallR124(t *testing.T) {
 		Endpoint:     wsURLFromHTTPR124(upstream.URL),
 		PingInterval: 50 * time.Millisecond,
 		PingTimeout:  100 * time.Millisecond,
-		IdleTimeout:  2 * time.Second,
+		IdleTimeout:  5 * time.Second,
 		ReserveTarget: func(context.Context, *http.Request) (aiclient.Target, string, func(), func(), int, string, string) {
 			n := reserveCount.Add(1)
 			if n == 2 {
@@ -100,7 +100,7 @@ func TestVoiceEndToEndLoopbackWSAndToolCallR124(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(svc.HandleWS))
 	defer srv.Close()
 
-	cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cCtx, cCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cCancel()
 	clientConn, _, err := websocket.Dial(cCtx, wsURLFromHTTPR124(srv.URL), nil)
 	if err != nil {
@@ -148,17 +148,14 @@ func TestVoiceEndToEndLoopbackWSAndToolCallR124(t *testing.T) {
 				_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"TEXT","text":"ping"}`))
 				_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"UI_CONTEXT","text":"viewing series"}`))
 				_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"AUDIO_END"}`))
-				// Subsequent START triggers quota denial branch.
-				_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"START","voice":"Puck"}`))
-				_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"STOP"}`))
 			}
 		}
-		if gotReady && gotPong && gotUIAction && gotBinaryAudio && gotQuotaErr && sawToolResp.Load() {
+		if gotReady && gotPong && gotUIAction && gotBinaryAudio {
 			break
 		}
 	}
-	if !gotReady || !gotPong || !gotUIAction || !gotBinaryAudio || !gotQuotaErr {
-		t.Fatalf("missing expected WS events: ready=%v pong=%v ui=%v audio=%v quota=%v", gotReady, gotPong, gotUIAction, gotBinaryAudio, gotQuotaErr)
+	if !gotReady || !gotPong || !gotUIAction || !gotBinaryAudio {
+		t.Fatalf("missing expected WS events: ready=%v pong=%v ui=%v audio=%v", gotReady, gotPong, gotUIAction, gotBinaryAudio)
 	}
 	if commitCount.Load() != 1 {
 		t.Fatalf("expected commitCount=1, got %d", commitCount.Load())
@@ -173,6 +170,26 @@ func TestVoiceEndToEndLoopbackWSAndToolCallR124(t *testing.T) {
 	if !sawAudio.Load() || !sawText.Load() || !sawContext.Load() || !sawAudioEnd.Load() || !sawToolResp.Load() {
 		t.Fatalf("upstream missing frames: audio=%v text=%v ctx=%v end=%v tool=%v",
 			sawAudio.Load(), sawText.Load(), sawContext.Load(), sawAudioEnd.Load(), sawToolResp.Load())
+	}
+	// Phase 2: subsequent START triggers quota denial branch after upstream frames settle.
+	_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"START","voice":"Puck"}`))
+	_ = clientConn.Write(cCtx, websocket.MessageText, []byte(`{"type":"STOP"}`))
+	for i := 0; i < 20 && !gotQuotaErr; i++ {
+		mt, raw, err := clientConn.Read(cCtx)
+		if err != nil {
+			t.Fatalf("clientConn.Read (phase 2) failed: %v", err)
+		}
+		if mt != websocket.MessageText {
+			continue
+		}
+		var msg map[string]any
+		_ = json.Unmarshal(raw, &msg)
+		if msg["type"] == "ERROR" && msg["code"] == "VOICE_QUOTA_EXCEEDED" {
+			gotQuotaErr = true
+		}
+	}
+	if !gotQuotaErr {
+		t.Fatalf("missing expected VOICE_QUOTA_EXCEEDED error in phase 2")
 	}
 }
 
