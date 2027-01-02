@@ -683,6 +683,7 @@ func (s *Service) HandleWS(w http.ResponseWriter, r *http.Request) {
 				if releaseFn != nil {
 					releaseFn()
 					releaseFn = nil
+					commitFn = nil
 				}
 				newTarget, newSrc, newCommit, newRelease, st, code, msg := s.reserveTarget(wsCtx, r)
 				if st != 0 {
