@@ -34,48 +34,38 @@ func openVoiceStoreR152(t *testing.T) db.Store {
 func TestVoiceStartUserCtxCanceledAfterDialR152(t *testing.T) {
 	store := openVoiceStoreR152(t)
 
-	setupDone := make(chan struct{}, 2)
-	release := make(chan struct{})
+	// Separate userCtx from startCtx so userCtx cancels while startCtx stays alive.
+	userCtx, userCancel := context.WithCancel(context.Background())
+	startCtx := context.Background()
+
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
-		defer conn.Close(websocket.StatusNormalClosure, "bye")
+		defer conn.CloseNow()
 		if _, _, err := conn.Read(r.Context()); err != nil {
 			return
 		}
+		// Cancel userCtx deterministically AFTER dial+setup but BEFORE sending
+		// setupComplete, so Start always observes sessionCtx.Err() != nil.
+		userCancel()
 		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{}}`))
-		setupDone <- struct{}{}
-		<-release
+		readCtx, readCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer readCancel()
+		for {
+			if _, _, err := conn.Read(readCtx); err != nil {
+				return
+			}
+		}
 	}))
-	t.Cleanup(func() {
-		close(release)
-		upstream.Close()
-	})
+	t.Cleanup(upstream.Close)
 
-	// Separate userCtx from startCtx so userCtx cancels while startCtx stays alive.
-	userCtx, userCancel := context.WithCancel(context.Background())
-	startCtx := context.Background()
 	b := newLiveBridge(userCtx, Config{Endpoint: wsURLFromHTTPR152(upstream.URL)}, store, aiclient.ForAPIKey("dummy-voice-key-r152"), "env", newOutChannel(8))
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- b.Start(startCtx, "Puck", "auto")
-	}()
-	select {
-	case <-setupDone:
-		userCancel()
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for setupComplete")
-	}
-	select {
-	case err := <-errCh:
-		if err == nil {
-			t.Fatal("expected Start to fail after userCtx cancellation")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Start to return")
+	err := b.Start(startCtx, "Puck", "auto")
+	if err == nil {
+		t.Fatal("expected Start to fail after userCtx cancellation")
 	}
 	b.Stop()
 	b.wg.Wait()

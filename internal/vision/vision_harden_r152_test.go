@@ -106,9 +106,33 @@ func TestVisionBatchContextCanceledInWorkerPoolR152(t *testing.T) {
 func TestVisionAnalyzeDetailedPass1TiledAndCancelEdgesR152(t *testing.T) {
 	pngBytes := makeTestPNGR152(t, 640, 480)
 
+	// Offline mock server returning HTTP 503 so Pass 0 decision triage fails transiently
+	// without ever reaching the real Gemini API endpoint.
+	triageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":503,"message":"transient mock failure","status":"UNAVAILABLE"}}`))
+	}))
+	t.Cleanup(triageSrv.Close)
+
+	mockFactory := func(ctx context.Context, _ aiclient.Target, opts ...genai.HTTPOptions) (*genai.Client, error) {
+		cfg := &genai.ClientConfig{
+			APIKey:  "dummy-vision-key-r152",
+			Backend: genai.BackendGeminiAPI,
+			HTTPOptions: genai.HTTPOptions{
+				BaseURL: triageSrv.URL,
+			},
+		}
+		if len(opts) > 0 {
+			cfg.HTTPOptions.APIVersion = opts[0].APIVersion
+		}
+		return genai.NewClient(ctx, cfg)
+	}
+
 	// Case 1: Triage fails (transient), Pass 1 layout returns bands, Pass 2 tiled runs cleanly.
 	var sawLayout, sawTile atomic.Int32
 	g := NewGeminiAnalyzer("dummy-vision-key-r152", config.ModelGemini4Hydrogen)
+	g.clientFactory = mockFactory
 	g.TileMaxRetries = 0
 	g.TileWorkers = 0 // hits workers < 1 guard in runTiledAnalysis
 	g.runVisionFunc = func(ctx context.Context, prompt string, schema map[string]any, _ []byte, _, _, _ string, _ interactions.MediaResolution, _ interactions.ThinkingLevel, _ int) (string, error) {
@@ -129,6 +153,7 @@ func TestVisionAnalyzeDetailedPass1TiledAndCancelEdgesR152(t *testing.T) {
 
 	// Case 2: Pass 1 returns empty bands -> falls back to analyzeSinglePass.
 	gFallback := NewGeminiAnalyzer("dummy-vision-key-r152", config.ModelGemini4Hydrogen)
+	gFallback.clientFactory = mockFactory
 	gFallback.TileMaxRetries = 0
 	var singlePassCalls atomic.Int32
 	gFallback.runVisionFunc = func(ctx context.Context, _ string, _ map[string]any, _ []byte, _, _, _ string, _ interactions.MediaResolution, _ interactions.ThinkingLevel, _ int) (string, error) {
@@ -149,12 +174,14 @@ func TestVisionAnalyzeDetailedPass1TiledAndCancelEdgesR152(t *testing.T) {
 	ctxCanceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	gCancel := NewGeminiAnalyzer("dummy-vision-key-r152", config.ModelGemini4Hydrogen)
+	gCancel.clientFactory = mockFactory
 	if _, err := gCancel.analyzeDetailed(ctxCanceled, pngBytes, "image/png", "", "", config.ScanModeFullShelf, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 
 	// Case 4: Un-decodable image bytes fall through to analyzeSinglePass and surface its error.
 	gBadImg := NewGeminiAnalyzer("dummy-vision-key-r152", config.ModelGemini4Hydrogen)
+	gBadImg.clientFactory = mockFactory
 	sentinel := errors.New("single pass error r152")
 	gBadImg.runVisionFunc = func(context.Context, string, map[string]any, []byte, string, string, string, interactions.MediaResolution, interactions.ThinkingLevel, int) (string, error) {
 		return "", sentinel
