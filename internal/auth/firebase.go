@@ -244,7 +244,7 @@ func (v *FirebaseVerifier) Verify(ctx context.Context, idToken string) (*User, e
 		return nil, errors.New("unsupported JWT algorithm or invalid kid")
 	}
 	kid := strings.Trim(hdr.Kid, " ")
-	if kid == "" {
+	if kid == "" || hasEdgeUnicodeSpace(kid) {
 		return nil, errors.New("unsupported JWT algorithm or invalid kid")
 	}
 
