@@ -549,6 +549,13 @@ func isNonRetryableVisionAuthErr(err error) bool {
 	if errors.As(err, &interactionsErr) && interactionsErr != nil && (interactionsErr.StatusCode == http.StatusUnauthorized || interactionsErr.StatusCode == http.StatusForbidden) {
 		return true
 	}
+	var interactionClientErr *apierrors.CreateInteractionClientError
+	if errors.As(err, &interactionClientErr) && interactionClientErr != nil && interactionClientErr.HTTPMeta.Response != nil {
+		code := interactionClientErr.HTTPMeta.Response.StatusCode
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			return true
+		}
+	}
 	var genaiErr genai.APIError
 	if errors.As(err, &genaiErr) && (genaiErr.Code == http.StatusUnauthorized || genaiErr.Code == http.StatusForbidden) {
 		return true
@@ -561,6 +568,7 @@ func isNonRetryableVisionAuthErr(err error) bool {
 	return strings.Contains(lower, "api_key_invalid") ||
 		strings.Contains(lower, "api key not valid") ||
 		strings.Contains(lower, "permission_denied") ||
+		strings.Contains(lower, "unauthenticated") ||
 		strings.Contains(lower, "status 401") ||
 		strings.Contains(lower, "status 403") ||
 		strings.Contains(lower, "http 401") ||
