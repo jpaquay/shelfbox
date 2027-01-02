@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -93,11 +94,15 @@ type boundedReadCloser struct {
 	errMsg    string
 	exceeded  bool
 	eof       bool
+	closed    atomic.Bool
 }
 
 func (b *boundedReadCloser) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if b.closed.Load() {
+		return 0, os.ErrClosed
 	}
 	if b.exceeded {
 		return 0, errors.New(b.errMsg)
@@ -134,6 +139,7 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 }
 
 func (b *boundedReadCloser) Close() error {
+	b.closed.Store(true)
 	return b.c.Close()
 }
 
