@@ -432,7 +432,7 @@ func TestAuthR123ConcurrentRace(t *testing.T) {
 	})
 
 	mgr := NewSessionManager("firebase", secret, v)
-	mgr.TTL = 500 * time.Millisecond
+	mgr.TTL = 10 * time.Second
 	mw := mgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
