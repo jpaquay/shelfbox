@@ -67,6 +67,23 @@ func startsWithJoinerOnlyTail(tail string) bool {
 	return sawJoiner
 }
 
+// stripTrailingJoinerNegToken removes a trailing standalone "-" token that may be
+// preceded by ZWNJ/ZWJ characters (e.g. "foo -" or "foo \u200c-"), returning the
+// space-trimmed prefix and true if stripped. Hyphens attached to words (e.g. "foo-"
+// or "foo\u200c-") are left untouched.
+func stripTrailingJoinerNegToken(s string) (string, bool) {
+	if !strings.HasSuffix(s, "-") {
+		return s, false
+	}
+	base := strings.TrimRightFunc(s[:len(s)-1], func(r rune) bool {
+		return r == '\u200c' || r == '\u200d'
+	})
+	if len(base) == 0 || base[len(base)-1] == ' ' {
+		return strings.TrimRight(base, " "), true
+	}
+	return s, false
+}
+
 // normalizeQuery skips leading whitespace, control/separator characters, and invalid UTF-8 byte runs without allocating,
 // bounds the remaining slice to MaxQueryBytes without splitting a UTF-8 rune, and replaces
 // any remaining invalid UTF-8 sequences or non-space separator/control characters with spaces.
@@ -104,22 +121,23 @@ func normalizeQuery(q string) string {
 		}, q)
 	}
 	q = strings.TrimSpace(q)
-	// Also drop a trailing standalone "-" when MaxQueryBytes split it from a
-	// following joiner-only suffix (e.g. "-\u200c" or "-\u200d").
-	if truncatedJoinerNeg && strings.HasSuffix(q, "-") &&
-		(len(q) == 1 || q[len(q)-2] == ' ') {
-		q = strings.TrimRight(q[:len(q)-1], " ")
+	// Also drop a trailing standalone "-" (including joiner-prefixed forms like
+	// "\u200c-") when MaxQueryBytes split it from a following joiner-only suffix.
+	if truncatedJoinerNeg {
+		q, _ = stripTrailingJoinerNegToken(q)
 	}
 	for {
 		trimmed := strings.TrimRightFunc(q, func(r rune) bool {
 			return r == ' ' || r == '\u200c' || r == '\u200d'
 		})
-		// Drop trailing joiner-only negation tokens (e.g. "-\u200c", "foo -\u200d")
-		// before trimming can collapse them into a literal positive "-" token.
-		if len(trimmed) < len(q) && strings.HasSuffix(trimmed, "-") &&
-			(len(trimmed) == 1 || trimmed[len(trimmed)-2] == ' ') {
-			q = strings.TrimRight(trimmed[:len(trimmed)-1], " ")
-			continue
+		// Drop trailing joiner-only negation tokens (e.g. "-\u200c", "foo -\u200d",
+		// "foo \u200c-\u200c") before trimming can collapse them into a literal
+		// positive "-" token.
+		if len(trimmed) < len(q) {
+			if next, ok := stripTrailingJoinerNegToken(trimmed); ok {
+				q = next
+				continue
+			}
 		}
 		return trimmed
 	}
