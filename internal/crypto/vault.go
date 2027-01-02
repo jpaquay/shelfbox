@@ -38,7 +38,7 @@ var (
 	geminiKeyRedactRe       = regexp.MustCompile(`AIza(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
 	oauthTokenRedactRe      = regexp.MustCompile(`ya29(?:\.|%2[eE])(?:[A-Za-z0-9_.-]|%2[dDeE]|%5[fF]){16,}`)
 	refreshTokenRedactRe    = regexp.MustCompile(`(?i)1(?://|%2f%2f)(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){20,}`)
-	redactDelimPrefix       = `(?:^|[^A-Za-z0-9_]|%(?:0[9ad]|2[02678bcf]|3[abdef]|5b|7b))`
+	redactDelimPrefix       = `(?:^|[^A-Za-z0-9_]|%(?:0[9ad]|2[0236789bcf]|3[abcdef]|5[bd]|7[bd]))`
 	bearerRedactRe          = regexp.MustCompile("(?i)(" + redactDelimPrefix + `)Bearer(?:\s+|%20|%09|\+)+(?:[A-Za-z0-9._~+/-]|%2[bBdDeEfF]|%5[fF]|%7[eE]){16,}(?:=|%3[dD])*`)
 	jwtRedactRe             = regexp.MustCompile(`eyJ(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}(?:\.|%2[eE])(?:[A-Za-z0-9_-]|%2[dD]|%5[fF]){8,}`)
 	sessionCookieRedactRe   = regexp.MustCompile("(?i)(" + redactDelimPrefix + `)shelfbox_session(?:=|%3d)(?:\\"(?:\\[^"\r\n;]|[^"\\\r\n;])+\\"|\\'(?:\\[^'\r\n;]|[^'\\\r\n;])+\\'|"(?:\\[^\r\n;]|[^"\\\r\n;])+"|'(?:\\[^\r\n;]|[^'\\\r\n;])+'|(?:\\["']|["'])?[A-Za-z0-9._~+/-][^;\s,"'&)#\]}>]*|[^;\s,"'&)#\]}>\\]+|\\[^"';\s,&)#\]}>][^;\s,"'&)#\]}>]*)`)
