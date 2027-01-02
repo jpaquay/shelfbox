@@ -82,9 +82,19 @@ func normalizeQuery(q string) string {
 		}, q)
 	}
 	q = strings.TrimSpace(q)
-	return strings.TrimRightFunc(q, func(r rune) bool {
-		return r == ' ' || r == '\u200c' || r == '\u200d'
-	})
+	for {
+		trimmed := strings.TrimRightFunc(q, func(r rune) bool {
+			return r == ' ' || r == '\u200c' || r == '\u200d'
+		})
+		// Drop trailing joiner-only negation tokens (e.g. "-\u200c", "foo -\u200d")
+		// before trimming can collapse them into a literal positive "-" token.
+		if len(trimmed) < len(q) && strings.HasSuffix(trimmed, "-") &&
+			(len(trimmed) == 1 || trimmed[len(trimmed)-2] == ' ') {
+			q = strings.TrimRight(trimmed[:len(trimmed)-1], " ")
+			continue
+		}
+		return trimmed
+	}
 }
 
 // Tokenize normalizes and tokenizes a search query string into bounded valid UTF-8 tokens.
